@@ -1,0 +1,21 @@
+# Go
+/bin/
+*.test
+*.out
+# go build names the executable after the module, so it lands here as `orc.man`
+/orc.man
+
+# Devenv
+.devenv*
+devenv.local.nix
+devenv.local.yaml
+
+# Server state: conversations, push subscriptions, VAPID keys
+/data/
+
+# Harness: its project config, the files mounted into the agent container, the
+# mailbox, and its logs. All of it is generated or per-machine.
+/config.yaml
+/orc-agent/
+/tickets/
+/logs/
