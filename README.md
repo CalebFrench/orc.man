@@ -75,6 +75,21 @@ search, retention, offline use.
 Hello-world HTTP server: `GET /`, `GET /health`, `-listen` (default `:8090`, or
 `ORCMAN_LISTEN`), graceful shutdown on SIGINT and SIGTERM.
 
+`internal/store` holds the storage half: `<data_dir>/conversations/<id>/{log.jsonl,meta.json}`
+behind `Append`, `Read` and `List`, with the entry schema (`store.Entry`) and `meta.json`
+(`store.Meta`) defined there for the other tickets to refer to. A process crash is handled: a
+line either ends with its newline or is dropped and keeps its seq out of circulation,
+`meta.json` is replaced by rename so a reader sees the old one or the new one, and the first
+answer to an offer wins. A machine crash is weaker, because the log append is not fsynced the
+way the meta is: a success means the line reached the operating system, not that it outlived a
+power cut. The trace one leaves is a seq gap, or an answer whose line was lost and so is
+accepted a second time. A conversation whose `meta.json` cannot be read is reported by `List`;
+one whose log has an undecodable line in the middle fails `Read` and `Append` rather than
+reading back short. Neither is quietly repaired, and a damage reason or a returned error may
+name a path in the store, so both are for the log: the id is what a person should see. Text is
+taken as text: bytes that are not valid UTF-8 are refused, never rewritten into something else.
+It is not wired into the server yet, and the projection over the log is still separate.
+
 Open questions:
 
 - Where the front end lives: embedded and dependency-free like local-router's dashboard, or a
@@ -87,4 +102,4 @@ Open questions:
 ## Commands
 
     devenv shell run      # start the server
-    devenv shell check    # build, vet, gofmt, test
+    devenv shell check    # build, vet, gofmt, race tests
