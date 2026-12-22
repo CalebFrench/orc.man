@@ -1,0 +1,38 @@
+# This project's corner of the machine's config: ~/.config/orc.ai/config.yaml holds the
+# image, the router, the judge, the machine's cap and the three agents, and this file adds
+# or overrides only what is about this repository.
+
+# No secrets belong here. Only docker.workDir and the mailbox directories need a restart
+# to change; SIGHUP or POST /reload re-reads the rest.
+
+docker:
+  workDir: .
+  agentDir: ./orc-agent
+  # Appended to the machine's list: the tmpfs and auth.json come from the global file, and
+  # these two are this project's because both paths are.
+  mounts:
+    - {source: /home/cfrench/src/orc.man/orc-agent/models.json, target: /tmp/.pi/agent/models.json}
+    - {source: /home/cfrench/src/orc.man/orc-agent/mcp.json, target: /tmp/.pi/agent/mcp.json}
+
+# How this project decides a merged tree is sound: orc.ai runs this after it merges a
+# ticket, and refuses the merge outright when it is not written. It runs as `sh -e` in
+# docker.image with the repository mounted read-only at /work and its caches under /tmp,
+# so nothing here may write to the tree - hence -o /dev/null, because `go build ./...`
+# over a single main package links and drops the executable in the directory it was run
+# from, which is /work, which is read-only. A plain `gofmt -l .` exits 0 even when it
+# names files, so the test that the list is empty is the part that gates.
+checks:
+  run: |
+    go build -o /dev/null ./...
+    go vet ./...
+    unformatted=$(gofmt -l .)
+    test -z "$unformatted" || { printf 'not gofmt clean:\n%s\n' "$unformatted"; exit 1; }
+    go test ./...
+
+agent:
+  logDir: ./logs
+
+mailbox:
+  blocked: ./tickets/blocked
+  active: ./tickets/active
+  complete: ./tickets/complete
