@@ -19,6 +19,12 @@
   # Tests run under -race: the store guards each conversation with a lock, and a lost
   # update to a Go map is a crash rather than a wrong answer, so a data race here is
   # not something a test run can be lucky about.
+  #
+  # This -race is the local bar's own, and stricter than the merge gate's on purpose: the
+  # gate in config.yaml runs plain `go test ./...`, because the image it runs in carries no
+  # cgo toolchain for the race runtime. So a green merge does not mean -race was run, and
+  # anyone chasing a missing -race in the gate, or a devenv shell it should have had, is
+  # chasing something that was never there.
   scripts.check.exec = ''
     cd "$DEVENV_ROOT"
     out=$(mktemp -d)
