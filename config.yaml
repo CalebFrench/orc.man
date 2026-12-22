@@ -6,6 +6,11 @@
 # to change; SIGHUP or POST /reload re-reads the rest.
 
 docker:
+  # This repository's own image, built from its Dockerfile: `docker build -t orc-man:latest .`
+  # It replaces the machine's, because that one carries whatever Go Alpine's apk ships and a
+  # Go older than go.mod's directive will not build this module at all. checks.run falls back
+  # on this image too, so the bar and the runs are measured with the same toolchain.
+  image: orc-man:latest
   workDir: .
   agentDir: ./orc-agent
   # Appended to the machine's list: the tmpfs and auth.json come from the global file, and
