@@ -111,8 +111,36 @@ search, retention, offline use.
 
 ## Status
 
-Hello-world HTTP server: `GET /`, `GET /health`, `-listen` (default `:8090`, or
-`ORCMAN_LISTEN`), graceful shutdown on SIGINT and SIGTERM.
+Hello-world HTTP server: `GET /`, `GET /health` — `ok` plus the data dir it opened and the
+default model — graceful shutdown on SIGINT and SIGTERM.
+
+Config file: `-config <path>`, or `ORCMAN_CONFIG`, default `~/.config/orc.man/config.yaml`
+(`$XDG_CONFIG_HOME` respected). A file that does not exist is not an error, so the server starts
+with no config at all. The repo's own `./config.yaml` belongs to the orc.ai harness and is never
+read by this app.
+
+```yaml
+server:
+  listen: 127.0.0.1:8090            # -listen, or ORCMAN_LISTEN
+  data_dir: ./data                  # created 0700 on start
+router:
+  base_url: http://127.0.0.1:8000   # local-router
+model:
+  default: Qwen3.8-Flash-Next
+  system_prompt: ""
+```
+
+Precedence is flag, then environment, then file, then built-in default. One YAML document per
+file, and unknown keys are an error naming the key, so a typo cannot sit unnoticed in a model
+name. An empty value for a key leaves that key's default in place.
+
+`listen` defaults to loopback because there is no login yet; binding anywhere else starts anyway
+but logs one warning naming the missing auth and the ticket that fixes it,
+`single-user-login-e5a40d7f`.
+
+`data_dir` is created 0700 and holds `orc.man.lock`, removed on clean exit, so a second server on
+the same data dir refuses to start and reports the pid in the lock instead of working on the same
+conversations. No `SIGHUP` reload: restart to change config.
 
 `internal/store` holds the storage half: `<data_dir>/conversations/<id>/{log.jsonl,meta.json}`
 behind `Append`, `Read` and `List`, with the entry schema (`store.Entry`) and `meta.json`

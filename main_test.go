@@ -1,0 +1,735 @@
+package main
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"orc.man/internal/config"
+)
+
+// clearEnv leaves no source of configuration but the one a test names.
+func clearEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv(config.EnvConfig, "")
+	t.Setenv(config.EnvListen, "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", t.TempDir())
+}
+
+// evalSymlinks resolves a path the way openDataDir does, so a test comparing the
+// path it returns compares contents rather than spellings.
+func evalSymlinks(t *testing.T, path string) string {
+	t.Helper()
+	got, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatalf("EvalSymlinks %s: %v", path, err)
+	}
+	return got
+}
+
+// freeAddr returns a loopback address nothing holds. Something else could take
+// the port in the gap before a test binds it; the tests below stop at once if it
+// does, rather than waiting on a server that never starts.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("find a free port: %v", err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("release the free port: %v", err)
+	}
+	return addr
+}
+
+// awaitHealth polls addr until /health answers and returns the body. done carries
+// the error from the server under test, so a server that gave up fails the test
+// with its reason instead of with a timeout.
+func awaitHealth(t *testing.T, addr string, done <-chan error) string {
+	t.Helper()
+	client := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("the server on %s stopped before answering: %v", addr, err)
+		default:
+		}
+		resp, err := client.Get("http://" + addr + "/health")
+		if err == nil {
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("read the /health body: %v", err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET /health status = %d, want 200", resp.StatusCode)
+			}
+			return string(body)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no answer from %s: %v", addr, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// lockIn is the path the lock for dir has to be at, resolved the same way the
+// server resolves it.
+func lockIn(t *testing.T, dir string) string {
+	t.Helper()
+	return filepath.Join(evalSymlinks(t, dir), lockName)
+}
+
+// The whole chain, for listen: flag, then environment, then file, then default.
+func TestListenPrecedence(t *testing.T) {
+	clearEnv(t)
+	path := filepath.Join(t.TempDir(), "orc.man.yaml")
+	if err := os.WriteFile(path, []byte("server:\n  listen: 127.0.0.1:1111\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	absent := filepath.Join(t.TempDir(), "absent.yaml")
+
+	t.Run("built-in default", func(t *testing.T) {
+		got, err := resolveConfig(absent, "")
+		if err != nil {
+			t.Fatalf("resolveConfig: %v", err)
+		}
+		if got.Server.Listen != "127.0.0.1:8090" {
+			t.Errorf("listen = %q, want the built-in 127.0.0.1:8090", got.Server.Listen)
+		}
+	})
+
+	t.Run("file over default", func(t *testing.T) {
+		got, err := resolveConfig(path, "")
+		if err != nil {
+			t.Fatalf("resolveConfig: %v", err)
+		}
+		if got.Server.Listen != "127.0.0.1:1111" {
+			t.Errorf("listen = %q, want the file's 127.0.0.1:1111", got.Server.Listen)
+		}
+	})
+
+	t.Run("environment over file", func(t *testing.T) {
+		t.Setenv(config.EnvListen, "127.0.0.1:2222")
+		got, err := resolveConfig(path, "")
+		if err != nil {
+			t.Fatalf("resolveConfig: %v", err)
+		}
+		if got.Server.Listen != "127.0.0.1:2222" {
+			t.Errorf("listen = %q, want the environment's 127.0.0.1:2222", got.Server.Listen)
+		}
+	})
+
+	t.Run("flag over environment over file", func(t *testing.T) {
+		t.Setenv(config.EnvListen, "127.0.0.1:2222")
+		got, err := resolveConfig(path, "127.0.0.1:3333")
+		if err != nil {
+			t.Fatalf("resolveConfig: %v", err)
+		}
+		if got.Server.Listen != "127.0.0.1:3333" {
+			t.Errorf("listen = %q, want the flag's 127.0.0.1:3333", got.Server.Listen)
+		}
+	})
+
+	t.Run("flag over environment over default", func(t *testing.T) {
+		t.Setenv(config.EnvListen, "127.0.0.1:2222")
+		got, err := resolveConfig(absent, "127.0.0.1:3333")
+		if err != nil {
+			t.Fatalf("resolveConfig: %v", err)
+		}
+		if got.Server.Listen != "127.0.0.1:3333" {
+			t.Errorf("listen = %q, want the flag's 127.0.0.1:3333", got.Server.Listen)
+		}
+	})
+
+	t.Run("config file named by the environment", func(t *testing.T) {
+		t.Setenv(config.EnvConfig, path)
+		got, err := resolveConfig("", "")
+		if err != nil {
+			t.Fatalf("resolveConfig: %v", err)
+		}
+		if got.Server.Listen != "127.0.0.1:1111" {
+			t.Errorf("listen = %q, want the file's 127.0.0.1:1111", got.Server.Listen)
+		}
+	})
+}
+
+// A bad key in the file has to stop the server, not be logged and skipped.
+func TestResolveConfigReportsUnknownKey(t *testing.T) {
+	clearEnv(t)
+	path := filepath.Join(t.TempDir(), "orc.man.yaml")
+	if err := os.WriteFile(path, []byte("model:\n  defualt: Qwen3.8-Flash-Next\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if _, err := resolveConfig(path, ""); err == nil {
+		t.Fatal("resolveConfig with an unknown key succeeded")
+	} else if !strings.Contains(err.Error(), "defualt") {
+		t.Errorf("error %q does not name the key", err)
+	}
+}
+
+func TestListenWarningOnlyForNonLoopback(t *testing.T) {
+	tests := map[string]bool{
+		"127.0.0.1:8090":  false,
+		"127.0.0.53:8090": false,
+		"[::1]:8090":      false,
+		"localhost:8090":  false,
+		":8090":           true,
+		"0.0.0.0:8090":    true,
+		"[::]:8090":       true,
+		"10.1.2.3:8090":   true,
+		"man.example":     true,
+	}
+	for addr, wantWarning := range tests {
+		warning := listenWarning(addr)
+		if got := warning != ""; got != wantWarning {
+			t.Errorf("listenWarning(%q) = %q, want warning: %v", addr, warning, wantWarning)
+		}
+		if warning != "" {
+			if !strings.Contains(warning, addr) {
+				t.Errorf("warning for %q does not name the address: %q", addr, warning)
+			}
+			if !strings.Contains(warning, ticketLogin) {
+				t.Errorf("warning for %q does not name ticket %s: %q", addr, ticketLogin, warning)
+			}
+			if !strings.Contains(warning, "login") || !strings.Contains(warning, "auth") {
+				t.Errorf("warning for %q does not name the absence of auth: %q", addr, warning)
+			}
+		}
+	}
+}
+
+// The flags land where the ticket says they land: -config names the file the
+// other values come from, -listen overrides everything below it.
+func TestConfigFromFlags(t *testing.T) {
+	clearEnv(t)
+	path := writeConfig(t, "server:\n  listen: 127.0.0.1:1111\n  data_dir: ./from-file\n"+
+		"model:\n  default: FileModel-1\n")
+
+	t.Run("no flags, no file: the defaults", func(t *testing.T) {
+		got, err := configFromFlags(nil)
+		if err != nil {
+			t.Fatalf("configFromFlags: %v", err)
+		}
+		if got != config.Default() {
+			t.Errorf("config = %+v, want the defaults %+v", got, config.Default())
+		}
+	})
+
+	t.Run("-config supplies the rest", func(t *testing.T) {
+		got, err := configFromFlags([]string{"-config", path})
+		if err != nil {
+			t.Fatalf("configFromFlags: %v", err)
+		}
+		want := config.Config{
+			Server: config.Server{Listen: "127.0.0.1:1111", DataDir: "./from-file"},
+			Router: config.Router{BaseURL: config.DefaultRouterBaseURL},
+			Model:  config.Model{Default: "FileModel-1"},
+		}
+		if got != want {
+			t.Errorf("config = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("-listen wins over the environment and the file", func(t *testing.T) {
+		t.Setenv(config.EnvListen, "127.0.0.1:2222")
+		got, err := configFromFlags([]string{"-listen", "127.0.0.1:3333", "-config", path})
+		if err != nil {
+			t.Fatalf("configFromFlags: %v", err)
+		}
+		if got.Server.Listen != "127.0.0.1:3333" {
+			t.Errorf("listen = %q, want the flag's 127.0.0.1:3333", got.Server.Listen)
+		}
+		if got.Model.Default != "FileModel-1" {
+			t.Errorf("model.default = %q, want the file's FileModel-1", got.Model.Default)
+		}
+	})
+
+	t.Run("a bad file named by -config is an error, not a default", func(t *testing.T) {
+		if _, err := configFromFlags([]string{"-config", writeConfig(t, "model:\n  defualt: X-1\n")}); err == nil {
+			t.Fatal("configFromFlags accepted a file with an unknown key")
+		}
+	})
+}
+
+// The repo's ./config.yaml belongs to the orc.ai harness. Through the whole
+// chain, not just the loader that implements it, starting in a directory that
+// holds that file has to change nothing.
+func TestHarnessConfigInTheWorkingDirectoryIsIgnored(t *testing.T) {
+	clearEnv(t)
+
+	tests := map[string]struct {
+		body string
+		why  string
+	}{
+		"harness keys": {
+			body: "# orc.ai harness project config\nagent: coder\nmodel: gpt-something\ntickets_dir: ./tickets\n",
+			why:  "its keys are not orc.man's, so reading it would be an unknown-key error",
+		},
+		"keys orc.man also uses": {
+			body: "server:\n  listen: 127.0.0.1:1234\n  data_dir: ./harness-state\nmodel:\n  default: HarnessModel-9\n",
+			why:  "it would otherwise set the listen address, the data dir and the model",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			repo := t.TempDir()
+			if err := os.WriteFile(filepath.Join(repo, "config.yaml"), []byte(tc.body), 0o600); err != nil {
+				t.Fatalf("write ./config.yaml: %v", err)
+			}
+			t.Chdir(repo)
+
+			got, err := configFromFlags(nil)
+			if err != nil {
+				t.Fatalf("configFromFlags with %s present: %v (%s)", filepath.Join(repo, "config.yaml"), err, tc.why)
+			}
+			if got != config.Default() {
+				t.Errorf("the server took values from the harness's ./config.yaml: %+v, want the defaults %+v",
+					got, config.Default())
+			}
+		})
+	}
+}
+
+func TestHealthReportsDataDirAndModel(t *testing.T) {
+	cfg, err := config.Load(writeConfig(t, "model:\n  default: TestModel-2\n"))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	dataDir := "/var/lib/orc.man"
+
+	rec := httptest.NewRecorder()
+	newMux(cfg, dataDir).ServeHTTP(rec, httptest.NewRequest("GET", "/health", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.HasPrefix(body, "ok") {
+		t.Errorf("body %q does not start with ok, which the curl check greps for", body)
+	}
+	if !strings.Contains(body, "data_dir="+dataDir) {
+		t.Errorf("body %q does not report the data dir %s", body, dataDir)
+	}
+	if !strings.Contains(body, "model=TestModel-2") {
+		t.Errorf("body %q does not report the default model", body)
+	}
+}
+
+// The two endpoints behave as they did before there was any config.
+func TestRootAndUnknownPaths(t *testing.T) {
+	mux := newMux(config.Default(), t.TempDir())
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("GET / status = %d, want 200", rec.Code)
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != "hello from orc.man" {
+		t.Errorf("GET / body = %q, want hello from orc.man", got)
+	}
+
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/nope", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("GET /nope status = %d, want 404", rec.Code)
+	}
+}
+
+func writeConfig(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "orc.man.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}
+
+func TestOpenDataDirCreatesItPrivate(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "data")
+
+	got, release, err := openDataDir(dir)
+	if err != nil {
+		t.Fatalf("openDataDir: %v", err)
+	}
+	defer release()
+
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("%s is not a directory", dir)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Errorf("%s mode = %#o, want 0700", dir, perm)
+	}
+	if want := evalSymlinks(t, dir); got != want {
+		t.Errorf("openDataDir returned %q, want the resolved absolute path %q", got, want)
+	}
+	lock, err := os.Stat(filepath.Join(dir, lockName))
+	if err != nil {
+		t.Fatalf("no lock file: %v", err)
+	}
+	if perm := lock.Mode().Perm(); perm&0o077 != 0 {
+		t.Errorf("lock mode = %#o, want nothing readable by group or other", perm)
+	}
+}
+
+func TestOpenDataDirIsIdempotentOnThePathAndReleasedOnExit(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+
+	_, release, err := openDataDir(dir)
+	if err != nil {
+		t.Fatalf("openDataDir: %v", err)
+	}
+	release()
+	if _, err := os.Stat(filepath.Join(dir, lockName)); !os.IsNotExist(err) {
+		t.Errorf("lock left behind after release: %v", err)
+	}
+	// The directory stays: it holds the conversations.
+	if _, err := os.Stat(dir); err != nil {
+		t.Errorf("data dir removed on release: %v", err)
+	}
+	// Releasing twice is fine; the deferred release runs after an explicit one.
+	release()
+
+	_, release2, err := openDataDir(dir)
+	if err != nil {
+		t.Fatalf("second server after a clean exit: %v", err)
+	}
+	release2()
+}
+
+// A second server on the same data dir refuses to start and says whose it is.
+func TestSecondServerOnTheSameDataDirRefuses(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+
+	_, release, err := openDataDir(dir)
+	if err != nil {
+		t.Fatalf("openDataDir: %v", err)
+	}
+	defer release()
+
+	_, release2, err := openDataDir(dir)
+	if err == nil {
+		release2()
+		t.Fatal("second openDataDir on the same data dir succeeded")
+	}
+	if release2 == nil {
+		t.Fatal("release func is nil on the refusal path")
+	}
+	release2() // must be safe, and must not remove the other server's lock
+	if _, err := os.Stat(filepath.Join(dir, lockName)); err != nil {
+		t.Errorf("the refusal removed the running server's lock: %v", err)
+	}
+	if !strings.Contains(err.Error(), strconv.Itoa(os.Getpid())) {
+		t.Errorf("error %q does not report the pid holding the lock (%d)", err, os.Getpid())
+	}
+	if want := evalSymlinks(t, dir); !strings.Contains(err.Error(), want) {
+		t.Errorf("error %q does not name the data dir %s", err, want)
+	}
+}
+
+// The lock guards a directory, not a spelling of it. Two paths to one data dir —
+// a symlink, a volume mounted twice — must be one lock, or two servers write the
+// same conversations, which is the corruption the lock exists to prevent.
+func TestSymlinkedDataDirTakesTheSameLock(t *testing.T) {
+	root := evalSymlinks(t, t.TempDir())
+	dir := filepath.Join(root, "data")
+	link := filepath.Join(root, "link-to-data")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Symlink(dir, link); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+
+	got, release, err := openDataDir(link)
+	if err != nil {
+		t.Fatalf("openDataDir through the symlink: %v", err)
+	}
+	defer release()
+	if got != dir {
+		t.Errorf("openDataDir through the symlink reported %q, want the directory itself %q", got, dir)
+	}
+	if _, err := os.Stat(filepath.Join(dir, lockName)); err != nil {
+		t.Fatalf("no lock in the directory itself: %v", err)
+	}
+
+	_, release2, err := openDataDir(dir)
+	if err == nil {
+		release2()
+		t.Fatal("openDataDir locked the same directory twice, once per path to it")
+	}
+	release2() // must not remove the running server's lock
+	if _, err := os.Stat(filepath.Join(dir, lockName)); err != nil {
+		t.Errorf("the refusal removed the lock through the other path: %v", err)
+	}
+	if !strings.Contains(err.Error(), strconv.Itoa(os.Getpid())) {
+		t.Errorf("error %q does not report the pid holding the lock (%d)", err, os.Getpid())
+	}
+}
+
+// The pid in a lock left behind by a crash is the thing worth reporting, so it
+// goes in the message rather than "file exists".
+func TestRefusalReportsThePidInTheStaleLock(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, lockName), []byte("4242\n"), 0o600); err != nil {
+		t.Fatalf("write lock: %v", err)
+	}
+
+	_, _, err := openDataDir(dir)
+	if err == nil {
+		t.Fatal("openDataDir took over a locked data dir")
+	}
+	if !strings.Contains(err.Error(), "4242") {
+		t.Errorf("error %q does not report the pid 4242 in the lock", err)
+	}
+}
+
+// A lock written by a process that died mid-write has no pid to report; the
+// refusal still happens and says so.
+func TestEmptyLockStillRefuses(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, lockName), nil, 0o600); err != nil {
+		t.Fatalf("write lock: %v", err)
+	}
+
+	_, _, err := openDataDir(dir)
+	if err == nil {
+		t.Fatal("openDataDir took over a locked data dir")
+	}
+	if !strings.Contains(err.Error(), "unknown") {
+		t.Errorf("error %q does not say the pid is unknown", err)
+	}
+}
+
+// An existing data dir that is already there opens like a new one, and the only
+// thing openDataDir adds to it is the lock.
+func TestOpenDataDirOnAnExistingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "0c0ffee.jsonl"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write a conversation: %v", err)
+	}
+
+	got, release, err := openDataDir(dir)
+	if err != nil {
+		t.Fatalf("openDataDir: %v", err)
+	}
+	defer release()
+	if want := evalSymlinks(t, dir); got != want {
+		t.Errorf("openDataDir returned %q, want %q", got, want)
+	}
+
+	lock := lockIn(t, dir)
+	if info, err := os.Stat(lock); err != nil {
+		t.Fatalf("no lock at %s: %v", lock, err)
+	} else if info.Mode().Perm()&0o077 != 0 {
+		t.Errorf("lock mode = %#o, want nothing readable by group or other", info.Mode().Perm())
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	slices.Sort(names)
+	if want := []string{"0c0ffee.jsonl", lockName}; !slices.Equal(names, want) {
+		t.Errorf("%s holds %v after openDataDir, want %v", dir, names, want)
+	}
+}
+
+// A relative data_dir is still reported as one absolute directory: /health and
+// the lock must not depend on how the path happened to be written, and resolving
+// symlinks alone leaves a relative path relative.
+func TestRelativeDataDirIsReportedAbsolutely(t *testing.T) {
+	root := evalSymlinks(t, t.TempDir())
+	t.Chdir(root)
+
+	got, release, err := openDataDir("data")
+	if err != nil {
+		t.Fatalf("openDataDir: %v", err)
+	}
+	defer release()
+
+	want := filepath.Join(root, "data")
+	if got != want {
+		t.Errorf("openDataDir(\"data\") = %q, want the absolute %q", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(want, lockName)); err != nil {
+		t.Errorf("no lock where the absolute data dir is: %v", err)
+	}
+
+	// The same directory by another relative spelling is the same lock.
+	if _, release2, err := openDataDir("./data"); err == nil {
+		release2()
+		t.Error("openDataDir(\"./data\") took a second lock next to the running one")
+	}
+}
+
+// The lifecycle the code is built around: the server opens the data dir, answers
+// on the address it was given, and hands the lock back when the context is done
+// — including to a second server on the same data dir.
+func TestServeServesAndReleasesTheLockOnCancel(t *testing.T) {
+	clearEnv(t)
+	dir := filepath.Join(t.TempDir(), "data")
+	addr := freeAddr(t)
+
+	cfg := config.Default()
+	cfg.Server.Listen = addr
+	cfg.Server.DataDir = dir
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, cfg) }()
+
+	body := awaitHealth(t, addr, done)
+	if !strings.HasPrefix(body, "ok") {
+		t.Errorf("/health body %q does not start with ok", body)
+	}
+	if want := "data_dir=" + evalSymlinks(t, dir); !strings.Contains(body, want) {
+		t.Errorf("/health body %q does not report the opened data dir %q", body, want)
+	}
+	if !strings.Contains(body, "model="+config.DefaultModel) {
+		t.Errorf("/health body %q does not report the default model", body)
+	}
+
+	resp, err := http.Get("http://" + addr + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	defer resp.Body.Close()
+	root, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read the / body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(root)) != "hello from orc.man" {
+		t.Errorf("GET / = %d %q, want 200 hello from orc.man", resp.StatusCode, strings.TrimSpace(string(root)))
+	}
+
+	// While this server runs, the data dir is not available to another.
+	if _, _, err := openDataDir(dir); err == nil {
+		t.Fatal("a second server took the data dir of one that is running")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve after cancel = %v, want a clean stop", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not return after cancel")
+	}
+
+	if _, err := os.Stat(lockIn(t, dir)); !os.IsNotExist(err) {
+		t.Errorf("lock left behind after cancel: %v", err)
+	}
+	_, release, err := openDataDir(dir)
+	if err != nil {
+		t.Fatalf("a server after the clean stop: %v", err)
+	}
+	release()
+}
+
+// A server that could not bind still gives the lock back: the next one must not
+// need to know that this one gave up.
+func TestServeReleasesTheLockWhenTheListenFails(t *testing.T) {
+	clearEnv(t)
+	dir := filepath.Join(t.TempDir(), "data")
+	addr := freeAddr(t)
+
+	hold, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("take the port %s: %v", addr, err)
+	}
+	defer hold.Close()
+
+	cfg := config.Default()
+	cfg.Server.Listen = addr
+	cfg.Server.DataDir = dir
+
+	err = serve(context.Background(), cfg)
+	if err == nil {
+		t.Fatal("serve reported no error for a port already in use")
+	}
+	if !strings.Contains(err.Error(), addr) {
+		t.Errorf("error %q does not name the address %s", err, addr)
+	}
+	if _, err := os.Stat(lockIn(t, dir)); !os.IsNotExist(err) {
+		t.Errorf("lock left behind after a failed listen: %v", err)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Errorf("data dir removed after a failed listen: %v", err)
+	}
+}
+
+// run is what the process does: the flags, the warning for an address beyond
+// loopback, the lock, and the release when the box tells the server to stop.
+func TestRunStopsOnSIGTERMAndReleasesTheLock(t *testing.T) {
+	clearEnv(t)
+	dir := filepath.Join(t.TempDir(), "data")
+	addr := freeAddr(t)
+	path := writeConfig(t, "server:\n  data_dir: "+dir+"\nmodel:\n  default: SignalModel-1\n")
+
+	done := make(chan error, 1)
+	go func() { done <- run([]string{"-config", path, "-listen", addr}) }()
+
+	// By the time /health answers, run is past signal.NotifyContext, so the
+	// SIGTERM below is one the server handles instead of one that kills the test.
+	body := awaitHealth(t, addr, done)
+	if !strings.Contains(body, "model=SignalModel-1") {
+		t.Errorf("/health body %q does not report the model from -config's file", body)
+	}
+	lock := lockIn(t, dir)
+	held, err := os.ReadFile(lock)
+	if err != nil {
+		t.Fatalf("the running server holds no lock at %s: %v", lock, err)
+	}
+	if pid := strings.TrimSpace(string(held)); pid != strconv.Itoa(os.Getpid()) {
+		t.Errorf("the lock holds pid %q, want this process %d", pid, os.Getpid())
+	}
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("SIGTERM: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run after SIGTERM = %v, want a clean stop", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return after SIGTERM")
+	}
+	if _, err := os.Stat(lock); !os.IsNotExist(err) {
+		t.Errorf("lock left behind after SIGTERM: %v", err)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Errorf("data dir removed on exit: %v", err)
+	}
+}

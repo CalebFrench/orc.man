@@ -7,7 +7,9 @@
     pkgs.git
   ];
 
-  # run: start the server in the foreground. :8090 unless ORCMAN_LISTEN says otherwise.
+  # run: start the server in the foreground, with no config file present: it uses
+  # the built-in defaults, so 127.0.0.1:8090 and ./data, unless -config, -listen,
+  # ORCMAN_CONFIG or ORCMAN_LISTEN says otherwise.
   scripts.run.exec = ''
     cd "$DEVENV_ROOT"
     go run .
