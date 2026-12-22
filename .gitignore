@@ -13,9 +13,10 @@ devenv.local.yaml
 # Server state: conversations, push subscriptions, VAPID keys
 /data/
 
-# Harness: its project config, the files mounted into the agent container, the
-# mailbox, and its logs. All of it is generated or per-machine.
-/config.yaml
+# Harness: the files mounted into the agent container, the mailbox, and its logs -
+# generated, and holding the model catalog this machine was asked for. config.yaml is not
+# among them: it now carries checks.run, the repository's own answer about its tree, and an
+# ignore rule would quietly swallow every future edit to it.
 /orc-agent/
 /tickets/
 /logs/
