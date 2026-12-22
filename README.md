@@ -42,11 +42,50 @@ notification needs; the model gets an ordinary transcript.
 
 ## Projection for the model
 
-- An offer reads as a question from a system user.
-- The pick is a `user` turn whose content is the option's name.
-- If anything was said between question and answer, the question is repeated immediately before
-  the answer so it is clear what the answer answers.
-- The UI renders each question once, by offer id. The repeat is for the model.
+One pure function — `transcript.Project(entries)` — turns the log into the messages of one model
+call. It does no I/O and reads no clock, no config and no package state, so the same log projects to
+the same messages every time, byte for byte once marshalled. That is what keeps a pinned
+conversation's prefix cache warm; a projection that reshuffled anything would rebuild the prompt
+every turn and show up as unexplained slowness rather than as a bug.
+
+- `user` and `assistant` entries pass through in log order. A reply cut off by a disconnect
+  (`incomplete`) passes through as ordinary assistant text.
+- An offer projects as **two completed tool round-trips**, so a model reading the transcript has no
+  live question to re-handle:
+
+  ```
+  assistant  tool_call ask_user   {source:"orc.ai", prompt:"How should I finish run 7c4eacc0?",
+                                   options:[{id:"merge",name:"Merge"},
+                                            {id:"back",name:"Send it back",detail:"needs the fixture"}]}
+  tool       "Send it back"
+  assistant  tool_call carry_out  {choice:"back"}
+  tool       "Sent back with the fixture fix; run 7c4eacc0 queued again."
+  ```
+
+  `ask_user` and `carry_out` are the only two names emitted, in one place. The call ids are
+  `call_<offer id>` and `carry_<offer id>`, and the pick's result is the option's name and nothing
+  else. `source` is the entry's `author` with the `token:` prefix dropped, so the truth of who asked
+  is inside the structure rather than in a prose label; it is absent for a question the model asked
+  through its own `ask_user` tool (`author: app`).
+- Three cases for an offer, and the entries stay in the log untouched in all of them:
+  - **answered** — `ask_user` and its result, plus the `carry_out` pair when the source's report is
+    in the log. An answer with no report is one pair, never a half-built second one.
+  - **superseded without an answer** — `ask_user` and the constant `(no answer)`. It says the
+    question was asked and nobody answered, which is true, and never poses as an answer.
+  - **still live and unanswered** — no message at all. It is on the screen, not in the history, and
+    omitting it is what keeps the transcript valid when the person types something while an offer is
+    pending. Which offer is live is read from the log: the last one, unless it has been answered.
+- The source's report on a choice is the entry carrying that offer's `offer_id`. It has to be: the
+  answer used up `answer_to` for that offer, since one answer per offer is accepted.
+- Each pair sits at the position of the entry that completes it — the answer's, or the report's.
+  The old rule repeating the question immediately before its answer is gone: the `tool_call_id` is
+  the linkage, so duplicating text to keep a question and its answer adjacent is not needed.
+- Every `tool_calls` message is followed immediately by its result. One helper builds a pair, and a
+  test asserts the invariant by walking every projection the table produces.
+- A log that does not say what it means is an error naming the entry and its seq: a role outside the
+  three, an `answer_to` or `offer_id` naming no offer, an offer with no id, two offers sharing one,
+  and a report on an offer nobody answered.
+- The UI renders each question once, by offer id.
 
 ## Models
 
@@ -88,14 +127,20 @@ one whose log has an undecodable line in the middle fails `Read` and `Append` ra
 reading back short. Neither is quietly repaired, and a damage reason or a returned error may
 name a path in the store, so both are for the log: the id is what a person should see. Text is
 taken as text: bytes that are not valid UTF-8 are refused, never rewritten into something else.
-It is not wired into the server yet, and the projection over the log is still separate.
+It is not wired into the server yet.
+
+`internal/transcript` holds the projection half: `Project` over a `[]store.Entry` into the OpenAI
+message shape (`transcript.Message`, `transcript.ToolCall`) and the two tool-name constants,
+described under "Projection for the model". No I/O, no clock, no config, no package state. The
+shape was checked against the engine rather than assumed: a two-offer transcript built by `Project`
+went to `fwd1:8192/v1` as one real call and `Qwen3.8-Flash-Next` answered from what the tool
+results said, so `assistant.tool_calls` and `role: tool` on input need no second projection path.
+`Fit`, the budget cut over these messages, lands in this same package and must never split a pair.
 
 Open questions:
 
 - Where the front end lives: embedded and dependency-free like local-router's dashboard, or a
   build step. This changes the image and the size of the PWA work.
-- What a superseded, never-answered offer looks like in the projection: shown as asked and
-  unanswered, or dropped.
 - Whether an old session key still resolves as an alias after a re-key.
 - How VAPID keys and TLS are provisioned on a headless box.
 
