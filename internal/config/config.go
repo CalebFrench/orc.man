@@ -1,0 +1,184 @@
+// Package config is orc.man's own configuration: what to listen on, where
+// conversations live, which router to call and which model to call by default.
+//
+// Values resolve in order of precedence: the command-line flag, the ORCMAN_*
+// environment, the YAML file, the built-in defaults below. Load applies
+// everything but the flag; main applies the flag on top of what Load returns.
+//
+// A file that does not exist is not an error. The defaults have to keep working
+// until there is a reason to require a file, so `devenv shell run` starts the
+// server with no config anywhere.
+//
+// The repo's own ./config.yaml belongs to the orc.ai harness, not to this
+// application: the default path is per-user, never relative to the working
+// directory, so that file is never read.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Environment variables the application reads.
+const (
+	// EnvConfig names the config file, the way -config does.
+	EnvConfig = "ORCMAN_CONFIG"
+	// EnvListen names the listen address, the way -listen does.
+	EnvListen = "ORCMAN_LISTEN"
+)
+
+// Built-in defaults: enough to run with no config file at all.
+const (
+	// DefaultListen is loopback because there is no login yet; see ticket
+	// single-user-login-e5a40d7f.
+	DefaultListen = "127.0.0.1:8090"
+	// DefaultDataDir is relative to the working directory and gitignored.
+	DefaultDataDir = "./data"
+	// DefaultRouterBaseURL is local-router, which is a config value and not a
+	// dependency.
+	DefaultRouterBaseURL = "http://127.0.0.1:8000"
+	// DefaultModel is the model a conversation gets when it names none.
+	DefaultModel = "Qwen3.8-Flash-Next"
+)
+
+// Config is everything the server is told, in the shape of the YAML file.
+type Config struct {
+	Server Server `yaml:"server"`
+	Router Router `yaml:"router"`
+	Model  Model  `yaml:"model"`
+}
+
+// Server is how the process faces its host.
+type Server struct {
+	Listen  string `yaml:"listen"`
+	DataDir string `yaml:"data_dir"`
+}
+
+// Router is the OpenAI-compatible endpoint model calls go through.
+type Router struct {
+	BaseURL string `yaml:"base_url"`
+}
+
+// Model is the default model and the prompt every conversation starts with.
+type Model struct {
+	Default      string `yaml:"default"`
+	SystemPrompt string `yaml:"system_prompt"`
+}
+
+// Default is the built-in configuration: what Load returns when no source
+// supplies a value.
+func Default() Config {
+	return Config{
+		Server: Server{Listen: DefaultListen, DataDir: DefaultDataDir},
+		Router: Router{BaseURL: DefaultRouterBaseURL},
+		Model:  Model{Default: DefaultModel},
+	}
+}
+
+// DefaultPath is the config file when no flag names it: $ORCMAN_CONFIG if it is
+// set, else $XDG_CONFIG_HOME/orc.man/config.yaml, else
+// ~/.config/orc.man/config.yaml. It is never relative to the working directory,
+// so the orc.ai harness's ./config.yaml is not a candidate. It returns "" when
+// no home directory can be resolved, which means there is no file to read.
+func DefaultPath() string {
+	if v := os.Getenv(EnvConfig); v != "" {
+		return v
+	}
+	dir := os.Getenv("XDG_CONFIG_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return ""
+		}
+		dir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(dir, "orc.man", "config.yaml")
+}
+
+// Load resolves the configuration from the file, then the environment, then the
+// built-in defaults; the flags go on top in main.
+//
+// path names the file, and "" means DefaultPath. A missing file is not an
+// error. A file that is there must be valid YAML, must be a single YAML
+// document, and must use only the keys Config declares: a key nobody recognises
+// is reported by name, because a typo in a model name is silent otherwise. An
+// empty value for a key means "leave the default", not "set it to empty".
+func Load(path string) (Config, error) {
+	cfg := Default()
+
+	if path == "" {
+		path = DefaultPath()
+	}
+	if path != "" {
+		if err := cfg.mergeFile(path); err != nil {
+			return Config{}, err
+		}
+	}
+
+	if v := os.Getenv(EnvListen); v != "" {
+		cfg.Server.Listen = v
+	}
+	return cfg, nil
+}
+
+// mergeFile reads one config file over the receiver, leaving a field alone when
+// the file does not give it a non-empty value.
+//
+// One config is one document. Everything after a `---` separator would otherwise
+// be read and thrown away, which is the quiet failure this loader exists to
+// avoid, so a second document carrying keys is an error. A trailing separator on
+// its own has no keys and is left alone.
+func (c *Config) mergeFile(path string) error {
+	body, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// No config yet: the defaults stand.
+			return nil
+		}
+		return fmt.Errorf("config %s: %w", path, err)
+	}
+
+	dec := yaml.NewDecoder(bytes.NewReader(body))
+	dec.KnownFields(true)
+	for doc := 1; ; doc++ {
+		var f Config
+		if err := dec.Decode(&f); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil // done: what the file never named keeps its default
+			}
+			return fmt.Errorf("config %s: %w", path, err)
+		}
+		if doc > 1 && f != (Config{}) {
+			return fmt.Errorf("config %s: document %d: orc.man reads one YAML document, "+
+				"so the keys after the first `---` would be ignored; merge them into the first one",
+				path, doc)
+		}
+		c.merge(f)
+	}
+}
+
+// merge applies the non-empty values of one decoded document over the receiver.
+func (c *Config) merge(f Config) {
+	if f.Server.Listen != "" {
+		c.Server.Listen = f.Server.Listen
+	}
+	if f.Server.DataDir != "" {
+		c.Server.DataDir = f.Server.DataDir
+	}
+	if f.Router.BaseURL != "" {
+		c.Router.BaseURL = f.Router.BaseURL
+	}
+	if f.Model.Default != "" {
+		c.Model.Default = f.Model.Default
+	}
+	if f.Model.SystemPrompt != "" {
+		c.Model.SystemPrompt = f.Model.SystemPrompt
+	}
+}
