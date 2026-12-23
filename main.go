@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"orc.man/internal/config"
+	"orc.man/internal/server"
+	"orc.man/internal/store"
 )
 
 // ticketLogin adds the login this server does not have yet, and which is the
@@ -153,9 +155,13 @@ func isLoopback(addr string) bool {
 }
 
 // newMux is the HTTP surface. dataDir is the one already opened and locked, so
-// /health reports what the process actually has, not what config asked for.
+// /health reports what the process actually has, not what config asked for, and
+// so the conversation store sits on exactly that directory. The /v1 routing is
+// the server package's to register; main owns config, listen and shutdown and
+// nothing else of the API.
 func newMux(cfg config.Config, dataDir string) *http.ServeMux {
 	mux := http.NewServeMux()
+	server.New(store.New(dataDir)).Register(mux)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)

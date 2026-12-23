@@ -329,6 +329,31 @@ func TestHealthReportsDataDirAndModel(t *testing.T) {
 	}
 }
 
+// The /v1 API is the server package's routing; main's job is to hand it the
+// mux and the opened data dir. This checks that hand-off only: what the
+// endpoints themselves owe is internal/server's test suite.
+func TestV1APIIsWiredToTheDataDir(t *testing.T) {
+	dataDir := t.TempDir()
+	mux := newMux(config.Default(), dataDir)
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/conversations", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/conversations = %d %s, want 201", rec.Code, rec.Body)
+	}
+
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/conversations", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"general"`) {
+		t.Errorf("GET /v1/conversations = %d %s, want 200 with the new general row", rec.Code, rec.Body)
+	}
+
+	// The conversation landed under the data dir the process actually opened.
+	if _, err := os.Stat(filepath.Join(dataDir, "conversations")); err != nil {
+		t.Errorf("no conversations dir under the data dir: %v", err)
+	}
+}
+
 // The two endpoints behave as they did before there was any config.
 func TestRootAndUnknownPaths(t *testing.T) {
 	mux := newMux(config.Default(), t.TempDir())
