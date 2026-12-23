@@ -155,7 +155,16 @@ one whose log has an undecodable line in the middle fails `Read` and `Append` ra
 reading back short. Neither is quietly repaired, and a damage reason or a returned error may
 name a path in the store, so both are for the log: the id is what a person should see. Text is
 taken as text: bytes that are not valid UTF-8 are refused, never rewritten into something else.
-It is not wired into the server yet.
+`internal/server` is the JSON API over it, mounted at `/v1` on the mux `main.go` builds: `POST
+/v1/conversations` opens one (`title` defaults to `general`, owner `app`), `GET /v1/conversations`
+lists rows `{id, title, updated, last}` newest-touched first, `GET /v1/conversations/{id}` returns
+`{meta, entries}` in `seq` order, and `POST /v1/conversations/{id}/messages` appends a message —
+`author` set by the server to `app`, never taken from the body. Content is trimmed, non-empty, at
+most 32 KiB (413 names the limit) and stored raw: the front end escapes at render time, so an
+`<img src=x onerror=alert(1)>` round-trips byte-identical. Non-JSON, an oversized envelope and
+unknown fields are 400, unknown ids 404, and every `/v1` answer is `application/json` with errors
+all written by one `replyError` as `{"error": "..."}`. No model call yet: a posted message is
+stored and comes back; the assistant's turn is ticket `model-wiring-and-budget-c97e3b18`.
 
 `internal/transcript` holds the projection half: `Project` over a `[]store.Entry` into the OpenAI
 message shape (`transcript.Message`, `transcript.ToolCall`) and the two tool-name constants,
