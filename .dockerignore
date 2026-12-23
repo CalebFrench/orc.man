@@ -1,5 +1,5 @@
 # Nothing is copied into this image: the repository arrives at run time as a mount at
-# /work, and the build reads only Dockerfile itself. The list below is therefore not what
+# /work, and the build reads only Dockerfile.agent itself. The list below is therefore not what
 # makes the image correct - it is what keeps a later COPY from quietly swallowing the
 # mailbox, the run logs, the git directory and the agent's generated catalogs.
 
@@ -13,6 +13,7 @@ orc-agent
 config.yaml
 README.md
 .gitignore
+Dockerfile.agent
 Dockerfile
 .dockerignore
 

@@ -1,5 +1,11 @@
 # The image this project's runs and its post-merge check start from.
 
+# It is Dockerfile.agent, not Dockerfile, because that other name belongs to the image that
+# *runs* orc.man - one binary and a data directory, built by container-image-ea8049f8 for the VPS.
+# The two share nothing: this one carries a Go toolchain and pi so an agent can work and a check
+# can run, and the deployment one carries neither. They are separate files so that tidying one
+# cannot quietly change the other - the toolchain in here is what the merge gate measures against.
+
 # It belongs to the project because the toolchain inside it is the project's business.
 # The machine's orc-ai:latest ships whatever Go Alpine's apk happens to carry - 1.26.10
 # today - and a Go older than this module's go directive refuses to build it at all, so
@@ -8,7 +14,7 @@
 #
 # When go.mod's go directive moves, move GO_VERSION here and rebuild:
 #
-#   docker build -t orc-man:latest .
+#   docker build -f Dockerfile.agent -t orc-man:latest .
 #
 # config.yaml names the result in docker.image, and a running server picks that up on
 # SIGHUP or POST /reload. Runs already in flight keep the image they started from.
