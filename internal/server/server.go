@@ -130,10 +130,14 @@ func (s *Server) Register(mux *http.ServeMux) {
 		{http.MethodGet, "/v1/conversations", s.handleList},
 		{http.MethodGet, "/v1/conversations/{id}", s.handleGet},
 		{http.MethodPost, "/v1/conversations/{id}/messages", s.handlePostMessage},
+		{http.MethodPost, "/v1/conversations/{id}/answers", s.handleAnswer},
 		// The source half: the same two writes a person can make, behind a
 		// bearer token, with the token's subject as owner and author.
 		{http.MethodPost, "/v1/sources/conversations", s.requireToken(s.handleSourceCreate)},
 		{http.MethodPost, "/v1/sources/conversations/{id}/messages", s.requireToken(s.handleSourceMessage)},
+		// And the event protocol: a choice offer or an outcome, into a
+		// conversation the source names with its own session key.
+		{http.MethodPost, "/v1/sources/events", s.requireToken(s.handleSourceEvent)},
 	}
 	for _, rt := range routes {
 		mux.HandleFunc(rt.method+" "+rt.path, rt.handler)
