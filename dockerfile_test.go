@@ -17,6 +17,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -257,6 +258,8 @@ func TestDockerfileRunsTheSharedGateBeforeItBuilds(t *testing.T) {
 	if !strings.Contains(text, `[ -n "$unformatted" ]`) {
 		t.Error("scripts/check does not fail on a non-empty gofmt list")
 	}
+	// The innerHTML clause is not asserted by its wording here: the wording is what was
+	// wrong once, so it is run in a shell instead - see TestInnerHTMLGateFailsTheBuild.
 
 	nix, err := os.ReadFile("devenv.nix")
 	if err != nil {
@@ -275,6 +278,134 @@ func TestDockerfileRunsTheSharedGateBeforeItBuilds(t *testing.T) {
 				"definition", step)
 		}
 	}
+}
+
+// The gate's innerHTML clause exists to stop a stored `<img src=x onerror=...>` being
+// handed to the DOM as markup, and a clause that only prints the offender is no stop at
+// all. The ticket asked for `! grep -rn "innerHTML" web/`, and that line cannot fail a
+// build: a command whose return value is inverted with ! is exempt from errexit (POSIX,
+// and followed by dash - /bin/sh in the image's build stage - and by BusyBox ash), so a
+// poisoned web/ prints its offending line and the gate exits 0. The wording is therefore
+// not asserted, it is run: in a directory whose web/ carries a payload, one whose web/ is
+// clean, and one with no web/ at all, since a gate that could not look passing is the same
+// hole with better manners.
+func TestInnerHTMLGateFailsTheBuild(t *testing.T) {
+	clause := innerHTMLGateClause(t)
+
+	for _, tc := range []struct {
+		name     string
+		site     map[string]string // web/'s contents; nil means there is no web/ to read
+		wantFail bool
+		needle   string // what a refusal has to name
+	}{
+		{
+			name:     "a stored message reaching the DOM as markup",
+			site:     map[string]string{"app.js": "body.innerHTML = entry.content\n"},
+			wantFail: true,
+			needle:   "web/app.js",
+		},
+		{
+			name: "a renderer that only assigns text",
+			site: map[string]string{
+				"index.html": "<div id=\"transcript\"></div>\n",
+				"app.js":     "body.textContent = entry.content\n",
+			},
+		},
+		{
+			name:     "no site for the gate to read",
+			wantFail: true,
+			needle:   "did not run",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.site != nil {
+				if err := os.Mkdir(filepath.Join(dir, "web"), 0o755); err != nil {
+					t.Fatalf("make web/: %v", err)
+				}
+				for name, body := range tc.site {
+					if err := os.WriteFile(filepath.Join(dir, "web", name), []byte(body), 0o644); err != nil {
+						t.Fatalf("write web/%s: %v", name, err)
+					}
+				}
+			}
+
+			// /bin/sh rather than bash: the image's build stage runs the gate under dash and
+			// a minimal container under BusyBox ash, and which commands errexit excuses is
+			// exactly what is under test. `set -eu` is the line the gate itself starts with,
+			// and the echo after the clause stands for the steps that follow it in the real
+			// gate - a refusal that runs on to them is not a refusal, and an inverted command
+			// exempt from errexit does exactly that, exiting non-zero only because it happened
+			// to be the last line of a script.
+			cmd := exec.Command("/bin/sh", "-c", "set -eu\n"+clause+"\necho "+continuedMarker)
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if err != nil && !errors.As(err, &exit) {
+				t.Fatalf("run the gate clause under /bin/sh: %v", err)
+			}
+			got := strings.TrimSpace(string(out))
+			ranOn := strings.Contains(got, continuedMarker)
+
+			switch {
+			case tc.wantFail && err == nil:
+				t.Errorf("the gate exited 0 on a tree it must refuse; output:\n%s", got)
+			case tc.wantFail && ranOn:
+				t.Errorf("the gate printed the offender and went on to the next step; output:\n%s", got)
+			case tc.wantFail && !strings.Contains(got, "innerHTML"):
+				t.Errorf("the gate refused without naming the rule; output:\n%s", got)
+			case tc.wantFail && !strings.Contains(got, tc.needle):
+				t.Errorf("the gate refused without saying where or why (%q); output:\n%s", tc.needle, got)
+			case !tc.wantFail && err != nil:
+				t.Errorf("the gate refused a clean tree (%v); output:\n%s", err, got)
+			case !tc.wantFail && !ranOn:
+				t.Errorf("the gate stopped on a clean tree before the next step; output:\n%s", got)
+			}
+		})
+	}
+}
+
+// continuedMarker is what the clause under test prints when it lets the tree through to
+// the step after it, so a refusal that stopped is told from one that merely fell through.
+const continuedMarker = "GATE-WENT-ON"
+
+// innerHTMLGateClause is the clause of scripts/check that greps web/ for innerHTML, taken
+// as the unbroken run of lines around that grep, a blank line being where one step of the
+// gate ends and the next begins. The prose comment above it comes along; a shell skips a
+// comment, and it is the rule's wording, which this test deliberately does not read.
+// Lifting the clause out is what lets it be run at all: the gate as a whole builds and
+// tests the tree it sits in.
+func innerHTMLGateClause(t *testing.T) string {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join("scripts", "check"))
+	if err != nil {
+		t.Fatalf("read the gate: %v", err)
+	}
+	lines := strings.Split(string(body), "\n")
+
+	at := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			continue // the comment above the clause is the rule's prose, not its enforcement
+		}
+		if strings.Contains(trimmed, "grep") && strings.Contains(trimmed, "innerHTML") {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
+		t.Fatal(`scripts/check has no code line grepping web/ for innerHTML: the renderer rule is remembered again, not enforced`)
+	}
+
+	start, end := at, at
+	for start > 0 && strings.TrimSpace(lines[start-1]) != "" {
+		start--
+	}
+	for end+1 < len(lines) && strings.TrimSpace(lines[end+1]) != "" {
+		end++
+	}
+	return strings.Join(lines[start:end+1], "\n")
 }
 
 // nixCheckScript is the body of devenv.nix's scripts.check.exec, between the ” quotes.

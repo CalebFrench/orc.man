@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"embed"
 	"errors"
 	"flag"
 	"fmt"
@@ -32,6 +33,14 @@ const tokenUsage = "orc.man token mint <name> [-callback URL] | orc.man token li
 // ticketLogin adds the login this server does not have yet, and which is the
 // reason it listens on loopback by default.
 const ticketLogin = "single-user-login-e5a40d7f"
+
+// webFS is the chat page: index.html, app.css and app.js, packed into the
+// binary at build, so serving it needs no files on disk and no network. The
+// server package roots its static handler on the web directory inside it
+// (server.SiteDir) and can reach nothing else in here.
+//
+//go:embed web
+var webFS embed.FS
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -422,23 +431,22 @@ func modelClient(cfg config.Config) (*model.Client, error) {
 // /health reports what the process actually has, not what config asked for, and
 // so the conversation store sits on exactly that directory — as does the token
 // table, which is loaded and handed to the server rather than opened per
-// request. The /v1 routing is the server package's to register; main owns
-// config, listen and shutdown and nothing else of the API.
-func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.Tokens) *http.ServeMux {
+// request. The /v1 routing and the embedded page are the server package's to
+// register; main owns config, listen and shutdown and nothing else of the API.
+//
+// The mux comes back wrapped in server.RejectDotSegments, and the wrap belongs
+// here rather than inside Register because that is where the whole surface is
+// assembled: a path carrying "." or ".." is refused before ServeMux can clean
+// it into the path of something else and redirect — see static.go.
+func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.Tokens) http.Handler {
 	mux := http.NewServeMux()
 	srv := server.New(store.New(dataDir), mc)
 	srv.Tokens = tokens
+	srv.Web = webFS
 	srv.Register(mux)
-	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		fmt.Fprintln(w, "hello from orc.man")
-	})
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprintf(w, "ok data_dir=%s model=%s\n", dataDir, cfg.Model.Default)
 	})
-	return mux
+	return server.RejectDotSegments(mux)
 }
