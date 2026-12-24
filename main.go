@@ -58,9 +58,14 @@ func run(args []string) error {
 // start of the `token` subcommand, and any other such word is refused rather
 // than quietly served past.
 func runWithOutput(out io.Writer, args []string) error {
-	cfg, rest, err := configAndArgs(args)
+	cfg, rest, healthcheck, err := configAndArgs(args)
 	if err != nil {
 		return err
+	}
+	// The check asks a server that is already running; it opens no data dir and
+	// takes no lock, so it can run beside the server it is checking.
+	if healthcheck {
+		return healthCheck(cfg.Server.Listen)
 	}
 	if len(rest) > 0 {
 		if rest[0] != "token" {
@@ -82,29 +87,33 @@ func runWithOutput(out io.Writer, args []string) error {
 
 // configFromFlags parses the command line and resolves the configuration. The
 // flag set is its own rather than the process default, so parsing does not
-// depend on global state.
-func configFromFlags(args []string) (config.Config, error) {
-	cfg, _, err := configAndArgs(args)
-	return cfg, err
+// depend on global state. The second result says the process was asked to check a
+// running server rather than to become one.
+func configFromFlags(args []string) (config.Config, bool, error) {
+	cfg, _, healthcheck, err := configAndArgs(args)
+	return cfg, healthcheck, err
 }
 
 // configAndArgs resolves the configuration and hands back whatever arguments
 // sat past the flags: the flag set stops at the first non-flag word, which is
-// where a subcommand begins and the flags end.
-func configAndArgs(args []string) (config.Config, []string, error) {
+// where a subcommand begins and the flags end. The bool says the -healthcheck
+// flag was given: a probe of a running server, not a server to become.
+func configAndArgs(args []string) (config.Config, []string, bool, error) {
 	flags := flag.NewFlagSet("orc.man", flag.ContinueOnError)
 	configPath := flags.String("config", "",
 		"config file (default $"+config.EnvConfig+" or ~/.config/orc.man/config.yaml)")
 	listen := flags.String("listen", "",
 		"address to listen on, overriding the config file and $"+config.EnvListen)
+	healthcheck := flags.Bool("healthcheck", false,
+		"ask the running server's /health and exit 0, or exit 1 saying why")
 	if err := flags.Parse(args); err != nil {
-		return config.Config{}, nil, err
+		return config.Config{}, nil, false, err
 	}
 	cfg, err := resolveConfig(*configPath, *listen)
 	if err != nil {
-		return config.Config{}, nil, err
+		return config.Config{}, nil, false, err
 	}
-	return cfg, flags.Args(), nil
+	return cfg, flags.Args(), *healthcheck, nil
 }
 
 // tokenCommand is orc.man token list, mint and revoke, run against the data
@@ -224,6 +233,49 @@ func stampTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
+// healthCheckTimeout sits under the Dockerfile's HEALTHCHECK --timeout, so the
+// reason a check failed is this error and not docker killing a slow probe.
+const healthCheckTimeout = 2 * time.Second
+
+// healthCheck is the container's HEALTHCHECK: one GET /health, made by the same
+// binary under the same config, so a check that passes means the listener the
+// config asked for is answering on it. The scratch image carries no curl and no
+// shell to run it in, which is why the check is a flag on the server rather than
+// a line in the Dockerfile.
+func healthCheck(listenAddr string) error {
+	url, err := healthURL(listenAddr)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: healthCheckTimeout}
+	resp, err := client.Get(url)
+	if err != nil {
+		return fmt.Errorf("health check %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("health check %s: status %d, want 200", url, resp.StatusCode)
+	}
+	return nil
+}
+
+// healthURL turns the address the server is configured to listen on into the URL
+// of its /health. A wildcard binds every address, loopback included, so those go
+// to 127.0.0.1: the one address the check reaches without depending on the
+// container's name, its IP or /etc/hosts. Anything specific is asked where it
+// listens, so a check cannot pass against a server bound elsewhere.
+func healthURL(listenAddr string) (string, error) {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return "", fmt.Errorf("health check: listen address %q: %w", listenAddr, err)
+	}
+	switch host {
+	case "", "0.0.0.0", "::":
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/health", nil
+}
+
 // serve opens the data dir and serves until ctx is done, releasing the lock on
 // every way out: the clean shutdown, the listen error that never got to accept a
 // request, and anything that ends the serve.
@@ -288,11 +340,23 @@ func serve(ctx context.Context, cfg config.Config) error {
 		}
 		return nil
 	case <-ctx.Done():
+		// Two lines, because the reader is standing outside a container: `docker stop`
+		// signals the process and waits ten seconds before it kills it, and `docker logs`
+		// is the only place to see which of the two happened. The first line says the
+		// signal reached this process; the second says the drain finished and how long it
+		// took, with the `shutdown: ...` line above it naming a request still in flight
+		// when the budget ran out. A container killed mid-drain leaves the first line
+		// without the second.
+		log.Print("orc.man shutting down")
+		started := time.Now()
+		// Five seconds of the container's ten, so an in-flight request finishes here
+		// rather than being cut off at the kill.
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("shutdown: %v", err)
 		}
+		log.Printf("orc.man stopped in %s", time.Since(started))
 	}
 	return nil
 }

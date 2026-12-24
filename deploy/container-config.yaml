@@ -1,0 +1,34 @@
+# The configuration baked into the server image at /etc/orc.man/config.yaml. That path is
+# the default inside the container - the image sets ORCMAN_CONFIG to it, and a run that
+# names its own config, with -config or with -e ORCMAN_CONFIG, replaces this one entirely
+# rather than merging over it.
+
+# Two values, and both are about being in a container rather than about any one
+# deployment:
+
+#   listen: the built-in default is loopback, and a listener on the container's loopback
+#     reaches nothing outside the container. 0.0.0.0 inside a container is not the same
+#     exposure it is on a host: it is reachable only from the networks the container is on,
+#     and only where those are published. It still carries the server's own warning -
+#     orc.man has no login yet (ticket single-user-login-e5a40d7f) - so publish it to
+#     loopback (-p 127.0.0.1:8090:8090) and put the reverse proxy in front of that.
+
+#   data_dir: /data is the volume. There is no ORCMAN_DATA_DIR, which is the only reason
+#     this file exists: with no config at all the built-in data_dir is ./data, relative to
+#     the working directory, which in a container is a path on the image's own filesystem
+#     and gone with the container.
+
+server:
+  listen: 0.0.0.0:8090
+  data_dir: /data
+
+# Left at their defaults, deliberately:
+#
+#   router.base_url is http://127.0.0.1:8000, and inside a container 127.0.0.1 is the
+#     container itself. The deployment names wherever local-router actually lives, in the
+#     file it mounts and points ORCMAN_CONFIG at. Model calls are ticket
+#     model-wiring-and-budget-c97e3b18; nothing reaches for the router today.
+#   model.default is the built-in Qwen3.8-Flash-Next.
+#
+# No secrets here, and none belongs in an image: a file mounted over this path lands in a
+# container, not in a layer.

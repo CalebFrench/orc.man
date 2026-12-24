@@ -1,0 +1,49 @@
+#!/bin/sh
+# The gate: build, vet, formatted, tests. One file, two callers - `devenv shell check`
+# runs it, and the server image's build stage runs it too (see Dockerfile), so the bar
+# a change clears on a laptop and the bar that gates `docker build` are the same bar
+# and cannot drift apart. Anything the image is to promise about this tree belongs here.
+#
+# set -eu is the part that fails a build: without it a step that fails mid-script goes
+# on to exit 0 at the end, and the image ships whatever the earlier steps left.
+set -eu
+
+# Run from the repository root however the script was reached - `devenv shell check`,
+# `./scripts/check`, or a build stage where the tree sits somewhere else entirely.
+cd -- "$(dirname -- "$0")/.."
+
+# The build writes into a scratch dir: `go build ./...` puts a binary named after the
+# module in the working directory, which dirties a tree that may be mounted read-only.
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT INT TERM
+
+go build -o "$out/" ./...
+go vet ./...
+
+# The vet under -tags routercheck covers internal/model/router_check_test.go, the
+# real-router check that no plain build compiles: it is a test file nobody builds
+# on the way to anything else, and a rot in it would be found by whoever first
+# tries to check a live router, which is the worst moment to find it. vet only
+# compiles it - the check itself reaches the network only when ./check.sh runs it.
+go vet -tags routercheck ./...
+
+# A plain `gofmt -l .` exits 0 even when it names files, so the test that the list is
+# empty is the part that gates.
+unformatted=$(gofmt -l .)
+if [ -n "$unformatted" ]; then
+  echo "not gofmt'd:" >&2
+  echo "$unformatted" >&2
+  exit 1
+fi
+
+# -race is the local bar's own, and stricter than the merge gate's on purpose: the gate
+# in config.yaml runs plain `go test ./...`, because the image it runs in carries no cgo
+# toolchain for the race runtime. So a green merge does not mean -race was run, and
+# anyone chasing a missing -race in the gate, or a devenv shell it should have had, is
+# chasing something that was never there. The server image's builder does carry gcc, so
+# this same line is a real race run there.
+#
+# The store guards each conversation with a lock, and a lost update to a Go map is a
+# crash rather than a wrong answer, so a data race here is not something a test run can
+# be lucky about.
+go test -race ./...

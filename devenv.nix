@@ -15,37 +15,18 @@
     go run .
   '';
 
-  # check: the bar a change has to clear - build, vet, formatted, tests. The build
-  # writes into a scratch dir: `go build ./...` puts a binary named after the module
-  # in the working directory, which dirties a tree that may be mounted read-only.
+  # check: the bar a change has to clear - build, vet, formatted, tests. The steps live in
+  # scripts/check, because the server image's build stage runs that same file and the two
+  # bars must not be able to drift apart; what is left here is the devenv bit of it.
   #
-  # The vet under -tags routercheck covers internal/model/router_check_test.go, the
-  # real-router check that no plain build compiles: it is a test file nobody builds
-  # on the way to anything else, and a rot in it would be found by whoever first
-  # tries to check a live router, which is the worst moment to find it.
-  # Tests run under -race: the store guards each conversation with a lock, and a lost
-  # update to a Go map is a crash rather than a wrong answer, so a data race here is
-  # not something a test run can be lucky about.
-  #
-  # This -race is the local bar's own, and stricter than the merge gate's on purpose: the
-  # gate in config.yaml runs plain `go test ./...`, because the image it runs in carries no
-  # cgo toolchain for the race runtime. So a green merge does not mean -race was run, and
-  # anyone chasing a missing -race in the gate, or a devenv shell it should have had, is
-  # chasing something that was never there.
+  # scripts/check runs the tests under -race, which is the local bar's own and stricter
+  # than the merge gate's on purpose: the gate in config.yaml runs plain `go test ./...`,
+  # because the image it runs in carries no cgo toolchain for the race runtime. So a green
+  # merge does not mean -race was run, and anyone chasing a missing -race in the gate, or a
+  # devenv shell it should have had, is chasing something that was never there.
   scripts.check.exec = ''
     cd "$DEVENV_ROOT"
-    out=$(mktemp -d)
-    trap 'rm -rf "$out"' EXIT
-    go build -o "$out/" ./...
-    go vet ./...
-    go vet -tags routercheck ./...
-    unformatted=$(gofmt -l .)
-    if [ -n "$unformatted" ]; then
-      echo "not gofmt'd:" >&2
-      echo "$unformatted" >&2
-      exit 1
-    fi
-    go test -race ./...
+    exec ./scripts/check
   '';
 
   enterTest = ''

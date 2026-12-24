@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -221,9 +223,12 @@ func TestConfigFromFlags(t *testing.T) {
 		"model:\n  default: FileModel-1\n")
 
 	t.Run("no flags, no file: the defaults", func(t *testing.T) {
-		got, err := configFromFlags(nil)
+		got, healthcheck, err := configFromFlags(nil)
 		if err != nil {
 			t.Fatalf("configFromFlags: %v", err)
+		}
+		if healthcheck {
+			t.Error("with no flags the process is asked to serve, not to check")
 		}
 		if got != config.Default() {
 			t.Errorf("config = %+v, want the defaults %+v", got, config.Default())
@@ -231,7 +236,7 @@ func TestConfigFromFlags(t *testing.T) {
 	})
 
 	t.Run("-config supplies the rest", func(t *testing.T) {
-		got, err := configFromFlags([]string{"-config", path})
+		got, _, err := configFromFlags([]string{"-config", path})
 		if err != nil {
 			t.Fatalf("configFromFlags: %v", err)
 		}
@@ -252,7 +257,7 @@ func TestConfigFromFlags(t *testing.T) {
 
 	t.Run("-listen wins over the environment and the file", func(t *testing.T) {
 		t.Setenv(config.EnvListen, "127.0.0.1:2222")
-		got, err := configFromFlags([]string{"-listen", "127.0.0.1:3333", "-config", path})
+		got, _, err := configFromFlags([]string{"-listen", "127.0.0.1:3333", "-config", path})
 		if err != nil {
 			t.Fatalf("configFromFlags: %v", err)
 		}
@@ -265,7 +270,7 @@ func TestConfigFromFlags(t *testing.T) {
 	})
 
 	t.Run("a bad file named by -config is an error, not a default", func(t *testing.T) {
-		if _, err := configFromFlags([]string{"-config", writeConfig(t, "model:\n  defualt: X-1\n")}); err == nil {
+		if _, _, err := configFromFlags([]string{"-config", writeConfig(t, "model:\n  defualt: X-1\n")}); err == nil {
 			t.Fatal("configFromFlags accepted a file with an unknown key")
 		}
 	})
@@ -298,7 +303,7 @@ func TestHarnessConfigInTheWorkingDirectoryIsIgnored(t *testing.T) {
 			}
 			t.Chdir(repo)
 
-			got, err := configFromFlags(nil)
+			got, _, err := configFromFlags(nil)
 			if err != nil {
 				t.Fatalf("configFromFlags with %s present: %v (%s)", filepath.Join(repo, "config.yaml"), err, tc.why)
 			}
@@ -931,4 +936,82 @@ func TestRunStopsOnSIGTERMAndReleasesTheLock(t *testing.T) {
 	if _, err := os.Stat(dir); err != nil {
 		t.Errorf("data dir removed on exit: %v", err)
 	}
+}
+
+// The other half of a graceful stop is that you can see it happen. `docker stop` signals the
+// process and waits ten seconds before it kills it, and `docker logs` is the only place a
+// reader can tell the two apart, so the shutdown says so when it starts and again when the
+// drain finishes - and says so well inside the container's grace, not at the end of it.
+func TestRunLogsAPromptShutdown(t *testing.T) {
+	clearEnv(t)
+	dir := filepath.Join(t.TempDir(), "data")
+	addr := freeAddr(t)
+	path := writeConfig(t, "server:\n  data_dir: "+dir+"\n")
+	logged := captureLog(t)
+
+	done := make(chan error, 1)
+	go func() { done <- run([]string{"-config", path, "-listen", addr}) }()
+	awaitHealth(t, addr, done)
+
+	signalled := time.Now()
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("SIGTERM: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run after SIGTERM = %v, want a clean stop", err)
+		}
+		// Two seconds, not docker's ten: a stopped server with nothing in flight
+		// returns as soon as the listener closes, and an operator should not have to
+		// watch a container sit at the kill timer to find out it had shut down.
+		if took := time.Since(signalled); took > 2*time.Second {
+			t.Errorf("run took %s to return after SIGTERM, want a stop prompt enough to sit "+
+				"inside a container manager's grace", took)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return after SIGTERM")
+	}
+
+	text := logged.String()
+	if !strings.Contains(text, "orc.man shutting down") {
+		t.Errorf("the log after SIGTERM does not say the signal reached the process:\n%s", text)
+	}
+	if !strings.Contains(text, "orc.man stopped in ") {
+		t.Errorf("the log after SIGTERM does not say the drain finished:\n%s", text)
+	}
+	// The order is the point: a reader who sees the first line and not the second is
+	// looking at a shutdown that was killed rather than completed.
+	if start, end := strings.Index(text, "shutting down"), strings.Index(text, "stopped in"); end < start {
+		t.Errorf("the log reports the completed drain before the signal:\n%s", text)
+	}
+}
+
+// logCapture is where a test sends the standard logger while it wants to read what the
+// process logged rather than have it join the test output.
+type logCapture struct {
+	mu   sync.Mutex
+	body strings.Builder
+}
+
+func (c *logCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.body.Write(p)
+}
+
+func (c *logCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.body.String()
+}
+
+// captureLog points the standard logger at a capture until the test ends.
+func captureLog(t *testing.T) *logCapture {
+	t.Helper()
+	c := &logCapture{}
+	out := log.Writer()
+	log.SetOutput(c)
+	t.Cleanup(func() { log.SetOutput(out) })
+	return c
 }
