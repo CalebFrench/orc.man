@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"orc.man/internal/compact"
 )
 
 // clearEnv leaves the environment with nothing that could supply a value, so
@@ -67,6 +69,8 @@ model:
   system_prompt: Be brief.
   timeout: 45s
   max_context_tokens: 8000
+compaction:
+  method: text
 `)
 
 	got, err := Load(path)
@@ -82,6 +86,7 @@ model:
 			Timeout:          Duration(45 * time.Second),
 			MaxContextTokens: 8000,
 		},
+		Compaction: Compaction{Method: "text"},
 	}
 	if got != want {
 		t.Errorf("Load gave %+v, want %+v", got, want)
@@ -373,6 +378,9 @@ func TestTheDefaultsAreWhatTheApplicationStartsWith(t *testing.T) {
 		{"model.default", got.Model.Default, DefaultModel},
 		{"model.timeout", got.Model.Timeout.Std(), 60 * time.Second},
 		{"model.max_context_tokens", got.Model.MaxContextTokens, 0},
+		// A conversation that outgrows its window is carried on, and by default the
+		// handoff is asked for as one forced tool call rather than as prose.
+		{"compaction.method", got.Compaction.Method, DefaultCompactionMethod},
 		// The key is the one value that is a secret, so the default is that
 		// there is none: no header, no credential in a file nobody wrote.
 		{"router.api_key", got.Router.APIKey, ""},
@@ -502,5 +510,43 @@ func TestRouterAPIKeyIsOptionalAndOnlyComesFromItsKey(t *testing.T) {
 	}
 	if got.Router.BaseURL != DefaultRouterBaseURL {
 		t.Errorf("base_url = %q, want the default beside a key of its own", got.Router.BaseURL)
+	}
+}
+
+// compaction.method has a key, a default, and no opinion of its own about which values
+// are legal: Load reports what the file said and serve refuses a method nobody wrote at
+// startup, naming the key and the two values it takes (see main_test.go). What is checked
+// here is the one thing config cannot delegate — that the default it hands on is a method
+// internal/compact actually implements. The default is written as a string in this package
+// rather than imported from there, because compact imports the model client and the model
+// client's real-router check imports this package; this test is what stops the two ends of
+// that decision drifting apart.
+func TestCompactionMethodHasAKeyAndADefault(t *testing.T) {
+	if Default().Compaction.Method != "tool" {
+		t.Errorf("compaction.method default = %q, want tool", Default().Compaction.Method)
+	}
+
+	for _, method := range compact.Methods() {
+		clearEnv(t)
+		got, err := Load(writeConfig(t, "compaction:\n  method: "+method+"\n"))
+		if err != nil {
+			t.Fatalf("Load compaction.method %s: %v", method, err)
+		}
+		if got.Compaction.Method != method {
+			t.Errorf("compaction.method = %q, want %q", got.Compaction.Method, method)
+		}
+		if _, err := compact.NewStrategy(method, nil); err != nil {
+			t.Errorf("a file can say compaction.method %q but compact refuses it: %v", method, err)
+		}
+	}
+
+	clearEnv(t)
+	got, err := Load(writeConfig(t, "compaction:\n  method: \"\"\n"))
+	if err != nil {
+		t.Fatalf("Load an empty compaction.method: %v", err)
+	}
+	if got.Compaction.Method != DefaultCompactionMethod {
+		t.Errorf("compaction.method = %q, want the built-in %q to stand: an empty value is no value",
+			got.Compaction.Method, DefaultCompactionMethod)
 	}
 }

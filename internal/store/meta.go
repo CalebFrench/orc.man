@@ -24,6 +24,32 @@ type Meta struct {
 	// Model overrides the configured default model for this conversation.
 	Model string `json:"model,omitempty"`
 
+	// Continues is the id of the conversation this one was compacted from. It is set
+	// on a conversation a compaction created and on nothing else: the handoff that
+	// opens such a conversation is text someone wrote and this is what says so — see
+	// internal/compact for who writes it and Compaction for how it was made.
+	//
+	// One id and not a chain: A continues B reads B's own Continues if anybody needs
+	// the whole lineage, so a conversation names its one predecessor and the history
+	// of cut-overs is walked, not stored twice.
+	Continues string `json:"continues,omitempty"`
+
+	// ContinuedBy is the id of the conversation that carries on from this one. It is
+	// what makes a compacted conversation closed rather than merely old: it is written
+	// as the cut-over's last step, and one conversation gets one value here, so an
+	// existing one means the conversation has been compacted already and gets no
+	// second child.
+	//
+	// The old conversation keeps its log and its next_seq untouched — compacting
+	// appends nothing to it — so this pointer plus the child's handoff is the whole of
+	// what the cut-over changed about the conversation it read.
+	ContinuedBy string `json:"continued_by,omitempty"`
+
+	// Compaction records how this conversation's handoff came to be: the method that
+	// wrote it and the two token counts the call reported. Nil for a conversation
+	// nobody compacted.
+	Compaction *Compaction `json:"compaction,omitempty"`
+
 	// LastPromptTokens is what the router said the last call for this
 	// conversation measured: usage.prompt_tokens of the most recent completion,
 	// replaced whole by every call that reported one. It is a reported count and
@@ -54,6 +80,49 @@ type Meta struct {
 	// crash inside the recovery cannot hand the lost seq to a later entry. Like a seq, a
 	// value near the top of int64 is not supported (see Entry.Seq).
 	NextSeq int64 `json:"next_seq"`
+}
+
+// Compaction is the record left on a conversation opened by a handoff, written when
+// the cut-over happens and never recomputed afterwards: the handoff is stored text
+// (see the note on Meta.Continues), and so are the numbers that came back with it.
+//
+// They are kept because a handoff is the one piece of a conversation nobody can
+// check by reading it. "Did the summary fit, and did it replace something much
+// longer?" is answerable from these three numbers and from nothing else.
+//
+// All three are always written, including a zero, and the json tags say so: a consumer
+// told "a compacted conversation carries these three" should get three fields back, not
+// two and an absence. A first turn that overflowed has no earlier `last_prompt_tokens` to
+// copy and records 0, which is the true answer to "what did the conversation measure
+// before it was carried on?" — and a router that reported no usage at all leaves
+// `handoff_tokens` at 0 rather than the reader guessing whether nobody asked or nobody
+// answered.
+type Compaction struct {
+	// Method is the compaction method that wrote the handoff — what
+	// compaction.method said when the cut-over ran, recorded rather than read back:
+	// a handoff written with `tool` stays in a conversation after the deployment
+	// moves to `text`.
+	Method string `json:"method"`
+
+	// FromPromptTokens is the continued conversation's last_prompt_tokens at the
+	// moment of the cut-over: the router's own count of the history the handoff
+	// replaces. It is copied rather than read from the old conversation on demand
+	// because that number is replaced by every later call, and the comparison a
+	// person wants is the one against what this handoff replaced.
+	FromPromptTokens int `json:"from_prompt_tokens"`
+
+	// HandoffTokens is usage.completion_tokens of the call that wrote the handoff —
+	// the router's count of the handoff text itself, which is what the 500-token
+	// request is measured against. A handoff over it is stored as it stands and
+	// logged, not cut (see internal/compact).
+	//
+	// It is the router's count of what the call wrote, which on a router that thinks
+	// out loud is more than the text stored: such a router counts its reasoning tokens
+	// in `completion_tokens`, so this number can exceed the handoff it describes and the
+	// over-cap line can fire on a handoff that is not actually over cap. The number is
+	// still the one the request was measured against, and it is reported rather than
+	// corrected here — see internal/compact's note on the same figure.
+	HandoffTokens int `json:"handoff_tokens"`
 }
 
 // Delivery is the delivery record for one offer's answer. Status and retry counts

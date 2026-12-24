@@ -276,6 +276,26 @@ type NewConversation struct {
 	Owner         string
 	SourceSession string
 	Model         string
+
+	// Continues is the id of the conversation this one is compacted from, recorded on
+	// the meta as it is written for the first time. It is here rather than set
+	// afterwards because the conversation a cut-over creates must never be seen — by a
+	// reader, or by the next cut-over — without its lineage: a child that exists and
+	// does not say where it came from is a conversation somebody has to guess about.
+	//
+	// Storage does not check that the id names anything. It is the cut-over that knows
+	// the conversation it read, and storage's rule about ids a caller supplies in a
+	// value it also writes (SourceSession, LiveOffer) is to keep the value, not to
+	// adjudicate it.
+	Continues string
+
+	// Compaction is what the cut-over that creates this conversation recorded about
+	// itself: the method that wrote the handoff, what the conversation it continues
+	// measured, and what the handoff measured. It lands in the first meta.json for the
+	// same reason Continues does — a conversation of this kind that exists without its
+	// numbers is one somebody has to reconstruct. An ordinary conversation leaves it
+	// nil, and nil means it was never compacted from anything.
+	Compaction *Compaction
 }
 
 // Create starts a conversation, writes its meta.json and returns it. The id is
@@ -297,8 +317,16 @@ func (s *Store) Create(nc NewConversation) (*Meta, error) {
 		Owner:         owner,
 		SourceSession: nc.SourceSession,
 		Model:         nc.Model,
+		Continues:     nc.Continues,
+		Compaction:    nc.Compaction,
 		Created:       now,
 		Updated:       now,
+	}
+	if nc.Compaction != nil {
+		// Copied, so a caller that keeps its record and changes it cannot change what
+		// this conversation says about itself.
+		rec := *nc.Compaction
+		m.Compaction = &rec
 	}
 	if bad := metaTextProblem(m); bad != "" {
 		// No conversation id yet: this is a Create that never started one.
@@ -788,7 +816,12 @@ func metaTextProblem(m *Meta) string {
 		{"owner", m.Owner},
 		{"source_session", m.SourceSession},
 		{"model", m.Model},
+		{"continues", m.Continues},
+		{"continued_by", m.ContinuedBy},
 		{"live_offer", m.LiveOffer},
+	}
+	if m.Compaction != nil {
+		fields = append(fields, textProblem{"compaction.method", m.Compaction.Method})
 	}
 	offers := make([]string, 0, len(m.Deliveries))
 	for offer := range m.Deliveries {

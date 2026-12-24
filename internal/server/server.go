@@ -48,6 +48,7 @@ import (
 	"time"
 
 	"orc.man/internal/authz"
+	"orc.man/internal/compact"
 	"orc.man/internal/model"
 	"orc.man/internal/store"
 	"orc.man/internal/transcript"
@@ -106,6 +107,16 @@ type Server struct {
 	// with no tokens: every source request gets the same 401 the table itself
 	// would hand out. Set it after New and before use, the way Warn is set.
 	Tokens *authz.Tokens
+
+	// Compact carries a conversation that has filled its working window on to a new
+	// one: internal/compact wired from compaction.method, which is what main does.
+	//
+	// nil leaves a conversation to grow. The over-window line is still said, and
+	// nothing else happens — the same server as before compaction existed, which is
+	// what a caller that did not ask for compaction gets, and what a test of the turn
+	// wants: a turn that compacts makes two model calls, and a test about what one turn
+	// sends should not be paying for a second one it is not asserting on.
+	Compact *compact.Compactor
 
 	// Warn receives one line per failure a person is told about in general
 	// terms only — the store's detail, which may quote a path, is for the log.
@@ -621,40 +632,95 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, author stri
 		return
 	}
 
+	// The conversation this turn belongs to, which the rest of the handler writes to.
+	// It is the one the request named, and one path below is the exception: a call the
+	// model refused for want of context is answered by carrying the conversation on and
+	// asking again, and the turn that comes back then lives in the new conversation.
+	conversation := id
+
+	// The conversation this turn compacted into, which the response reports. The overflow
+	// path below fills it in as it moves the turn; the trigger at the end fills it in for a
+	// turn that answered and left the conversation too long.
+	compactedInto := ""
+
 	reply, err := s.Model.Complete(r.Context(), model.Request{
 		// A conversation that names a model is called with it, so the router's
 		// n_ctx for that model and not the default one is what the call is
 		// budgeted against; empty hands the choice to the configured default.
 		Model:        meta.Model,
-		Conversation: id,
+		Conversation: conversation,
 		Messages:     messages,
 	})
+	if err != nil && errors.Is(err, model.ErrContextOverflow) {
+		// The one failure this handler can answer with work of its own. The transcript
+		// did not fit; a handoff is what fits, so the conversation is compacted once and
+		// the call made again once, against the new conversation — whose whole history is
+		// the handoff, plus this message, which is all of the old transcript the retry
+		// needs beyond it. Nothing has been appended yet, so a turn that ends up in the
+		// new conversation leaves the old one exactly as it was.
+		//
+		// Once, and only once: a conversation that overflows on a handoff cannot be fixed
+		// by a second handoff of the same handoff, and a retry that retries turns one
+		// refused request into a loop against the router.
+		if retried, next, ok := s.compactAndRetry(r.Context(), conversation, meta.Model, content); ok {
+			conversation, reply, err = next, retried, nil
+			compactedInto = next
+		}
+	}
 	if err != nil {
-		s.replyUpstream(w, id, err)
+		s.replyUpstream(w, conversation, err)
 		return
 	}
 
-	if _, err := s.Store.Append(id, store.Entry{
+	if _, err := s.Store.Append(conversation, store.Entry{
 		Role:    store.RoleUser,
 		Author:  author,
 		Content: content,
 	}); err != nil {
-		s.replyStoreError(w, "post message to conversation", id, err)
+		s.replyStoreError(w, "post message to conversation", conversation, err)
 		return
 	}
 
-	turn, isOffer, err := s.appendTurn(id, reply)
+	turn, isOffer, err := s.appendTurn(conversation, reply)
 	if err != nil {
-		s.replyStoreError(w, "store the reply in conversation", id, err)
+		s.replyStoreError(w, "store the reply in conversation", conversation, err)
 		return
 	}
 
 	// The count the router reported goes on the meta, and so does any offer the
 	// turn left live — noteTurn, shared with the streamed path so the two
-	// cannot record the same turn two different ways.
-	s.noteTurn(id, reply, turn, isOffer)
+	// cannot record the same turn two different ways. It is written to the
+	// conversation the turn landed in, which is the one the request named except
+	// after an overflow, where the retry answered out of the new one.
+	s.noteTurn(conversation, reply, turn, isOffer)
 
-	out := messageReply{LastPromptTokens: reply.PromptTokens}
+	// The turn is stored and the caller has their answer in hand, so this is where a
+	// conversation that has filled its working window is carried on to a new one —
+	// after the reply, never instead of it: a compaction that failed leaves a turn that
+	// happened, and the person reading this response has what they asked for either way.
+	//
+	// Measured against the window of the model this turn used, because that is the
+	// model the next call in this conversation will use. The count compared is the one
+	// the router reported for the call that just landed, which is the only measurement of
+	// this conversation's length that anybody has.
+	switch {
+	case compactedInto != "":
+		// The turn already moved. Measuring the retry again against a conversation that opens
+		// with one handoff would be a check of a number that means nothing yet, and a second
+		// cut-over of the same turn is not a thing a turn needs.
+	case s.Compact == nil:
+		// No compaction wired, so the conversation keeps growing — and noteTurn has
+		// already said so, one line naming the number and the window it passed, which
+		// is what the waited and streamed paths share.
+	case s.Compact.Due(reply.Budget, reply.PromptTokens):
+		compactedInto = s.compactConversation(r.Context(), conversation, compact.ReasonWindow)
+	}
+
+	out := messageReply{
+		LastPromptTokens: reply.PromptTokens,
+		Conversation:     conversation,
+		CompactedInto:    compactedInto,
+	}
 	if isOffer {
 		out.Offer = &turn
 	} else {
@@ -678,6 +744,21 @@ type messageReply struct {
 	// LastPromptTokens mirrors the same value on the conversation's meta: what
 	// usage.prompt_tokens said about the call that just answered.
 	LastPromptTokens int `json:"last_prompt_tokens"`
+
+	// Conversation is the conversation the entry above was stored in. It is the one the
+	// request posted to, except when the model refused the first call for want of
+	// context: that turn answered out of the new conversation the overflow was compacted
+	// into, and the id is the only place a caller can learn that the entry it is holding
+	// is not in the conversation it asked about.
+	Conversation string `json:"conversation"`
+
+	// CompactedInto is the conversation created to carry this one on after the turn that
+	// is being answered here — a conversation that filled its working window, which is
+	// where the next message belongs. It is absent whenever nothing was created, and it
+	// is a report rather than a redirect: nothing in this response makes the next post go
+	// anywhere it was not already going, and until the repoint ticket the source of a
+	// compacted conversation keeps appending to the old one.
+	CompactedInto string `json:"compacted_into,omitempty"`
 }
 
 // appendTurn stores what the model said and says which kind of entry it was.

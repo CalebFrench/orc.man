@@ -332,7 +332,11 @@ func (s *Server) streamTurn(w http.ResponseWriter, r *http.Request, author, id s
 
 	s.noteTurn(id, reply, turn, isOffer)
 
-	out := messageReply{LastPromptTokens: reply.PromptTokens}
+	// Conversation names where the entry above actually landed: a stream writes to the
+	// conversation it was posted to, and carries no compacted_into — the window trigger
+	// lives on the waited path (see postMessage), so a streamed turn never reports a
+	// cut-over, and an over-long one is answered when it refuses.
+	out := messageReply{LastPromptTokens: reply.PromptTokens, Conversation: id}
 	if isOffer {
 		out.Offer = &turn
 	} else {
@@ -370,10 +374,14 @@ func (s *Server) storePartial(id, text string) {
 }
 
 // noteTurn records what the turn measured and which offer it left live, the
-// meta write and the working-window line both paths make. A failed meta write
-// does not fail the turn — see the long comment at the same place in
-// postMessage — and the window is a log line and nothing more until
-// conversation-compaction-e421c72c says otherwise.
+// meta write both paths make. A failed meta write does not fail the turn — see
+// the long comment at the same place in postMessage.
+//
+// The working-window line is for a server with no compaction wired: without it a
+// conversation that grows past its window is silent until the router refuses it.
+// With compaction wired the line would be a contradiction on the turn that
+// triggers a cut-over, which is the same event said properly — postMessage's
+// trigger, and internal/compact's log naming both conversations and both numbers.
 func (s *Server) noteTurn(id string, reply *model.Reply, turn store.Entry, isOffer bool) {
 	if err := s.Store.UpdateMeta(id, func(m *store.Meta) error {
 		m.LastPromptTokens = reply.PromptTokens
@@ -384,9 +392,9 @@ func (s *Server) noteTurn(id string, reply *model.Reply, turn store.Entry, isOff
 	}); err != nil {
 		s.warnf("record last_prompt_tokens on conversation %s: %v", id, err)
 	}
-	if reply.PromptTokens > reply.Budget.Working {
+	if s.Compact == nil && reply.PromptTokens > reply.Budget.Working {
 		s.warnf("conversation %s: last call reported %d prompt tokens, over the %d-token working window for model %s "+
-			"(n_ctx %d): ticket conversation-compaction-e421c72c is what shortens it; nothing here does",
+			"(n_ctx %d): ticket conversation-compaction-e421c72c is what shortens it; this server has no compaction wired",
 			id, reply.PromptTokens, reply.Budget.Working, reply.Budget.Model, reply.Budget.NCtx)
 	}
 }

@@ -841,9 +841,9 @@ func TestReplyTurnAsksAboutTheOffer(t *testing.T) {
 	if got := ts.entries(event.ConversationID)[1]; got.Role != store.RoleAssistant || got.Content != "Merged, and the fixture is green." {
 		t.Errorf("the turn stored %+v, want the model's sentence as an assistant entry", got)
 	}
-	req := ts.Upstream.lastRequest(t)
+	req := ts.Upstream.LastRequest(t)
 
-	texts := req.texts()
+	texts := req.Texts()
 	last := texts[len(texts)-1]
 	if last != "user: How should I finish run 7c4eacc0?" {
 		t.Errorf("the turn was asked with %q as its last message, want the offer's question", last)
@@ -909,7 +909,7 @@ func TestReplyAfterAnOutcomeUsesTheClosedRoundTrip(t *testing.T) {
 		t.Fatalf("no model turn for an outcome that asked for one: %d completions, %d entries",
 			ts.Upstream.Completions(), len(ts.entries(offer.ConversationID)))
 	}
-	texts := ts.Upstream.lastRequest(t).texts()
+	texts := ts.Upstream.LastRequest(t).Texts()
 	if len(texts) != 4 {
 		t.Fatalf("the turn was called with %d messages, want the closed round-trip: %q", len(texts), texts)
 	}

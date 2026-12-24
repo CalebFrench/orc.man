@@ -181,9 +181,8 @@ error, so a conversation on its own model is never reported against the deployme
   called. An entry with no usable `n_ctx`, and a router that does not carry the model at all, are
   refused at start naming the entry, and again on the call. `model.max_context_tokens` is a working
   window and not an override: the smaller of the two decides, and a window wider than the model
-  holds is a mistake that is never reached. Doing anything with the window — compacting a
-  conversation that has outgrown it — is ticket `conversation-compaction-e421c72c`. Nothing here
-  estimates tokens or cuts a prompt; `transcript.Fit` is not in this ticket.
+  holds is a mistake that is never reached. What is done with the window is under "Compaction".
+  Nothing here estimates tokens or cuts a prompt.
 - Every request declares one function tool, `ask_user` — `{prompt, options: [{name, detail?}]}` —
   with `tool_choice: "auto"`, and declares no `reply` knob: a model able to answer a question has
   no reason to ask one. A reply with `finish_reason: "tool_calls"` naming `ask_user` becomes a
@@ -211,7 +210,7 @@ error, so a conversation on its own model is never reported against the deployme
   llama.cpp's `server_context_full`, its "exceeds the available context size" sentence, the OpenAI
   `context_length_exceeded` code — and never a bare `n_ctx`, `context_length` or "too many tokens":
   a rate limit says the last of those, a parameter complaint can say the other two, and a false mark
-  would make `conversation-compaction-e421c72c` shorten a conversation that fitted. An unrecognised
+  would make compaction shorten a conversation that fitted. An unrecognised
   refusal is an ordinary failure, which costs a retry and no history.
   Any other 4xx, 5xx, timeout or cancelled caller is `model.ErrUpstream`, and the endpoint answers
   502 naming the conversation and passing the router's own sentence through as `detail`. A failed
@@ -222,6 +221,108 @@ error, so a conversation on its own model is never reported against the deployme
   that protects its completions often protects its list too. The key is cut out of anything the
   router says back — including a router that quotes the key inside its own error message — before
   that text reaches a response body or a log line.
+
+## Compaction
+
+A conversation that has filled its working window is carried on to a new one by a handoff: one
+model call that reads the whole projected history and writes a short summary, which becomes the
+first entry of the new conversation. `internal/compact` holds it — the strategy that asks for the
+handoff, and the cut-over that writes what comes after it. `internal/server` decides when.
+
+- `compaction.method` picks the strategy and defaults to `tool`. `tool` sends one request carrying
+  the projected history, declares exactly one function `compact` taking `{summary: string}`, and
+  pins `tool_choice` to that function so the answer cannot arrive as prose; the handoff is the
+  `summary` inside the call's `arguments`. `text` sends the same history, declares no tools and
+  sends no `tool_choice` at all — neither key present, not empty ones — and the handoff is the
+  assistant's `content`. Neither offers `ask_user`: an offer offered to a summariser is a question
+  with nobody there to answer it, and a model that invents the call anyway is ignored rather than
+  answered.
+- The handoff is asked for in a fixed shape — `doing:`, `done:`, `in the middle of:`,
+  `open questions:` — in under 500 tokens, facts over retelling. One over the cap is stored as it
+  stands and said once, naming the conversation: the text a conversation opens with stays the text
+  its model wrote, and the tail is exactly what a cut at 500 would remove.
+- **Why `tool` is the default, and what that was measured on.** A forced `tool_choice` is not
+  honoured the same way by every OpenAI-compatible backend, so this is a claim about a router and
+  not about the wire format: on the deployment this application is developed against, the named
+  object form (`{"type":"function","function":{"name":"compact"}}`) **is** honoured — measured on
+  `Qwen3.8-Flash-Next` on 2026-12-24, the compaction call came back `finish_reason: tool_calls` with
+  `arguments.summary` holding exactly the four labelled lines, and the same history with no tools
+  offered at all answered in prose in the same four lines. Both halves are re-checked by
+  `./check.sh`, which fails and says to switch to `compaction.method: text` on a router that
+  ignores the named form rather than leaving it to surface as a conversation that could not be
+  carried on. The address of the router that answered is deliberately not in this file; the model
+  and the date are, because those are what a renewal can disagree with.
+- The same measurements recorded two things about that router worth stating rather than
+  quietly working around, both of them about `usage`:
+  - the tools declaration is charged to the prompt. One history measured 673 prompt tokens asked
+    with `compact` declared and 338 with nothing declared, so switching methods saves about a
+    third of a compaction call's prompt and nothing else — the compaction is not charged against
+    the conversation's own `last_prompt_tokens` either way.
+  - `usage.completion_tokens` counts more than the text that gets stored, because the model
+    reasons before it answers and this router counts those tokens: 334 reported for a summary of
+    roughly 176 tokens, 977 for one of roughly 101. So `meta.compaction.handoff_tokens` is an
+    upper bound on the stored handoff rather than its length, and **the over-cap line can fire
+    about a handoff that is nowhere near 500 tokens of text** — expect it on a reasoning model,
+    and read it as "this call wrote a lot", not as "the summary is too long". The number stored
+    is still the one the 500-token request was asked against, because it is the router's count of
+    what it charged; the correction, if the noise ever matters, is
+    `usage.completion_tokens_details.reasoning_tokens`, which this router reports and this
+    application does not read.
+- The cut-over is outside the strategy and is four steps: create a new conversation, write the
+  handoff as its first entry, set the child's `meta.continues` to the old id, set the old
+  `meta.continued_by` to the new one. The child inherits owner and model and carries the old title
+  with ` (continued)` on it, so a list shows a long conversation as one conversation rather than two
+  unrelated ones, and records
+  `meta.compaction` as `{method, from_prompt_tokens, handoff_tokens}`: the method that wrote the
+  handoff, the old conversation's own `last_prompt_tokens`, and the handoff's length as the
+  compaction call's `usage.completion_tokens` reported it. All three are always in the stored meta,
+  zeros included — a turn that overflowed before any call of it reported a length has no earlier
+  number to copy, and a key left out would read as a record that was never made rather than as a
+  measurement that came out at nothing. Both pointers come back from
+  `GET /v1/conversations/{id}`, so the lineage is walkable from either end.
+- Compaction appends nothing to the conversation it reads. Its log, its seq counter and every other
+  meta field are what they were, apart from the one pointer: the old conversation still projects
+  exactly as it did before it was carried on, and the whole history is two logs rather than one
+  rewritten one.
+- Two refusals happen before anything is asked of the model, and create nothing. A conversation with
+  a live offer is not compacted, and the refusal names the `offer_id` — that answer lands in the old
+  conversation, so a choice somebody is making would end up belonging to no history that continues
+  anything. A conversation that already has a child gets no second one: the refusal names the child
+  that exists rather than writing a fresh handoff and orphaning the first. One conversation is cut
+  over one at a time, so that second rule holds of two turns that cross the threshold together and
+  not only of two requests made one after the other — without the lock both would read "no child
+  yet", both would pay for a handoff, and the loser would leave a child no parent names. Two
+  different conversations are cut over in parallel; the lock is per conversation.
+- The handoff is stored text, never recomputed. Projecting a new conversation twice gives
+  byte-identical messages, and gives the same ones after the old conversation went on talking,
+  because the child's history is its own log.
+- The trigger runs after a reply is appended, never instead of it. Once `last_prompt_tokens` passes
+  0.8 of the working window for the model the next call will use, the conversation is carried on and
+  the turn's response reports `compacted_into`. The fifth left over is room for the handoff call
+  itself, whose prompt is the whole conversation: measured against the window it exists to relieve,
+  compaction would overflow on the way to fixing an overflow. A turn already stored is not taken
+  back because its compaction failed — that is a log line, and a turn that happened.
+- A call the model refused for want of context is compacted once and retried once. The retry is
+  asked of the new conversation — whose whole history is the handoff — plus the message that was
+  being posted, and the turn is stored there; the old conversation never received it, because this
+  happens before anything is appended. A retry that retried would turn one refused request into a
+  loop against the router, and a conversation that overflows on its own handoff has a window smaller
+  than the shortest summary of itself, which is a fact about the window. If the cut-over or the
+  retry fails the caller keeps the overflow refusal it came with, mark and all: "compaction did not
+  work" is a worse and less true reason than the one the router gave.
+- Nothing to measure against is nothing to compact: a model entry that reported no usable length
+  reaches the trigger with no working window and is never carried on. When `model.max_context_tokens`
+  is unset the window is the model's whole `n_ctx`, so the line a conversation gets cut at is
+  0.8 × `n_ctx` — and that is logged once per model, because a threshold nobody set is a decision
+  somebody else made.
+- **A source keeps appending to the old conversation.** `compacted_into` is a report, not a
+  redirect, and `conversation` in the same response names whichever conversation the entry being
+  handed back was stored in; neither changes where the next request goes. There is no repoint
+  endpoint in this version, so a source holding an id keeps posting to the conversation it has — it
+  is answered from the old log and stored there, next to the entries the handoff summarised — and
+  when that log overflows there is nothing left to do with it, because that conversation already has
+  its one child and the refusal says so. The lineage is on both metas precisely so a later ticket
+  can move a source; who moves, and when, and what the source is told, is that ticket's decision.
 
 ## Storage, notifications, auth
 
@@ -235,7 +336,8 @@ error, so a conversation on its own model is never reported against the deployme
 ## Not in this version
 
 Offer expiry, multi-select, free-text answers, multiple users, editing or deleting history,
-search, retention, offline use.
+search, retention, offline use, and repointing a source at the conversation a compacted one was
+carried on to — see "Compaction".
 
 ## Status
 
@@ -264,6 +366,8 @@ model:
   system_prompt: ""                 # the first message of every call when non-empty, no message at all when empty
   timeout: 60s                      # one call, dial to last byte; written 90, 90s or 1m30s, and 0 means the default
   max_context_tokens: 0             # working window; 0 leaves a conversation the router's whole n_ctx
+compaction:
+  method: tool                    # tool | text: how a handoff is asked for, see "Compaction"
 ```
 
 Precedence is flag, then environment, then file, then built-in default. One YAML document per
@@ -273,6 +377,9 @@ a duration that means nothing rather than one that means wait forever.
 
 `router.base_url`, `model.default` and `model.timeout` are what every call needs, so a wiring
 missing one is refused at start with an error naming the key to edit, before the data dir is made.
+`compaction.method` is refused the same way when it names neither of the two methods — the key and
+both values are in the error — because a method nobody wrote does not get to run as some other
+method, and the shape of a handoff is a slow way to find out which one a deployment ran.
 What can be missing is worth stating plainly: no config file clears a built-in default, since an
 empty value leaves the default standing. A server started with no config at all therefore calls
 `DefaultRouterBaseURL` with `DefaultModel`, and the start-time refusal fires on an empty value that
@@ -323,7 +430,9 @@ arrive together — the projection of the log, one model call, then both entries
 first — so a conversation's log never holds a message the model was asked about without the answer
 that came back, and a failed call leaves the log exactly as it was. The reply is
 `{"entry": {...}, "last_prompt_tokens": n}` for an assistant turn and `{"offer": {...}, ...}` when
-the model called `ask_user`; the offer becomes the conversation's live offer.
+the model called `ask_user`; the offer becomes the conversation's live offer. Every reply also names
+the conversation its entry was stored in (`conversation`) and, when the turn left that conversation
+carried on to a new one, the new id (`compacted_into`) — see "Compaction".
 
 A body asking `{"content": ..., "stream": true}` gets that same turn arriving in pieces: the answer
 is `application/x-ndjson`, a `{"delta": "..."}` line per piece as it arrives, then exactly one
@@ -352,10 +461,11 @@ went to a running local-router as one real call and `Qwen3.8-Flash-Next` answere
 tool results said, so `assistant.tool_calls` and `role: tool` on input need no second projection
 path. The address of the router that answered is nowhere in this file, and `./check.sh` is how that
 class of claim gets renewed.
-`Fit`, the budget cut over these messages, is not here: it is ticket `conversation-compaction-e421c72c`,
-it lands in this same package, and it must never split a pair. What this ticket did is put the
-numbers a cut would need where they can be read — the router's `n_ctx` and the router's
-`usage.prompt_tokens`.
+There is no `Fit`, no budget cut over these messages, and there will not be one: compaction
+shortens a conversation by writing a new log for it rather than by choosing which old turns to drop,
+so `Project` keeps no notion of a window and no call ever sees a projection that depends on one. The
+package that does it is `internal/compact` (see "Compaction"), and what it works from are the two
+numbers the router already gave — `n_ctx` and `usage.prompt_tokens`.
 
 Open questions:
 

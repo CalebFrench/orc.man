@@ -46,7 +46,7 @@ func TestTheCallIsNonStreamingAndNamedToTheConfiguredModel(t *testing.T) {
 
 	ts.mustPost(conv.ID, "hello")
 
-	req := ts.Upstream.lastRequest(t)
+	req := ts.Upstream.LastRequest(t)
 	if req.Stream == nil {
 		t.Fatal("the request carries no stream field at all: an endpoint that defaults to streaming would start streaming")
 	}
@@ -71,14 +71,14 @@ func TestAConversationNamingAModelIsCalledWithIt(t *testing.T) {
 
 	ts.mustPost(conv.ID, "hello")
 
-	req := ts.Upstream.lastRequest(t)
+	req := ts.Upstream.LastRequest(t)
 	if req.Model != "OtherModel-2" {
 		t.Errorf("model = %q, want the conversation's own OtherModel-2", req.Model)
 	}
 
 	plain := open(t, ts)
 	ts.mustPost(plain.ID, "hello again")
-	if req := ts.Upstream.lastRequest(t); req.Model != testModel {
+	if req := ts.Upstream.LastRequest(t); req.Model != testModel {
 		t.Errorf("a conversation with no model asked for %q, want the default %q", req.Model, testModel)
 	}
 }
@@ -144,7 +144,7 @@ func TestTheSystemPromptGoesFirstWhenItIsSet(t *testing.T) {
 
 	ts.mustPost(conv.ID, "what is in this directory?")
 
-	req := ts.Upstream.lastRequest(t)
+	req := ts.Upstream.LastRequest(t)
 	if len(req.Messages) < 2 {
 		t.Fatalf("the model got %d messages, want the prompt and the question", len(req.Messages))
 	}
@@ -162,13 +162,13 @@ func TestAnUnsetSystemPromptIsNoMessage(t *testing.T) {
 
 	ts.mustPost(conv.ID, "hello")
 
-	req := ts.Upstream.lastRequest(t)
+	req := ts.Upstream.LastRequest(t)
 	for i, m := range req.Messages {
 		if m.Role == "system" {
 			t.Fatalf("message %d is a system turn %q, want none with model.system_prompt empty", i, m.Content)
 		}
 	}
-	if got := req.texts(); len(got) != 1 || got[0] != "user: hello" {
+	if got := req.Texts(); len(got) != 1 || got[0] != "user: hello" {
 		t.Errorf("the model got %v, want only the question", got)
 	}
 }
@@ -187,7 +187,7 @@ func TestTheTranscriptReachesTheModelInOrder(t *testing.T) {
 	ts.Upstream.CannedReply = "three back"
 	ts.mustPost(conv.ID, "three")
 
-	req := ts.Upstream.lastRequest(t)
+	req := ts.Upstream.LastRequest(t)
 	want := []string{
 		"user: one",
 		"assistant: one back",
@@ -195,7 +195,7 @@ func TestTheTranscriptReachesTheModelInOrder(t *testing.T) {
 		"assistant: two back",
 		"user: three",
 	}
-	got := req.texts()
+	got := req.Texts()
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("the model got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
@@ -214,7 +214,7 @@ func TestNothingInTheRequestSpeaksOfWhatComesNext(t *testing.T) {
 	}
 
 	for i, req := range ts.Upstream.Requests() {
-		for j, text := range req.texts() {
+		for j, text := range req.Texts() {
 			for _, marker := range []string{"carry_out", "on_answer", "deliver_to", "option_id"} {
 				if strings.Contains(text, marker) {
 					t.Errorf("request %d message %d mentions %q: %q", i, j, marker, text)
@@ -235,9 +235,9 @@ func TestTheToolsDeclarationOffersOnlyAskUser(t *testing.T) {
 
 	ts.mustPost(conv.ID, "hello")
 
-	req := ts.Upstream.lastRequest(t)
-	if req.ToolChoice != "auto" {
-		t.Errorf("tool_choice = %q, want auto", req.ToolChoice)
+	req := ts.Upstream.LastRequest(t)
+	if req.ToolChoiceString() != "auto" {
+		t.Errorf("tool_choice = %s, want auto", req.ToolChoice)
 	}
 	if len(req.Tools) == 0 {
 		t.Fatal("the request declares no tools at all")
@@ -861,7 +861,7 @@ func TestTheAPIKeyRidesEveryRouterCallAndSaysNothingElsewhere(t *testing.T) {
 
 	ts.mustPost(conv.ID, "hello")
 
-	req := ts.Upstream.lastRequest(t)
+	req := ts.Upstream.LastRequest(t)
 	if req.Auth != "Bearer "+key {
 		t.Errorf("the completion carried Authorization %q, want the bearer form of the configured key", req.Auth)
 	}
@@ -887,7 +887,7 @@ func TestNoConfiguredKeyMeansNoAuthorizationHeader(t *testing.T) {
 
 	ts.mustPost(conv.ID, "hello")
 
-	if req := ts.Upstream.lastRequest(t); req.Auth != "" {
+	if req := ts.Upstream.LastRequest(t); req.Auth != "" {
 		t.Errorf("the completion carried Authorization %q, want no header at all when router.api_key is empty", req.Auth)
 	}
 	if auth := ts.Upstream.ModelAuth(); auth != "" {
