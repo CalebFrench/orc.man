@@ -11,8 +11,8 @@ and the choice is sent back to orc.ai.
 ## Conversation
 
 One append-only log per conversation. Entries are a superset of the OpenAI message schema:
-`user`, `assistant`, and the kinds a source contributes — today `choice`, a question with options
-and the option picked later.
+`user`, `assistant`, and the kind a source contributes — `choice`, a question with options, the
+option picked later, and what became of it.
 
 One function projects the log into plain chat messages for model calls. Storage holds what a
 notification needs; the model gets an ordinary transcript.
@@ -36,24 +36,81 @@ notification needs; the model gets an ordinary transcript.
   `token:<name>`, entries it writes carry that same author, and appending requires owning the
   conversation — another token's, or the person's, is 403. An `author` in a request body is an
   unknown field, refused as one: authorship is only ever what the server observed.
-- A source names its conversations with its own session key. Internal ids are separate, and an
-  endpoint re-points a key when the source's own id changes, so the history stays put.
-- Event bodies are a fixed schema. `choice` is the only kind injected into a conversation;
-  arbitrary messages are not accepted.
+- A source names its conversations with its own session key rather than with an internal id, so
+  it never has to remember ours. The pair `(token, session)` is the address `POST
+  /v1/sources/events` resolves, and two tokens posting the same key get two conversations: the
+  key is what one harness calls its run, not something global. Re-pointing a key when a source's
+  own id changes is still pending; internal ids stay put meanwhile.
+- `POST /v1/sources/events` is where an offer comes from, and its kinds are the two there are.
+  `choice` is an offer — a `prompt` and one to eight `options`, each `{id, name, detail?}`
+  with the ids the source picks — and `outcome` reports what became of an offer the person
+  answered. The body is a closed schema decoded with unknown fields refused, and the two kinds'
+  fields are refused on each other rather than ignored: a `prompt` on an `outcome` says something
+  about the client and gets an answer rather than a silent drop. Closed because what a source
+  writes goes into a model's context (see the last bullet), and because there is no kind here for
+  free text: the older `POST /v1/sources/conversations/{id}/messages` is what a source uses when
+  it is not asking a question, so nothing has to be smuggled.
+- An event's `event_id` is its idempotency key within the conversation it lands in. An event the
+  app already took is answered again with the figures the first one got — same conversation, same
+  offer, same `entry_seq` — and nothing is appended, so a source whose response was lost can retry
+  without asking the person twice. A `choice`'s offer id *is* its `event_id`, stored as the entry's
+  id as well: the outcome, the person's answer and the delivery all name the offer from the event
+  that made it, and no source has to read a response to learn an id of ours. Ids are unique within
+  a conversation, which is the only place they are read from, so two sources using one event key
+  get one offer id in two conversations.
+- A `choice` whose session was never seen opens that conversation; an `outcome` does not. An
+  outcome reports on a choice, so a session holding nothing cannot hold the offer it closes: 404,
+  and no empty conversation left in a person's list wondering what it was for.
+- Both kinds answer `200 {conversation_id, offer_id, entry_seq}`: where it landed, which offer it
+  made or closed, and the `seq` of the log line it became. `deliver_to` on a `choice` says where
+  the answer will go back to once delivery is someone's job (deliver-choice-answers-0099577f), and
+  is checked as a shape — http or https, a host, no credentials in the URL, no whitespace anywhere
+  in it — because a typo
+  in a callback fails at delivery time, far from the event that carried it and with only a delivery
+  log to explain the missing answer. What is *not* filtered is where the host is: private, VPN and
+  CGNAT addresses are accepted, since a VPS reaching a harness over a VPN is the deployment the
+  field exists for. `localhost` and `host.docker.internal` are accepted too, with one log line:
+  from anywhere but the machine the app itself runs on they reach the source's own box, which is
+  the one place no answer ever arrives.
+- `reply: true` asks the application to continue with the model after storing the event. The
+  response is written first, from what was stored; the turn runs afterwards, so a router that takes
+  a minute cannot leave a source unsure whether its event landed at all. The default is no call:
+  an offer is a question for a person, not work to hand to a model.
 - Source text goes into a model's context, so a registered source is a trusted one. The token
   controls who may write, not what the model believes.
 
 ## Choices
 
-- One offer is live per conversation. A new offer supersedes the previous one.
+- One offer is live per conversation. A new offer supersedes the previous one, and the replaced
+  offer is recorded `superseded` — the notifier's word for "nothing goes back to the source about
+  this one" — and projects as `(no answer)`, which is what happened to it.
 - An offer can be ignored but not dismissed, and it does not expire. It stays until it is
   answered or replaced.
+- Answering is `POST /v1/conversations/{id}/answers` with `{offer_id, option_id}` — the two ids
+  and nothing else, an unknown field refused as one. What gets stored is a `user` entry authored
+  `app` whose content is the option's **name**, read off the offer rather than off the request:
+  a request allowed to supply its own wording would put a person's prose in a button's clothes,
+  and the round-trip result the model reads would no longer be the choice that was on screen.
+  201 with the entry; 400 for an option the offer never offered, which storage does not decide
+  because it is a question about what was asked; 404 for an offer this conversation does not hold,
+  including another conversation's; 409 with the reason for one already answered or already
+  superseded. A superseded answer is refused rather than recorded: the screen moved under whoever
+  is holding it, and their pick now would put into the history a choice nothing on screen asked
+  for.
+- One answer is accepted per offer, so the second click is a 409 rather than a changed mind —
+  the first answer stands, and the projection keeps reading one round-trip.
+- An outcome closes an answered offer. It names an offer of its own conversation that has been
+  answered and has not been closed, and nothing else: an offer that is not there is 404, one
+  nobody answered and one already closed are both 409, and an offer of another source's
+  conversation is the 404 rather than a peek at somebody else's run. It appends as an `assistant`
+  entry authored by the source, which is what the projection hands back as the second
+  round-trip's result.
 - Answering sends the choice to the source with retries and backoff, then holds it with a manual
   retry button. The source is not holding a connection open, so answering does not wait for it to
   be reachable.
 - The offer id is also the answer id. It links the answer to its question and dedups delivery,
-  since a retry after a lost response can reach the source twice. One answer is accepted per
-  offer.
+  since a retry after a lost response can reach the source twice. For an offer a source made, that
+  id is the `event_id` the source chose; for one the application asked for, it is minted here.
 
 ## Projection for the model
 
@@ -242,9 +299,11 @@ taken as text: bytes that are not valid UTF-8 are refused, never rewritten into 
 lists rows `{id, title, updated, last}` newest-touched first, `GET /v1/conversations/{id}` returns
 `{meta, entries}` in `seq` order, and `POST /v1/conversations/{id}/messages` appends a message and
 replies to it — `author` set by the server to `app`, never taken from the body. `POST
-/v1/sources/conversations` and `POST /v1/sources/conversations/{id}/messages` are the same two
-writes behind a bearer token, with owner and author `token:<name>` from the token that presented
-it instead of `app` (see "Sources"). Content is trimmed,
+/v1/conversations/{id}/answers` is the person's other write and carries the two ids of a choice.
+`POST /v1/sources/events` is a source's, and carries the event protocol of `choice` and `outcome`.
+`POST /v1/sources/conversations` and `POST /v1/sources/conversations/{id}/messages` are the same
+two writes as the person's behind a bearer token, with owner and author `token:<name>` from the
+token that presented it instead of `app` (see "Sources" and "Choices"). Content is trimmed,
 non-empty, at most 32 KiB (413 names the limit) and stored raw: the front end escapes at render
 time, so an `<img src=x onerror=alert(1)>` round-trips byte-identical. The message and the reply
 arrive together — the projection of the log, one model call, then both entries appended, the user's
