@@ -1,8 +1,16 @@
-# Nothing is copied into this image: the repository arrives at run time as a mount at
-# /work, and the build reads only Dockerfile.agent itself. The list below is therefore not what
-# makes the image correct - it is what keeps a later COPY from quietly swallowing the
-# mailbox, the run logs, the git directory and the agent's generated catalogs.
+# What a build of Dockerfile - the image that runs orc.man - may not see.
+#
+# The gate inside that build (`./scripts/check`) reads the tree it was handed, and the tests
+# there read Dockerfile, .dockerignore, deploy/ and README.md as part of the tree, so this
+# list excludes machine state rather than documentation: what is here belongs to one box,
+# one run, or one secret, and none of it belongs in an image or in a gate that has to pass
+# on someone else's box.
+#
+# Dockerfile.agent copies nothing at all - the repository arrives there as a mount at /work -
+# so these patterns are the app image's business alone.
 
+# Where the repository's history, its harness state and its conversations live. A data dir
+# in the context would be a build that reads other people's conversations.
 .git
 .devenv
 logs
@@ -10,14 +18,12 @@ tickets
 data
 orc-agent
 
+# The harness's own config. Not the application's, never read by it, and the one file here
+# that would change the server's behaviour if a future COPY picked it up by accident.
 config.yaml
-README.md
-.gitignore
-Dockerfile.agent
-Dockerfile
-.dockerignore
 
 # Built artifacts, so a stale binary can never be baked in behind a rebuild's back.
 /orc.man
+/bin/
 *.test
 *.out

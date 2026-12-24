@@ -159,8 +159,9 @@ error, so a conversation on its own model is never reported against the deployme
 
 ## Storage, notifications, auth
 
-- `data_dir` holds a JSONL log per conversation plus `meta.json`. That path is writable inside the
-  container, so it is temporary unless a volume is mounted over it.
+- `data_dir` holds a JSONL log per conversation plus `meta.json`. Inside the image it is `/data`,
+  which is a volume: what is written there outlives the container, and nothing else in the image
+  is writable by the user the server runs as.
 - Web Push delivers offers. It needs VAPID keys and a secure context: HTTPS, or localhost during
   development.
 - One user. The app has its own login; sources use bearer tokens.
@@ -278,9 +279,78 @@ Open questions:
 - Whether an old session key still resolves as an alias after a re-key.
 - How VAPID keys and TLS are provisioned on a headless box.
 
+## Container
+
+```console
+docker build -t orc-man-server:latest .
+docker run -d --name orc.man -p 127.0.0.1:8090:8090 -v orc-man-data:/data orc-man-server:latest
+```
+
+Two stages. The first is `golang:<go.mod's version>` and runs `./scripts/check` — the same file
+`devenv shell check` runs — so a tree that does not build, vet, format and test clean has no
+image; then it links the binary with `CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags "-s -w"`.
+The second is `FROM scratch` and holds four paths: `/orc.man`, the CA bundle (outbound calls may
+be https, and a certificate the image cannot verify is a failed delivery), `/etc/orc.man/config.yaml`
+and an empty `/data`. Nothing else: no shell, no package manager, no toolchain. Measured on
+linux/amd64 with the Go version `go.mod` pins: the stripped static binary is 8,016,032 bytes — a
+test rebuilds it with the Dockerfile's own build line and holds this sentence near the result — and
+the builder's CA bundle and the shipped config add a little under 0.2 MiB between them, so the
+final stage is about 7.8 MiB uncompressed and nearer 3.3 MiB once gzipped. docker is not installed
+where the gate runs, so those are measured files rather than a `docker image ls` line: the first
+number is the files plus their tar headers, the second an idea of what a registry reports for a
+layer. Replace both with the docker line the first time you have one.
+
+**`/data` is where the conversations live.** It is a declared volume, so even a `docker run`
+with no `-v` at all gets a volume rather than a directory on the container's own overlay — one
+`docker volume ls` shows and `docker run --rm` does not take away. Bind-mount a directory over it
+for anything worth keeping; it has to be writable by uid 65532 (`chown 65532:65532 ./data`), and
+if it is not, the server says so on its way out with a permission error naming `/data` rather than
+writing somewhere it will not be read back. That uid is the user the container runs as — nothing
+in the image runs as root, and nothing outside `/data` is writable at all, which is what makes
+`docker run --read-only` work.
+
+The default config path in the image is **`/etc/orc.man/config.yaml`**, named by `ORCMAN_CONFIG`
+and shipped in `deploy/container-config.yaml`: `listen 0.0.0.0:8090`, because a listener on a
+container's loopback reaches nothing outside it, and `data_dir /data`. Your own config replaces
+that file rather than merging over it — mount over it with
+`-v ./config.yaml:/etc/orc.man/config.yaml:ro`, or name it somewhere else with
+`-e ORCMAN_CONFIG=/data/config.yaml` or `-config`. `ORCMAN_LISTEN` still overrides `listen` the
+way it overrides everything below it. A run with no config file anywhere still starts too, and
+still writes to the volume: the built-in defaults are `./data`, which with `/` as the working
+directory is `/data` again, and `127.0.0.1:8090`, which the published port then cannot reach —
+so a container with no config of its own answers its health check and nothing else. Name a
+config, or set `ORCMAN_LISTEN=0.0.0.0:8090`. `0.0.0.0` is why the server logs its no-login warning on every
+start: publish to loopback, as above, and put the reverse proxy in front. `router.base_url` stays
+at `http://127.0.0.1:8000`, and inside a container that is the container itself — point it at
+wherever local-router actually lives before a model call is expected to work.
+
+`HEALTHCHECK` is `/orc.man -healthcheck`: the same binary reading the same config and asking that
+address's `/health`, so it follows the port instead of duplicating it, and no curl is shipped to
+be the thing that breaks. `--interval=30s --timeout=3s --start-period=45s --retries=3` — a first
+start that takes half a minute on a cold box is not an unhealthy container, and one missed probe
+is not either.
+
+`ENTRYPOINT` is exec form, so the server is PID 1 and `docker stop` sends SIGTERM to the process
+that handles it: in-flight requests finish, the lock is removed, the process exits and the command
+returns in well under its ten seconds. A shell wrapper would be the process docker signals, and
+the container would be killed instead of shut down. The stop is legible in `docker logs`: the last
+lines are `orc.man shutting down`, printed when the signal arrives, and `orc.man stopped in …`,
+printed when the drain finishes. A `shutdown: …` between them means a request was still in flight
+when the server's own five-second budget ran out; the first line without the second means the
+container was killed mid-drain. Two things to check on a real host: that `docker stop orc.man`
+returns in a couple of seconds, and that both lines are in the log.
+
+Rebuilds are meant to be boring. `--build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)` clamps
+every layer timestamp to the commit's, and the binary is already byte-identical across builds —
+`-trimpath` keeps the build machine's paths out of it and `-buildvcs=false` keeps the commit stamp
+out, so an unchanged tree hashes to the same sha256 (a test builds it twice and compares).
+
+Dockerfile.agent is a different image and a different job: the toolchain an agent works in and the
+merge check runs in. The two share nothing, which is why they are two files.
+
 ## Commands
 
     devenv shell run      # start the server
-    devenv shell check    # build, vet, gofmt, race tests
+    devenv shell check    # build, vet, gofmt, race tests (./scripts/check, which the image builds with too)
     go test ./...         # offline: every model test runs against a fake upstream in the process
     ./check.sh            # the real-router check; needs ORCMAN_CHECK_BASE_URL, header of the script explains it
