@@ -11,14 +11,19 @@
 //
 // Everything under /v1 answers with application/json, errors included, and
 // every error body is written by one replyError so the shape cannot drift
-// between handlers: {"error": "..."}. What a person is told stays short. The
+// between handlers: {"error": "..."} — the one exception being a posted message
+// that asks to be streamed, which answers application/x-ndjson through the one
+// framer in stream.go. What a person is told stays short. The
 // store says its errors may quote a path under the store root, so those go to
 // Warn — a log — and never into a response; the response names the conversation
 // id, which is what a person can act on.
 //
 // One posted message is one turn: the sender's words, the model's answer, and
 // what the call measured. handlePostMessage is the whole of it, and it is the one
-// place in this package that calls a model — see the note on turn there.
+// place in this package that calls a model — see the note on turn there. The turn
+// can be waited for or streamed as it is produced; both live behind that one
+// handler, and both append the same two entries — streamed framing, commit points
+// and terminal lines are stream.go's.
 //
 // The /v1/conversations/* surface is the person's and stays unauthenticated
 // until single-user-login-e5a40d7f lands. The /v1/sources/* surface belongs to
@@ -547,6 +552,12 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, author stri
 
 	var body struct {
 		Content string `json:"content"`
+		// Stream asks for the answer as it is produced instead of all at once:
+		// an application/x-ndjson body of delta lines and one terminal line,
+		// written by streamTurn. Absent or false is the waited answer, unchanged
+		// down to its bytes; a source's post may ask for it too, since it is
+		// the same shared turn.
+		Stream bool `json:"stream"`
 	}
 	if err := decodeBody(w, r, &body, maxMessageBodyBytes); err != nil {
 		// A body past the read cap cannot hold content under the 32 KiB limit
@@ -602,6 +613,14 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, author stri
 	// yet: see the note on the order above.
 	messages = append(messages, transcript.Message{Role: store.RoleUser, Content: content})
 
+	if body.Stream {
+		// The same call and the same turn, answered through an ndjson body that
+		// commits at the first delta and terminates once; the doc comment on
+		// streamTurn owns when each entry lands and what a half stream leaves.
+		s.streamTurn(w, r, author, id, meta, messages, content)
+		return
+	}
+
 	reply, err := s.Model.Complete(r.Context(), model.Request{
 		// A conversation that names a model is called with it, so the router's
 		// n_ctx for that model and not the default one is what the call is
@@ -630,35 +649,10 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, author stri
 		return
 	}
 
-	// The count the router reported goes on the meta, replacing whatever was
-	// there: it describes the call that just happened, and the one before it is
-	// history. If the meta cannot be written the turn is still stored and the
-	// person still gets it — the number in this response is the truth of this
-	// call either way, and a 500 here would tell them a reply they can read did
-	// not happen. The failed write is on the log.
-	if err := s.Store.UpdateMeta(id, func(m *store.Meta) error {
-		m.LastPromptTokens = reply.PromptTokens
-		// And which offer the conversation is waiting on. Storage counts an answer
-		// against an offer id but does not choose it, and this is the code that
-		// makes offers, so this is the code that says which one is live.
-		if isOffer {
-			m.LiveOffer = turn.OfferID
-		}
-		return nil
-	}); err != nil {
-		s.warnf("record last_prompt_tokens on conversation %s: %v", id, err)
-	}
-
-	// A conversation past its working window is not an error and is not fixed
-	// here: it is one line saying the number has passed the line, naming the
-	// ticket that decides what happens next. Without it the window is a figure
-	// nothing reads and the first thing anyone hears about a conversation about to
-	// overflow is the overflow.
-	if reply.PromptTokens > reply.Budget.Working {
-		s.warnf("conversation %s: last call reported %d prompt tokens, over the %d-token working window for model %s "+
-			"(n_ctx %d): ticket conversation-compaction-e421c72c is what shortens it; nothing here does",
-			id, reply.PromptTokens, reply.Budget.Working, reply.Budget.Model, reply.Budget.NCtx)
-	}
+	// The count the router reported goes on the meta, and so does any offer the
+	// turn left live — noteTurn, shared with the streamed path so the two
+	// cannot record the same turn two different ways.
+	s.noteTurn(id, reply, turn, isOffer)
 
 	out := messageReply{LastPromptTokens: reply.PromptTokens}
 	if isOffer {
@@ -801,8 +795,18 @@ func offerOptions(opts []model.AskOption) []store.Option {
 // the log in full, since the detail may quote a path and the caller's context may
 // be the reason.
 func (s *Server) replyUpstream(w http.ResponseWriter, id string, err error) {
+	s.warnf("model call for conversation %s: %v", id, err)
+	s.replyJSON(w, http.StatusBadGateway, upstreamErrorBody(id, err))
+}
+
+// upstreamErrorBody is the body of a failed model call — the one shape both
+// answers share: replyUpstream writes it with a 502 status, and streamTurn
+// writes it as the terminal line of a stream that died mid-flight. Building it
+// in one place is what keeps the streamed failure telling the client exactly
+// what the waited one would have, overflow mark and the router's own words
+// included.
+func upstreamErrorBody(id string, err error) errorBody {
 	subject := "model call for conversation " + id
-	s.warnf("%s: %v", subject, err)
 
 	detail := err.Error()
 	var ue *model.UpstreamError
@@ -816,17 +820,16 @@ func (s *Server) replyUpstream(w http.ResponseWriter, id string, err error) {
 		// needs waiting or fixing. Ticket conversation-compaction-e421c72c is what
 		// reads the mark and acts; here it is the difference between an error page
 		// and an error page with a future.
-		s.replyJSON(w, http.StatusBadGateway, errorBody{
+		return errorBody{
 			Error:    subject + ": the conversation is longer than the model can hold",
 			Detail:   detail,
 			Overflow: true,
-		})
-		return
+		}
 	}
-	s.replyJSON(w, http.StatusBadGateway, errorBody{
+	return errorBody{
 		Error:  subject + ": the router could not answer",
 		Detail: detail,
-	})
+	}
 }
 
 // contentTooLarge is the 413 message. The limit is named in it because the

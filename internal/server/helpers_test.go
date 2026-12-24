@@ -13,6 +13,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -56,7 +57,12 @@ const (
 // kept apart so a test asserting "the server said nothing" is not reading a
 // router's diary.
 type testServer struct {
-	t        *testing.T
+	t *testing.T
+
+	// Server is the API itself, for the tests that need an unexported method
+	// of it (storePartial's shape, say) rather than a request through the mux.
+	Server *Server
+
 	Store    *store.Store
 	Tokens   *authz.Tokens
 	Warns    *warnings
@@ -111,7 +117,7 @@ func newServed(t *testing.T, tune func(*model.Config)) *testServer {
 	// before the mux cleans it. Nothing a /v1 test sends has a dot segment, so
 	// this only ever stands between a static test and a served surprise.
 	return &testServer{
-		t: t, Store: st, Tokens: tokens, Warns: w, Logs: logs, Upstream: fake, Model: mc,
+		t: t, Server: srv, Store: st, Tokens: tokens, Warns: w, Logs: logs, Upstream: fake, Model: mc,
 		handler: RejectDotSegments(mux),
 	}
 }
@@ -179,6 +185,18 @@ func (ts *testServer) request(method, path string, body any) *httptest.ResponseR
 	rec := httptest.NewRecorder()
 	ts.handler.ServeHTTP(rec, req)
 	return rec
+}
+
+// live serves the same handler on a loopback port. Recording responses cannot
+// show a stream arriving — an httptest.ResponseRecorder holds the whole body
+// before the handler returns — so the tests that assert a line is observable
+// before the line after it exist go through a real connection, to this server
+// over the same store, fake upstream and mux the recorded tests use.
+func (ts *testServer) live() *httptest.Server {
+	ts.t.Helper()
+	live := httptest.NewServer(ts.handler)
+	ts.t.Cleanup(live.Close)
+	return live
 }
 
 // mustCreate opens a conversation through the API and returns the reply. It
@@ -374,6 +392,14 @@ type fakeUpstream struct {
 	// that ignores the cache key.
 	OmitSessionHeaders bool
 
+	// StreamScript is what a request that says stream: true is answered with:
+	// the deltas, the tool call, the way the stream ends, and gates to hold it
+	// open at chosen points. A streamed request arriving with no script is the
+	// test's mistake and says so in its reply; a test that wants a streamed
+	// call to fail before any delta gives Reply a whole-body refusal, since a
+	// non-2xx is answered before the stream would have started.
+	StreamScript *streamScript
+
 	mu          sync.Mutex
 	requests    []fakeUpstreamRequest
 	modelCalls  int
@@ -537,6 +563,11 @@ func (f *fakeUpstream) serveCompletion(w http.ResponseWriter, r *http.Request) {
 	f.completions++
 	f.mu.Unlock()
 
+	if req.Stream != nil && *req.Stream && f.Reply == nil {
+		f.serveStream(w, r, req)
+		return
+	}
+
 	status, respBody := http.StatusOK, f.completion(req)
 	if f.Reply != nil {
 		status, respBody = f.Reply(req)
@@ -555,6 +586,159 @@ func (f *fakeUpstream) serveCompletion(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(status)
 	io.WriteString(w, respBody)
+}
+
+// streamScript is the streaming completion the fake answers with: the content
+// deltas in order, an optional tool call after them, and a choice of how the
+// body ends — cleanly, without its [DONE], or cut short after N deltas. Gate
+// lets a test hold the writer at a chosen chunk until it says otherwise, which
+// is how "the client saw this line before the next one existed" becomes an
+// assertion instead of a hope.
+type streamScript struct {
+	// Deltas are the content deltas, one SSE chunk each, written in order.
+	Deltas []string
+
+	// ToolName and ToolArgs append one tool-call chunk after the deltas — the
+	// whole call in one chunk, since what matters is that the wiring assembles
+	// a call out of stream chunks, not how many chunks one call takes.
+	ToolName string
+	ToolArgs string
+
+	// Finish overrides the last chunk's finish_reason: stop and tool_calls are
+	// derived from the script when it says nothing.
+	Finish string
+
+	// FailAfter closes the body after this many delta chunks with no finish
+	// chunk, no usage and no [DONE]: the upstream died mid-stream, having said
+	// exactly FailAfter deltas.
+	FailAfter int
+
+	// NoDone writes everything and then closes without the [DONE] line, which
+	// is a subtler death: every chunk arrived, and nobody attested the end.
+	NoDone bool
+
+	// Gate runs in the fake's handler immediately before writing chunk number
+	// chunk (deltas first, then the tool call, the finish, the usage and the
+	// [DONE]); it may block, and it gets the request's context, which is
+	// cancelled when the client hangs up — that is how a disconnect test knows
+	// the cancellation reached the upstream.
+	Gate func(chunk int, ctx context.Context)
+}
+
+// serveStream answers a streamed request in the OpenAI SSE shape: data: lines,
+// each one chunk, [DONE] last. The headers go out before the first delta — a
+// 200 is decided before the body, as it is on a real router — and every chunk
+// is flushed, because a buffered fake could not tell a flushing client from a
+// buffering one and the flush test would pass on nothing.
+func (f *fakeUpstream) serveStream(w http.ResponseWriter, r *http.Request, req fakeUpstreamRequest) {
+	sc := f.StreamScript
+	if sc == nil {
+		f.t.Errorf("fake upstream: a streamed request arrived with no StreamScript")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		io.WriteString(w, `{"error":{"message":"fake upstream: no stream script"}}`)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	if !f.OmitSessionHeaders {
+		session := req.PromptCacheKey
+		if session == "" {
+			session = "fake-session"
+		}
+		w.Header().Set("X-Local-Router-Session", session)
+		w.Header().Set("X-Local-Router-Session-Source", "body:prompt_cache_key")
+	}
+	w.WriteHeader(http.StatusOK)
+	w.(http.Flusher).Flush()
+
+	fin := sc.Finish
+	if fin == "" {
+		fin = "stop"
+		if sc.ToolName != "" {
+			fin = "tool_calls"
+		}
+	}
+	tokens := f.PromptTokens
+	if tokens == 0 {
+		tokens = testPromptTokens
+	}
+
+	writeChunk := func(n int, payload string) bool {
+		if sc.Gate != nil {
+			sc.Gate(n, r.Context())
+		}
+		if _, err := io.WriteString(w, "data: "+payload+"\n\n"); err != nil {
+			return false
+		}
+		w.(http.Flusher).Flush()
+		return true
+	}
+
+	for i, d := range sc.Deltas {
+		if sc.FailAfter > 0 && i >= sc.FailAfter {
+			return // died with exactly FailAfter deltas said and nothing else
+		}
+		if !writeChunk(i, sseContentChunk(d)) {
+			return
+		}
+	}
+	if sc.FailAfter > 0 {
+		return
+	}
+
+	n := len(sc.Deltas)
+	if sc.ToolName != "" {
+		if !writeChunk(n, sseToolCallChunk(sc.ToolName, sc.ToolArgs)) {
+			return
+		}
+		n++
+	}
+	if !writeChunk(n, sseFinishChunk(fin)) {
+		return
+	}
+	n++
+	if !writeChunk(n, sseUsageChunk(tokens)) {
+		return
+	}
+	n++
+	if sc.NoDone {
+		return
+	}
+	if sc.Gate != nil {
+		sc.Gate(n, r.Context())
+	}
+	io.WriteString(w, "data: "+streamDoneBody+"\n\n")
+	w.(http.Flusher).Flush()
+}
+
+// streamDoneBody is the terminating payload, spelled once here and checked
+// once by the model package's reader.
+const streamDoneBody = "[DONE]"
+
+// The chunk builders keep the SSE shapes in one place, with the field set a
+// real router's chunks carry, so a test script states deltas and calls rather
+// than wire format.
+func sseContentChunk(delta string) string {
+	return `{"id":"chatcmpl-fake","object":"chat.completion.chunk","choices":` +
+		`[{"index":0,"delta":{"role":"assistant","content":` + jsonString(delta) + `}}]}`
+}
+
+func sseToolCallChunk(name, args string) string {
+	return `{"id":"chatcmpl-fake","object":"chat.completion.chunk","choices":` +
+		`[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_fake_1","type":"function",` +
+		`"function":{"name":` + jsonString(name) + `,"arguments":` + jsonString(args) + `}}]}}]}`
+}
+
+func sseFinishChunk(reason string) string {
+	return `{"id":"chatcmpl-fake","object":"chat.completion.chunk","choices":` +
+		`[{"index":0,"delta":{},"finish_reason":` + jsonString(reason) + `}]}`
+}
+
+func sseUsageChunk(promptTokens int) string {
+	return fmt.Sprintf(`{"id":"chatcmpl-fake","object":"chat.completion.chunk","choices":[],`+
+		`"usage":{"prompt_tokens":%d,"completion_tokens":4,"total_tokens":%d}}`,
+		promptTokens, promptTokens+4)
 }
 
 // completion is the canned non-streaming reply, in the OpenAI shape a caller of
