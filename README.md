@@ -19,8 +19,23 @@ notification needs; the model gets an ordinary transcript.
 
 ## Sources
 
-- A source authenticates with an API token. The token owns the conversations it creates, and
-  appending to one requires the owning token.
+- A source authenticates with an API token: `orc.man token mint <name> [-callback URL]` prints
+  one exactly once, `token list` shows name, callback, created and last used, and `token revoke`
+  retires it. `<data_dir>/tokens.json` (mode 0600) holds only the token's SHA-256 hash beside
+  those facts — a token lost after minting is revoked and minted again, never recovered. The
+  commands run while the server runs, because every verification reads the file afresh; a
+  `tokens.json` that does not parse stops the server at start, naming the file, rather than
+  serving sources on half a table.
+- Requests carry the token as `Authorization: Bearer <token>` on `POST /v1/sources/conversations`
+  and `POST /v1/sources/conversations/{id}/messages`. Missing, unknown and revoked tokens get one
+  byte-identical 401, so the API never says which; the comparison is constant-time over the
+  SHA-256 of the presented token, and a token's last-used stamp is rewritten at most once a
+  minute. The person's own `/v1/conversations/*` stays unauthenticated until
+  `single-user-login-e5a40d7f`.
+- The token owns the conversations it creates: a source create sets `meta.owner` to
+  `token:<name>`, entries it writes carry that same author, and appending requires owning the
+  conversation — another token's, or the person's, is 403. An `author` in a request body is an
+  unknown field, refused as one: authorship is only ever what the server observed.
 - A source names its conversations with its own session key. Internal ids are separate, and an
   endpoint re-points a key when the source's own id changes, so the history stays put.
 - Event bodies are a fixed schema. `choice` is the only kind injected into a conversation;
@@ -225,7 +240,10 @@ taken as text: bytes that are not valid UTF-8 are refused, never rewritten into 
 /v1/conversations` opens one (`title` defaults to `general`, owner `app`), `GET /v1/conversations`
 lists rows `{id, title, updated, last}` newest-touched first, `GET /v1/conversations/{id}` returns
 `{meta, entries}` in `seq` order, and `POST /v1/conversations/{id}/messages` appends a message and
-replies to it — `author` set by the server to `app`, never taken from the body. Content is trimmed,
+replies to it — `author` set by the server to `app`, never taken from the body. `POST
+/v1/sources/conversations` and `POST /v1/sources/conversations/{id}/messages` are the same two
+writes behind a bearer token, with owner and author `token:<name>` from the token that presented
+it instead of `app` (see "Sources"). Content is trimmed,
 non-empty, at most 32 KiB (413 names the limit) and stored raw: the front end escapes at render
 time, so an `<img src=x onerror=alert(1)>` round-trips byte-identical. The message and the reply
 arrive together — the projection of the log, one model call, then both entries appended, the user's

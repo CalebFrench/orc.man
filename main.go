@@ -7,19 +7,27 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
+	"orc.man/internal/authz"
 	"orc.man/internal/config"
 	"orc.man/internal/model"
 	"orc.man/internal/server"
 	"orc.man/internal/store"
 )
+
+// tokenUsage is every token subcommand, in one line, quoted into every
+// refusal that could have been avoided by reading it.
+const tokenUsage = "orc.man token mint <name> [-callback URL] | orc.man token list | orc.man token revoke <name>"
 
 // ticketLogin adds the login this server does not have yet, and which is the
 // reason it listens on loopback by default.
@@ -40,10 +48,28 @@ func main() {
 // arguments come in as a parameter, and the signal handling lives here rather
 // than deeper down, so both are the caller's to drive in a test.
 func run(args []string) error {
-	cfg, err := configFromFlags(args)
+	return runWithOutput(os.Stdout, args)
+}
+
+// runWithOutput is run with stdout handed in, because one command's whole
+// product is a line it prints exactly once — a minted token — and a test of
+// "exactly once" has to see the printing. A bare orc.man still serves, so
+// `devenv shell run` is unchanged; a first argument that is not a flag is the
+// start of the `token` subcommand, and any other such word is refused rather
+// than quietly served past.
+func runWithOutput(out io.Writer, args []string) error {
+	cfg, rest, err := configAndArgs(args)
 	if err != nil {
 		return err
 	}
+	if len(rest) > 0 {
+		if rest[0] != "token" {
+			return fmt.Errorf("unknown command %q: orc.man serves with no arguments, or runs %s",
+				rest[0], tokenUsage)
+		}
+		return tokenCommand(out, cfg, rest[1:])
+	}
+
 	if warning := listenWarning(cfg.Server.Listen); warning != "" {
 		log.Print(warning)
 	}
@@ -58,15 +84,144 @@ func run(args []string) error {
 // flag set is its own rather than the process default, so parsing does not
 // depend on global state.
 func configFromFlags(args []string) (config.Config, error) {
+	cfg, _, err := configAndArgs(args)
+	return cfg, err
+}
+
+// configAndArgs resolves the configuration and hands back whatever arguments
+// sat past the flags: the flag set stops at the first non-flag word, which is
+// where a subcommand begins and the flags end.
+func configAndArgs(args []string) (config.Config, []string, error) {
 	flags := flag.NewFlagSet("orc.man", flag.ContinueOnError)
 	configPath := flags.String("config", "",
 		"config file (default $"+config.EnvConfig+" or ~/.config/orc.man/config.yaml)")
 	listen := flags.String("listen", "",
 		"address to listen on, overriding the config file and $"+config.EnvListen)
 	if err := flags.Parse(args); err != nil {
-		return config.Config{}, err
+		return config.Config{}, nil, err
 	}
-	return resolveConfig(*configPath, *listen)
+	cfg, err := resolveConfig(*configPath, *listen)
+	if err != nil {
+		return config.Config{}, nil, err
+	}
+	return cfg, flags.Args(), nil
+}
+
+// tokenCommand is orc.man token list, mint and revoke, run against the data
+// dir the configuration names. None of the three takes the data dir's lock:
+// minting a token is exactly the thing you do while the server runs, and the
+// server re-reads tokens.json when it verifies, so a mint or a revoke here
+// reaches the running server on its next request.
+func tokenCommand(out io.Writer, cfg config.Config, args []string) error {
+	if len(args) == 0 {
+		return errors.New(tokenUsage)
+	}
+	tokens := authz.NewTokens(cfg.Server.DataDir)
+
+	switch args[0] {
+	case "mint":
+		name, callback, err := parseMintArgs(args[1:])
+		if err != nil {
+			return err
+		}
+		secret, err := tokens.Mint(name, callback)
+		if err != nil {
+			return err
+		}
+		// The one and only printing of this token. tokens.json holds its
+		// SHA-256 hash and not it; no list, log line or error anywhere in the
+		// program repeats it. If this write fails the token is issued but
+		// unprintable — lost, like one dropped on the floor, which is what
+		// revoke and a fresh mint are for.
+		fmt.Fprintln(out, secret)
+		return nil
+	case "list":
+		if len(args) != 1 {
+			return fmt.Errorf("token list takes no arguments, got %q: %s",
+				strings.Join(args[1:], " "), tokenUsage)
+		}
+		return printTokenList(out, tokens)
+	case "revoke":
+		if len(args) != 2 {
+			return fmt.Errorf("token revoke takes exactly one name: %s", tokenUsage)
+		}
+		if err := tokens.Revoke(args[1]); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "revoked %s\n", args[1])
+		return nil
+	default:
+		return fmt.Errorf("unknown token command %q: %s", args[0], tokenUsage)
+	}
+}
+
+// parseMintArgs takes what followed `token mint` and finds the one name and
+// the optional -callback URL, in either order — `mint <name> [-callback URL]`
+// is the spelling the ticket asks for, and stdlib flag would stop at the name
+// and never see a flag behind it.
+func parseMintArgs(args []string) (name, callback string, err error) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-callback" || a == "--callback":
+			if i+1 >= len(args) {
+				return "", "", fmt.Errorf("-callback needs a URL: %s", tokenUsage)
+			}
+			i++
+			callback = args[i]
+		case strings.HasPrefix(a, "-callback=") || strings.HasPrefix(a, "--callback="):
+			callback = strings.SplitN(a, "=", 2)[1]
+		case strings.HasPrefix(a, "-"):
+			return "", "", fmt.Errorf("unknown flag %q on token mint: %s", a, tokenUsage)
+		default:
+			if name != "" {
+				return "", "", fmt.Errorf("token mint takes one name, got %q and %q: %s", name, a, tokenUsage)
+			}
+			name = a
+		}
+	}
+	if name == "" {
+		return "", "", fmt.Errorf("token mint needs a name: %s", tokenUsage)
+	}
+	return name, callback, nil
+}
+
+// printTokenList shows what `token list` owes — name, callback, created, last
+// used — and nothing else: never a hash, never a prefix, never a token.
+func printTokenList(out io.Writer, tokens *authz.Tokens) error {
+	list, err := tokens.Load()
+	if err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		fmt.Fprintln(out, "no tokens yet: mint one with `orc.man token mint <name> [-callback URL]`")
+		return nil
+	}
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "NAME\tCALLBACK\tCREATED\tLAST USED")
+	for _, t := range list {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n",
+			t.Name, orDash(t.Callback), stampTime(t.Created), stampTime(t.LastUsed))
+	}
+	return w.Flush()
+}
+
+// orDash renders an empty optional column as a dash, so a table row never
+// reads as a missing value.
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+// stampTime is a token timestamp in the list: UTC, to the second, and a dash
+// for a token that has never been used.
+func stampTime(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.UTC().Format(time.RFC3339)
 }
 
 // serve opens the data dir and serves until ctx is done, releasing the lock on
@@ -98,6 +253,15 @@ func serve(ctx context.Context, cfg config.Config) error {
 	}
 	defer release()
 
+	// A tokens.json the server cannot trust is not a server: refuse at start,
+	// naming the file, rather than serve sources on whatever half of it parsed.
+	// The check costs one read, and after this the server never trusts the
+	// file blindly either — every verification reads it afresh.
+	tokens := authz.NewTokens(dataDir)
+	if _, err := tokens.Load(); err != nil {
+		return err
+	}
+
 	// The listener is opened here, not inside ListenAndServe, so a bind failure
 	// is reported before anything claims the server is up, and so an address on
 	// port 0 reports the port it actually got.
@@ -107,7 +271,7 @@ func serve(ctx context.Context, cfg config.Config) error {
 	}
 
 	srv := &http.Server{
-		Handler:           newMux(cfg, dataDir, mc),
+		Handler:           newMux(cfg, dataDir, mc, tokens),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -192,12 +356,15 @@ func modelClient(cfg config.Config) (*model.Client, error) {
 
 // newMux is the HTTP surface. dataDir is the one already opened and locked, so
 // /health reports what the process actually has, not what config asked for, and
-// so the conversation store sits on exactly that directory. The /v1 routing is
-// the server package's to register; main owns config, listen and shutdown and
-// nothing else of the API.
-func newMux(cfg config.Config, dataDir string, mc *model.Client) *http.ServeMux {
+// so the conversation store sits on exactly that directory — as does the token
+// table, which is loaded and handed to the server rather than opened per
+// request. The /v1 routing is the server package's to register; main owns
+// config, listen and shutdown and nothing else of the API.
+func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.Tokens) *http.ServeMux {
 	mux := http.NewServeMux()
-	server.New(store.New(dataDir), mc).Register(mux)
+	srv := server.New(store.New(dataDir), mc)
+	srv.Tokens = tokens
+	srv.Register(mux)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)

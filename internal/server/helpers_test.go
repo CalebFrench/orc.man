@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"orc.man/internal/authz"
 	"orc.man/internal/model"
 	"orc.man/internal/store"
 	"orc.man/internal/transcript"
@@ -42,17 +43,22 @@ const (
 	testPromptTokens = 11
 )
 
-// testServer is the API under httptest over a throwaway store, wired to a fake
-// upstream it is the only caller of. Warnings go to buffers instead of the log: a
-// server-side failure a test did not arrange for is worth failing on, and a
-// failure it did arrange for is worth asserting on.
+// testServer is the API under httptest over a throwaway store and a throwaway
+// token table in the same directory, wired to a fake upstream it is the only
+// caller of, the way serve wires store, tokens and model together. Warnings go
+// to buffers instead of the log: a server-side failure a test did not arrange
+// for is worth failing on, and a failure it did arrange for is worth asserting
+// on.
 //
-// Warns holds the server's lines. Logs holds the model client's — the once-per-
-// conversation session line above all — and is kept apart so a test asserting "the
-// server said nothing" is not reading a router's diary.
+// Warns holds the server's lines — and the token table's, so one assertion
+// covers "nothing a source handed us ever reached a log line". Logs holds the
+// model client's — the once-per-conversation session line above all — and is
+// kept apart so a test asserting "the server said nothing" is not reading a
+// router's diary.
 type testServer struct {
 	t        *testing.T
 	Store    *store.Store
+	Tokens   *authz.Tokens
 	Warns    *warnings
 	Logs     *warnings
 	Upstream *fakeUpstream
@@ -72,7 +78,8 @@ func newTestServer(t *testing.T) *testServer {
 func newServed(t *testing.T, tune func(*model.Config)) *testServer {
 	t.Helper()
 
-	st := store.New(t.TempDir())
+	dir := t.TempDir()
+	st := store.New(dir)
 	fake := startFakeUpstream(t)
 
 	logs := &warnings{}
@@ -91,14 +98,55 @@ func newServed(t *testing.T, tune func(*model.Config)) *testServer {
 	}
 
 	srv := New(st, mc)
+	tokens := authz.NewTokens(dir)
+	srv.Tokens = tokens
 	w := &warnings{}
 	srv.Warn = w.logf
+	tokens.Warn = w.logf
 
 	mux := http.NewServeMux()
 	srv.Register(mux)
 	return &testServer{
-		t: t, Store: st, Warns: w, Logs: logs, Upstream: fake, Model: mc, handler: mux,
+		t: t, Store: st, Tokens: tokens, Warns: w, Logs: logs, Upstream: fake, Model: mc, handler: mux,
 	}
+}
+
+// mint issues a source token and returns its plaintext — the only moment a
+// test ever holds it, which is the same moment a human holds one.
+func (ts *testServer) mint(name string) string {
+	ts.t.Helper()
+	secret, err := ts.Tokens.Mint(name, "")
+	if err != nil {
+		ts.t.Fatalf("mint token %s: %v", name, err)
+	}
+	return secret
+}
+
+// sourceRequest POSTs with an Authorization header set to exactly bearer, so a
+// test can hand it a minted token, a stale one, or prose.
+func (ts *testServer) sourceRequest(method, path, bearer string, body any) *httptest.ResponseRecorder {
+	ts.t.Helper()
+
+	var r io.Reader
+	switch b := body.(type) {
+	case nil:
+	case string:
+		r = strings.NewReader(b)
+	default:
+		raw, err := json.Marshal(b)
+		if err != nil {
+			ts.t.Fatalf("marshal request body: %v", err)
+		}
+		r = bytes.NewReader(raw)
+	}
+
+	req := httptest.NewRequest(method, path, r)
+	if bearer != "" {
+		req.Header.Set("Authorization", bearer)
+	}
+	rec := httptest.NewRecorder()
+	ts.handler.ServeHTTP(rec, req)
+	return rec
 }
 
 // request sends one request and returns the recorded response. The body is
