@@ -22,6 +22,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -42,11 +43,23 @@ const (
 	// DefaultDataDir is relative to the working directory and gitignored.
 	DefaultDataDir = "./data"
 	// DefaultRouterBaseURL is local-router, which is a config value and not a
-	// dependency.
-	DefaultRouterBaseURL = "http://127.0.0.1:8000"
+	// dependency. The path is part of it: the calls are {base_url}/chat/completions
+	// and {base_url}/models, and an OpenAI-compatible router answers those under
+	// /v1 — an address without the suffix is a default whose every call answers 404.
+	// Same for any router a config names: router.base_url is the API root, path
+	// included.
+	DefaultRouterBaseURL = "http://127.0.0.1:8000/v1"
 	// DefaultModel is the model a conversation gets when it names none.
 	DefaultModel = "Qwen3.8-Flash-Next"
+	// DefaultTimeout is how long one model call may take. A call with no timeout
+	// at all can hold a request handler open forever, so there is one.
+	DefaultTimeout = Duration(60 * time.Second)
 )
+
+// DefaultMaxContextTokens is 0, which says there is no working window: a
+// conversation gets the whole context the router reports for its model until
+// somebody asks for less of it.
+const DefaultMaxContextTokens = 0
 
 // Config is everything the server is told, in the shape of the YAML file.
 type Config struct {
@@ -64,12 +77,27 @@ type Server struct {
 // Router is the OpenAI-compatible endpoint model calls go through.
 type Router struct {
 	BaseURL string `yaml:"base_url"`
+	// APIKey is the bearer token chat completions are authorised with. It is
+	// optional and unset by default: with it empty no Authorization header is
+	// sent at all. It is the one config value that is a secret, so it is never
+	// logged and never echoed back (see internal/model).
+	APIKey string `yaml:"api_key"`
 }
 
-// Model is the default model and the prompt every conversation starts with.
+// Model is the default model, the prompt every conversation starts with, and the
+// two limits a model call is bounded by.
 type Model struct {
 	Default      string `yaml:"default"`
 	SystemPrompt string `yaml:"system_prompt"`
+
+	// Timeout bounds one model call, connect to last byte read.
+	Timeout Duration `yaml:"timeout"`
+
+	// MaxContextTokens is the working window: the slice of the context a
+	// conversation is allowed to grow into. It is not an override of what the
+	// model can hold — the router's own n_ctx is that — and when it is set the
+	// smaller of the two decides. 0 means unset.
+	MaxContextTokens int `yaml:"max_context_tokens"`
 }
 
 // Default is the built-in configuration: what Load returns when no source
@@ -78,7 +106,11 @@ func Default() Config {
 	return Config{
 		Server: Server{Listen: DefaultListen, DataDir: DefaultDataDir},
 		Router: Router{BaseURL: DefaultRouterBaseURL},
-		Model:  Model{Default: DefaultModel},
+		Model: Model{
+			Default:          DefaultModel,
+			Timeout:          DefaultTimeout,
+			MaxContextTokens: DefaultMaxContextTokens,
+		},
 	}
 }
 
@@ -165,6 +197,16 @@ func (c *Config) mergeFile(path string) error {
 }
 
 // merge applies the non-empty values of one decoded document over the receiver.
+//
+// Which is also to say that a config file cannot clear a built-in default: a key
+// written with nothing after it is an empty value, and an empty value leaves the
+// default standing. Worth knowing next to the start-time refusal of an empty
+// router.base_url, model.default or model.timeout (internal/model.New, called by
+// serve before anything is opened): that refusal is real, and what reaches it is an
+// empty value assembled in code, because `base_url:` in a file gives the built-in
+// address rather than no address. Making "there is no router" something a file can
+// say means dropping DefaultRouterBaseURL, which changes what a config-less start
+// does and is a decision about this loader, not about the wiring.
 func (c *Config) merge(f Config) {
 	if f.Server.Listen != "" {
 		c.Server.Listen = f.Server.Listen
@@ -180,5 +222,14 @@ func (c *Config) merge(f Config) {
 	}
 	if f.Model.SystemPrompt != "" {
 		c.Model.SystemPrompt = f.Model.SystemPrompt
+	}
+	if f.Router.APIKey != "" {
+		c.Router.APIKey = f.Router.APIKey
+	}
+	if f.Model.Timeout != 0 {
+		c.Model.Timeout = f.Model.Timeout
+	}
+	if f.Model.MaxContextTokens != 0 {
+		c.Model.MaxContextTokens = f.Model.MaxContextTokens
 	}
 }

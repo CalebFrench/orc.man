@@ -14,8 +14,9 @@
 // Warn — a log — and never into a response; the response names the conversation
 // id, which is what a person can act on.
 //
-// No model call happens here. A posted message is stored and comes back; the
-// assistant's turn arrives with ticket model-wiring-and-budget-c97e3b18.
+// One posted message is one turn: the person's words, the model's answer, and
+// what the call measured. handlePostMessage is the whole of it, and it is the one
+// place in this package that calls a model — see the note on turn there.
 package server
 
 import (
@@ -29,7 +30,9 @@ import (
 	"strings"
 	"time"
 
+	"orc.man/internal/model"
 	"orc.man/internal/store"
+	"orc.man/internal/transcript"
 )
 
 const (
@@ -56,13 +59,21 @@ const (
 	maxMessageBodyBytes = maxContentBytes*6 + maxEnvelopeBytes
 )
 
-// Server is the /v1 API over one conversation store.
+// Server is the /v1 API over one conversation store and one model client.
 //
 // The zero value is not usable; call New. A Server holds no per-conversation
-// state and is safe for concurrent use: the store owns the locks.
+// state and is safe for concurrent use: the store owns the locks, and the model
+// client holds nothing a turn depends on.
 type Server struct {
 	// Store is the conversation store the endpoints read and write.
 	Store *store.Store
+
+	// Model is the router a posted message is answered by: the wiring internal/model
+	// builds from config, with the router address, the default model, the system
+	// prompt, the timeout and the working window already in it. A Server without one
+	// answers every post with a 500 naming itself, because there is nothing to answer
+	// with — see handlePostMessage.
+	Model *model.Client
 
 	// Warn receives one line per failure a person is told about in general
 	// terms only — the store's detail, which may quote a path, is for the log.
@@ -71,8 +82,11 @@ type Server struct {
 	Warn func(format string, v ...any)
 }
 
-// New returns the API over st.
-func New(st *store.Store) *Server { return &Server{Store: st} }
+// New returns the API over st, answered by mc. mc is required in everything but
+// the compiler: a Server with no client stores what a person says and cannot
+// answer it, which is what handlePostMessage says when it happens rather than
+// something quieter.
+func New(st *store.Store, mc *model.Client) *Server { return &Server{Store: st, Model: mc} }
 
 func (s *Server) warnf(format string, v ...any) {
 	if s.Warn != nil {
@@ -298,11 +312,11 @@ func (s *Server) lastText(id string) string {
 	return entries[len(entries)-1].Content
 }
 
-// transcript is the GET /v1/conversations/{id} reply: the meta as meta.json
+// transcriptBody is the GET /v1/conversations/{id} reply: the meta as meta.json
 // holds it, and every entry. Entries is never JSON null, so the front end can
 // iterate what it got: a conversation with no entries has [], and that is the
 // difference between empty and absent.
-type transcript struct {
+type transcriptBody struct {
 	Meta    *store.Meta   `json:"meta"`
 	Entries []store.Entry `json:"entries"`
 }
@@ -325,14 +339,48 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	if entries == nil {
 		entries = []store.Entry{}
 	}
-	s.replyJSON(w, http.StatusOK, transcript{Meta: meta, Entries: entries})
+	s.replyJSON(w, http.StatusOK, transcriptBody{Meta: meta, Entries: entries})
 }
 
-// handlePostMessage appends one message. Author is app and role is user, both
-// set here; the body carries content and nothing else, because
-// DisallowUnknownFields refuses an author the server would then be lying
-// about. The content is stored raw and comes back raw — no HTML escaping here,
-// escaping is what the front end does at render time.
+// handlePostMessage takes one message and answers it: the person's turn and the
+// model's turn land together, and the response is what was added.
+//
+// Author is app and role is user, both set here; the body carries content and
+// nothing else, because DisallowUnknownFields refuses an author the server would
+// then be lying about. The content is stored raw and comes back raw — no HTML
+// escaping here, escaping is what the front end does at render time.
+//
+// # The order, and why nothing lands when the call fails
+//
+// The transcript sent is the log as stored plus this message, and neither entry is
+// appended until the router has answered. A turn that failed is therefore not in
+// the log at all: the person's words are not stored behind an answer that never
+// came, and a client that retries the post does not append them a second time.
+// The cost of that is honest — a failure loses what was typed, and the front end
+// holds it — and it is the alternative to a log that can hold a question with no
+// reply beside it. Once the answer is in hand the user entry goes first and the
+// model's turn second, because that is the order the next projection has to read.
+//
+// One window is not covered by that, and it belongs to the store rather than to the
+// turn: when the second Append fails after the first landed, the log holds the
+// person's message with no reply beside it. The endpoint answers 500, the next
+// projection shows a question the model was asked and never answered, and the repair
+// is the same repair as any other damaged log — not something this handler can undo
+// without rewriting a conversation it has no business rewriting.
+//
+// # What the model's turn is
+//
+// An ordinary reply is one assistant entry authored app. A call that answered with
+// ask_user is instead one choice entry: the offer, with an id minted here and one
+// id per option, and the response says {"offer": …} where it would have said
+// {"entry": …}. A call that cannot be made into an offer — arguments that do not
+// parse, no usable option, a function nobody offered — is an assistant entry
+// holding what the model said raw, plus a log line naming the conversation, which
+// is how a model that invented a tool becomes visible instead of becoming silence.
+//
+// The id the upstream gave the call is not stored anywhere: Project mints
+// call_<offer_id> for the round-trip an answered offer becomes, and that is the
+// only id a transcript of it needs. See appendTurn.
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
@@ -361,16 +409,263 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	e, err := s.Store.Append(id, store.Entry{
-		Role:    store.RoleUser,
-		Author:  store.AuthorApp,
-		Content: content,
-	})
+	if s.Model == nil {
+		// Not the person's problem and not the router's: this server was built without
+		// the thing that answers, which is a wiring mistake someone made.
+		s.warnf("post message to conversation %s: no model client is configured, so nothing can answer", id)
+		s.replyError(w, http.StatusInternalServerError, "post message: this server has no model configured")
+		return
+	}
+
+	meta, err := s.Store.GetMeta(id)
 	if err != nil {
 		s.replyStoreError(w, "post message to conversation", id, err)
 		return
 	}
-	s.replyJSON(w, http.StatusCreated, e)
+	entries, err := s.Store.Read(id)
+	if err != nil {
+		s.replyStoreError(w, "post message to conversation", id, err)
+		return
+	}
+
+	messages, err := transcript.Project(entries)
+	if err != nil {
+		// A log the projection refuses is damage on disk, and it fails every model
+		// call for this conversation until it is repaired. The reason names entry ids
+		// and seqs, so it is a log line and not a page.
+		s.warnf("project conversation %s: %v", id, err)
+		s.replyError(w, http.StatusInternalServerError, "post message to conversation "+id+": its history cannot be read as a transcript")
+		return
+	}
+	// This message is part of the transcript being answered and is not in the log
+	// yet: see the note on the order above.
+	messages = append(messages, transcript.Message{Role: store.RoleUser, Content: content})
+
+	reply, err := s.Model.Complete(r.Context(), model.Request{
+		// A conversation that names a model is called with it, so the router's
+		// n_ctx for that model and not the default one is what the call is
+		// budgeted against; empty hands the choice to the configured default.
+		Model:        meta.Model,
+		Conversation: id,
+		Messages:     messages,
+	})
+	if err != nil {
+		s.replyUpstream(w, id, err)
+		return
+	}
+
+	if _, err := s.Store.Append(id, store.Entry{
+		Role:    store.RoleUser,
+		Author:  store.AuthorApp,
+		Content: content,
+	}); err != nil {
+		s.replyStoreError(w, "post message to conversation", id, err)
+		return
+	}
+
+	turn, isOffer, err := s.appendTurn(id, reply)
+	if err != nil {
+		s.replyStoreError(w, "store the reply in conversation", id, err)
+		return
+	}
+
+	// The count the router reported goes on the meta, replacing whatever was
+	// there: it describes the call that just happened, and the one before it is
+	// history. If the meta cannot be written the turn is still stored and the
+	// person still gets it — the number in this response is the truth of this
+	// call either way, and a 500 here would tell them a reply they can read did
+	// not happen. The failed write is on the log.
+	if err := s.Store.UpdateMeta(id, func(m *store.Meta) error {
+		m.LastPromptTokens = reply.PromptTokens
+		// And which offer the conversation is waiting on. Storage counts an answer
+		// against an offer id but does not choose it, and this is the code that
+		// makes offers, so this is the code that says which one is live.
+		if isOffer {
+			m.LiveOffer = turn.OfferID
+		}
+		return nil
+	}); err != nil {
+		s.warnf("record last_prompt_tokens on conversation %s: %v", id, err)
+	}
+
+	// A conversation past its working window is not an error and is not fixed
+	// here: it is one line saying the number has passed the line, naming the
+	// ticket that decides what happens next. Without it the window is a figure
+	// nothing reads and the first thing anyone hears about a conversation about to
+	// overflow is the overflow.
+	if reply.PromptTokens > reply.Budget.Working {
+		s.warnf("conversation %s: last call reported %d prompt tokens, over the %d-token working window for model %s "+
+			"(n_ctx %d): ticket conversation-compaction-e421c72c is what shortens it; nothing here does",
+			id, reply.PromptTokens, reply.Budget.Working, reply.Budget.Model, reply.Budget.NCtx)
+	}
+
+	out := messageReply{LastPromptTokens: reply.PromptTokens}
+	if isOffer {
+		out.Offer = &turn
+	} else {
+		out.Entry = &turn
+	}
+	s.replyJSON(w, http.StatusCreated, out)
+}
+
+// messageReply is what a posted message answers with: the entry this turn added,
+// and what the call measured. Exactly one of Entry and Offer is set — a turn is
+// either the assistant saying something or an offer waiting to be answered — and
+// LastPromptTokens is always there, including when it is 0, because a router that
+// reported no usage is a fact worth seeing rather than one to omit.
+//
+// The person's own entry is not in it. The turn it answers is what is new; the
+// message they sent is in GET /v1/conversations/{id} like everything else.
+type messageReply struct {
+	Entry *store.Entry `json:"entry,omitempty"`
+	Offer *store.Entry `json:"offer,omitempty"`
+
+	// LastPromptTokens mirrors the same value on the conversation's meta: what
+	// usage.prompt_tokens said about the call that just answered.
+	LastPromptTokens int `json:"last_prompt_tokens"`
+}
+
+// appendTurn stores what the model said and says which kind of entry it was.
+//
+// A call that ended in a tool call naming ask_user, whose arguments say a
+// question and at least one labelled button, becomes a choice entry authored app:
+// the offer. Its id is minted here (the id an answer carries back, the deliveries
+// key, and the name Project gives the round-trip) and so is one id per option,
+// because the model names buttons and does not number them.
+//
+// Reply is set, and the model has no say in it: an answer to a question the
+// application's own tool asked goes back to the model, which is the difference
+// between this offer and a source's, where whether an answer starts a turn is the
+// source's to have asked for. It is stored on the entry rather than passed in the
+// schema for exactly that reason.
+//
+// Everything else — a call whose arguments are unusable, a call with no labelled
+// option, a call naming a function this application never offered — becomes an
+// ordinary assistant entry holding what the model said raw, with the refusal
+// logged against the conversation id. That entry is a turn that happened: the
+// model spoke, the person saw it, and dropping it from the log would leave a hole
+// where its own next reply is answering something nobody said.
+func (s *Server) appendTurn(id string, reply *model.Reply) (store.Entry, bool, error) {
+	if reply.FinishReason != model.FinishReasonToolCalls {
+		e, err := s.appendAssistant(id, reply.Content)
+		return e, false, err
+	}
+
+	call, ok := model.AskUserCall(reply.ToolCalls)
+	if !ok {
+		s.warnf("conversation %s: the model called %s, which is not a tool this application offers; "+
+			"storing what it said as text", id, calledNames(reply.ToolCalls))
+		e, err := s.appendAssistant(id, rawOf(reply, reply.ToolCalls))
+		return e, false, err
+	}
+
+	opts, err := model.ParseAskUser(call)
+	if err != nil {
+		s.warnf("conversation %s: ask_user refused: %v; storing what the model said as text", id, err)
+		e, err := s.appendAssistant(id, rawOf(reply, reply.ToolCalls))
+		return e, false, err
+	}
+
+	e, err := s.Store.Append(id, store.Entry{
+		Role:    store.RoleChoice,
+		Author:  store.AuthorApp,
+		OfferID: store.NewID(),
+		Prompt:  opts.Prompt,
+		Options: offerOptions(opts.Options),
+		Reply:   true,
+	})
+	return e, true, err
+}
+
+// appendAssistant stores one assistant turn of text.
+func (s *Server) appendAssistant(id, content string) (store.Entry, error) {
+	return s.Store.Append(id, store.Entry{
+		Role:    store.RoleAssistant,
+		Author:  store.AuthorApp,
+		Content: content,
+	})
+}
+
+// rawOf is the text of a tool call that is not being made into an offer: what the
+// model said, unedited. Its content when it said any — a call can arrive with
+// text beside it, and that text is the turn — and the raw arguments of the call
+// when it said nothing but that, because an entry holding neither is an entry that
+// records no turn at all, and the arguments are the only words the model spoke.
+func rawOf(reply *model.Reply, calls []transcript.ToolCall) string {
+	if strings.TrimSpace(reply.Content) != "" {
+		return reply.Content
+	}
+	if len(calls) > 0 {
+		return calls[0].Function.Arguments
+	}
+	return reply.Content
+}
+
+// calledNames lists what a reply called, for the log line about a call this
+// application cannot act on.
+func calledNames(calls []transcript.ToolCall) string {
+	names := make([]string, 0, len(calls))
+	for _, c := range calls {
+		names = append(names, c.Function.Name)
+	}
+	if len(names) == 0 {
+		return "nothing"
+	}
+	return strings.Join(names, ", ")
+}
+
+// offerOptions gives each option an id. store.NewID is the same generator that
+// made the offer id, so an option id is the shape an entry id is: an answer
+// carries it back in option_id and nobody has to know which kind it is.
+func offerOptions(opts []model.AskOption) []store.Option {
+	out := make([]store.Option, 0, len(opts))
+	for _, o := range opts {
+		out = append(out, store.Option{ID: store.NewID(), Name: o.Name, Detail: o.Detail})
+	}
+	return out
+}
+
+// replyUpstream answers a model call that did not produce a completion: a
+// refusal, a timeout, a router that is not there, a model the router cannot give a
+// length for.
+//
+// It is a 502 because the failure belongs to the router and not to this server or
+// to the person: 400 would blame them for a prompt the router did not like, and
+// 500 would say this server is broken when it answered exactly as well as it
+// could. The body names the conversation, because that is what a person can act
+// on and report, and carries the router's own words as detail — "the router said
+// no" tells nobody whether to retry, shorten the message, or fix a model name.
+//
+// Nothing was appended: see the order in handlePostMessage. The failure goes to
+// the log in full, since the detail may quote a path and the caller's context may
+// be the reason.
+func (s *Server) replyUpstream(w http.ResponseWriter, id string, err error) {
+	subject := "model call for conversation " + id
+	s.warnf("%s: %v", subject, err)
+
+	detail := err.Error()
+	var ue *model.UpstreamError
+	if errors.As(err, &ue) && ue.Detail != "" {
+		detail = ue.Detail
+	}
+
+	if errors.Is(err, model.ErrContextOverflow) {
+		// The one refusal that says what to do about it, which is why it is marked:
+		// a conversation over its length needs shortening, and every other failure
+		// needs waiting or fixing. Ticket conversation-compaction-e421c72c is what
+		// reads the mark and acts; here it is the difference between an error page
+		// and an error page with a future.
+		s.replyJSON(w, http.StatusBadGateway, errorBody{
+			Error:    subject + ": the conversation is longer than the model can hold",
+			Detail:   detail,
+			Overflow: true,
+		})
+		return
+	}
+	s.replyJSON(w, http.StatusBadGateway, errorBody{
+		Error:  subject + ": the router could not answer",
+		Detail: detail,
+	})
 }
 
 // contentTooLarge is the 413 message. The limit is named in it because the
@@ -463,14 +758,24 @@ func (s *Server) replyJSON(w http.ResponseWriter, status int, v any) {
 	}
 }
 
-// replyError is the only writer of an error body, which is what keeps the shape
-// from drifting between handlers: whatever went wrong, a client parses
-// {"error": "..."} and reads one sentence.
+// replyError is the only writer of a plain error body, which is what keeps the
+// shape from drifting between handlers: whatever went wrong, a client parses
+// {"error": "..."} and reads one sentence. Only a model failure adds the two
+// fields below, and only replyUpstream writes those.
 func (s *Server) replyError(w http.ResponseWriter, status int, msg string) {
 	s.replyJSON(w, status, errorBody{Error: msg})
 }
 
-// errorBody is every error response, and the only thing replyError can write.
+// errorBody is every error response, and the only thing an error handler can
+// write. Error is always there; the other two are a failed model call's, and are
+// absent from every rejection this API makes on its own.
 type errorBody struct {
 	Error string `json:"error"`
+
+	// Detail is what the router said, passed through. See replyUpstream.
+	Detail string `json:"detail,omitempty"`
+
+	// Overflow marks the refusal as a context-length one, which is the difference
+	// a front end can branch on: offer to shorten, rather than to retry.
+	Overflow bool `json:"context_overflow,omitempty"`
 }

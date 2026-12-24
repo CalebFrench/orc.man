@@ -1,0 +1,1060 @@
+package model
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"orc.man/internal/transcript"
+)
+
+// The client's own tests: what it sends, what it reads, what it refuses. The
+// endpoint's behaviour on top of this is tested in internal/server against the
+// shared fake upstream; what lives here is the parts of the contract that only the
+// client can get wrong — the bytes on the wire, the reading of the model list, and
+// which failures are which.
+//
+// stubModel is what this package's tests call a model. It is not a real model's
+// name, and no test here depends on one.
+const stubModel = "StubModel-1"
+
+// routerStub is the two calls this package makes, answered from strings and
+// recorded verbatim. It is deliberately dumber than the fake the server tests
+// share: a client test wants the exact body it sent and the exact body it was
+// given, and nothing in between.
+type routerStub struct {
+	t *testing.T
+	s *httptest.Server
+
+	// Models and Completion are the bodies. An empty Models means the stub
+	// answers the list with nothing usable: a router that lists no models.
+	Models     string
+	Completion string
+
+	// ModelsStatus and CompletionStatus default to 200.
+	ModelsStatus     int
+	CompletionStatus int
+
+	// Hold, when set, is a completion that never answers until the channel is
+	// closed. A test that wants a router slower than its timeout wants the call to
+	// be outstanding, not merely late: closing the channel on cleanup keeps the
+	// stub from holding the test open for however long it was pretending to think.
+	Hold chan struct{}
+
+	// NoBody makes the completion answer empty, which is a router that refuses
+	// without the courtesy of a sentence.
+	NoBody bool
+
+	mu  sync.Mutex
+	got []stubRequest
+}
+
+type stubRequest struct {
+	method string
+	path   string
+	auth   string
+	body   string
+}
+
+func startStub(t *testing.T) *routerStub {
+	t.Helper()
+	stub := &routerStub{t: t}
+	stub.s = httptest.NewServer(http.HandlerFunc(stub.serve))
+	t.Cleanup(stub.s.Close)
+	return stub
+}
+
+// baseURL is what router.base_url is set to: the stub serves under /v1, the way a
+// router's OpenAI-compatible root does.
+func (s *routerStub) baseURL() string { return s.s.URL + "/v1" }
+
+func (s *routerStub) serve(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1/chat/completions" && s.Hold != nil {
+		select {
+		case <-s.Hold:
+		case <-r.Context().Done():
+		}
+	}
+
+	body := ""
+	if r.Body != nil {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			s.t.Errorf("stub: read the body: %v", err)
+		}
+		body = string(raw)
+	}
+
+	s.mu.Lock()
+	s.got = append(s.got, stubRequest{method: r.Method, path: r.URL.Path, auth: r.Header.Get("Authorization"), body: body})
+	status, answer := 200, ""
+	switch r.URL.Path {
+	case "/v1/models":
+		if s.ModelsStatus != 0 {
+			status = s.ModelsStatus
+		}
+		answer = s.modelList()
+	case "/v1/chat/completions":
+		if s.CompletionStatus != 0 {
+			status = s.CompletionStatus
+		}
+		answer = s.completionBody()
+	default:
+		status, answer = http.StatusNotFound, "stub: no "+r.Method+" "+r.URL.Path
+	}
+	s.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	fmt.Fprint(w, answer)
+}
+
+// modelList defaults to one entry for stubModel with a context length, which is
+// what every test that is not about the model list needs and nothing else.
+func (s *routerStub) modelList() string {
+	if s.Models != "" {
+		return s.Models
+	}
+	return `{"object":"list","data":[{"id":"` + stubModel + `","object":"model","meta":{"n_ctx":4096}}]}`
+}
+
+// completionBody defaults to a plain assistant turn reporting a prompt of eleven
+// tokens, so a test that does not care about usage still has one.
+func (s *routerStub) completionBody() string {
+	if s.NoBody {
+		return ""
+	}
+	if s.Completion != "" {
+		return s.Completion
+	}
+	return `{"id":"chatcmpl-stub","object":"chat.completion","model":"` + stubModel + `",` +
+		`"choices":[{"index":0,"message":{"role":"assistant","content":"stub says hello"},"finish_reason":"stop"}],` +
+		`"usage":{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14}}`
+}
+
+func (s *routerStub) requests() []stubRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.got)
+}
+
+// reset forgets what arrived, leaving the answers alone: the assertions after this
+// one are about the call it is about to make.
+func (s *routerStub) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.got = nil
+}
+
+// stubClient builds a client over the stub with the smallest wiring that passes
+// New: the stub's address, a model, a timeout. tune is where a test says what it
+// cares about, so nothing here quietly decides a test's defaults for it.
+func stubClient(t *testing.T, stub *routerStub, tune func(*Config)) *Client {
+	t.Helper()
+	cfg := Config{
+		BaseURL: stub.baseURL(),
+		Model:   stubModel,
+		Timeout: 5 * time.Second,
+	}
+	if tune != nil {
+		tune(&cfg)
+	}
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New over the stub: %v", err)
+	}
+	return c
+}
+
+// A client built from a config that cannot name a router, a model or a deadline is
+// refused at New, naming the key a person has to edit: these are the three things
+// every call needs, and a call that starts out unable to answer is worse than a
+// server that refuses to start.
+func TestNewRefusesAConfigThatCannotCallARouter(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		tweak func(*Config)
+		want  string
+	}{
+		{"no base url", func(c *Config) { c.BaseURL = "" }, "router.base_url"},
+		{"a url with no scheme", func(c *Config) { c.BaseURL = "127.0.0.1:8000" }, "router.base_url"},
+		{"a url with no host", func(c *Config) { c.BaseURL = "http://" }, "router.base_url"},
+		{"a url that is not a url", func(c *Config) { c.BaseURL = "/v1" }, "router.base_url"},
+		{"no model", func(c *Config) { c.Model = "" }, "model.default"},
+		{"no timeout", func(c *Config) { c.Timeout = 0 }, "model.timeout"},
+		{"a timeout in the past", func(c *Config) { c.Timeout = -time.Second }, "model.timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{BaseURL: "http://127.0.0.1:1/v1", Model: stubModel, Timeout: time.Minute}
+			tc.tweak(&cfg)
+
+			_, err := New(cfg)
+			if err == nil {
+				t.Fatalf("New took a config with %s and will now make calls nobody can answer", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not name %s", err, tc.want)
+			}
+		})
+	}
+}
+
+// The trailing slash of a base URL and the leading slash of a path would otherwise
+// meet as "//v1//chat/completions", which a router reads as a path it has no
+// handler for. One form is kept, whatever the config wrote.
+func TestABaseUrlIsJoinedWithoutADoubledSlash(t *testing.T) {
+	stub := startStub(t)
+	c := stubClient(t, stub, func(cfg *Config) { cfg.BaseURL = stub.baseURL() + "/" })
+
+	if _, err := c.Complete(context.Background(), Request{Conversation: "conv1", Messages: msg("hi")}); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	for _, got := range stub.requests() {
+		if strings.Contains(got.path, "//") {
+			t.Errorf("the request went to %q, want a path with no doubled slash", got.path)
+		}
+	}
+}
+
+// What a call costs the router is what the whole first half of this ticket is
+// about, so the body is read as bytes rather than through the client's own types:
+// a field renamed by this package's encoder is exactly as invisible to the router
+// as one never sent.
+func TestTheCompletionRequestBody(t *testing.T) {
+	stub := startStub(t)
+	// The router holds the model the call asks for and not the client's default,
+	// so a body naming the wrong one cannot pass by reading a budget off the right.
+	stub.Models = `{"object":"list","data":[{"id":"Other-1","meta":{"n_ctx":2048}}]}`
+	c := stubClient(t, stub, func(cfg *Config) {
+		cfg.APIKey = "sk-stub-key"
+		cfg.SystemPrompt = "Be brief."
+	})
+
+	_, err := c.Complete(context.Background(), Request{
+		Model:        "Other-1",
+		Conversation: "conv-abc",
+		Messages:     msg("first", "second"),
+	})
+	if err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+
+	var got stubRequest
+	for _, r := range stub.requests() {
+		if r.method == http.MethodPost {
+			got = r
+		}
+	}
+	if got.body == "" {
+		t.Fatalf("no completion POST arrived: %v", stub.requests())
+	}
+	if got.auth != "Bearer sk-stub-key" {
+		t.Errorf("Authorization = %q, want the bearer form of the configured key", got.auth)
+	}
+
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(got.body), &body); err != nil {
+		t.Fatalf("the body is not JSON: %v\n%s", err, got.body)
+	}
+
+	for _, key := range []string{"model", "messages", "stream", "prompt_cache_key", "tools", "tool_choice"} {
+		if _, ok := body[key]; !ok {
+			t.Errorf("the body carries no %q: %s", key, got.body)
+		}
+	}
+	if string(body["model"]) != `"Other-1"` {
+		t.Errorf("model = %s, want the model the call asked for", body["model"])
+	}
+	if string(body["stream"]) != `false` {
+		t.Errorf("stream = %s, want the literal false", body["stream"])
+	}
+	if string(body["prompt_cache_key"]) != `"conv-abc"` {
+		t.Errorf("prompt_cache_key = %s, want the conversation id", body["prompt_cache_key"])
+	}
+	if string(body["tool_choice"]) != `"auto"` {
+		t.Errorf("tool_choice = %s, want auto", body["tool_choice"])
+	}
+
+	var messages []transcript.Message
+	if err := json.Unmarshal(body["messages"], &messages); err != nil {
+		t.Fatalf("messages: %v", err)
+	}
+	if len(messages) != 3 || messages[0].Role != "system" || messages[0].Content != "Be brief." {
+		t.Errorf("messages = %+v, want the system prompt then the two turns", messages)
+	}
+	if messages[2].Role != "user" || messages[2].Content != "second" {
+		t.Errorf("the last message is %+v, want the newest turn", messages[2])
+	}
+}
+
+// A completion that is not a completion — unreadable JSON, or JSON holding no
+// choices — is a failed call, not an empty reply. An empty assistant turn stored
+// against a conversation would be a turn nobody spoke.
+func TestACompletionThatIsNotACompletionIsAFailedCall(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"not JSON at all", `<html>502 Bad Gateway</html>`, "not readable"},
+		{"no choices", `{"id":"chatcmpl-stub","choices":[]}`, "no choices"},
+		{"choices that are not objects", `{"choices":[7]}`, "not readable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := startStub(t)
+			stub.Completion = tc.body
+			c := stubClient(t, stub, nil)
+
+			_, err := c.Complete(context.Background(), Request{Conversation: "conv1", Messages: msg("hi")})
+			if err == nil {
+				t.Fatal("a completion that is not one was accepted")
+			}
+			if !errors.Is(err, ErrUpstream) {
+				t.Errorf("error %v does not report itself as an upstream failure", err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not say %s", err, tc.want)
+			}
+		})
+	}
+}
+
+// The two numbers a conversation is measured against: what the model holds, which
+// is the router's, and what a conversation gets to grow into, which is the smaller
+// of that and the configured window. The window can only ask for less.
+func TestBudgetAndWorkingWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		nCtx      int
+		maxTokens int
+		wantNCtx  int
+		wantWork  int
+	}{
+		{"no window set", 8192, 0, 8192, 8192},
+		{"a window inside", 8192, 2048, 8192, 2048},
+		{"a window wider than the model", 8192, 100000, 8192, 8192},
+		{"a window equal to it", 8192, 8192, 8192, 8192},
+		{"a window of one token", 8192, 1, 8192, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := startStub(t)
+			stub.Models = `{"object":"list","data":[{"id":"` + stubModel + `","meta":{"n_ctx":` + strconv.Itoa(tc.nCtx) + `}}]}`
+			c := stubClient(t, stub, func(cfg *Config) { cfg.MaxContextTokens = tc.maxTokens })
+
+			b, err := c.BudgetFor(context.Background(), "")
+			if err != nil {
+				t.Fatalf("BudgetFor: %v", err)
+			}
+			if b.NCtx != tc.wantNCtx || b.Working != tc.wantWork {
+				t.Errorf("budget = %+v, want n_ctx %d and a working window of %d", b, tc.wantNCtx, tc.wantWork)
+			}
+			if b.Model != stubModel {
+				t.Errorf("budget names model %q, want the one it was read for", b.Model)
+			}
+		})
+	}
+}
+
+// A model the router cannot give a length for is refused before the prompt is
+// paid for, and the refusal names the entry: a typo in a model name, a router that
+// loaded a model without declaring its length, and a router with nothing loaded are
+// three different things to fix and one line of log has to tell them apart.
+func TestABudgetRefusalNamesTheEntryItCameFrom(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		models string
+		is     error
+		want   string
+	}{
+		{
+			name:   "no entry for it",
+			models: `{"object":"list","data":[{"id":"Another-1","meta":{"n_ctx":4096}}]}`,
+			is:     ErrUnknownModel,
+			want:   stubModel,
+		},
+		{
+			name:   "an empty list",
+			models: `{"object":"list","data":[]}`,
+			is:     ErrUnknownModel,
+			want:   stubModel,
+		},
+		{
+			name:   "no meta at all",
+			models: `{"object":"list","data":[{"id":"` + stubModel + `"}]}`,
+			is:     ErrNoContextLength,
+			want:   stubModel,
+		},
+		{
+			name:   "a meta with no n_ctx",
+			models: `{"object":"list","data":[{"id":"` + stubModel + `","meta":{"n_vocab":1}}]}`,
+			is:     ErrNoContextLength,
+			want:   stubModel,
+		},
+		{
+			name:   "an n_ctx of zero",
+			models: `{"object":"list","data":[{"id":"` + stubModel + `","meta":{"n_ctx":0}}]}`,
+			is:     ErrNoContextLength,
+			want:   stubModel,
+		},
+		{
+			name:   "a model list that is not one",
+			models: `<html>not a router</html>`,
+			is:     ErrUpstream,
+			want:   "not readable",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := startStub(t)
+			stub.Models = tc.models
+			c := stubClient(t, stub, nil)
+
+			_, err := c.BudgetFor(context.Background(), "")
+			if err == nil {
+				t.Fatal("a model with no usable length was given a budget anyway")
+			}
+			if !errors.Is(err, tc.is) {
+				t.Errorf("error %v is not %v", err, tc.is)
+			}
+			if !errors.Is(err, ErrUpstream) {
+				t.Errorf("error %v does not report itself as an upstream failure", err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not name %s", err, tc.want)
+			}
+
+			// And no completion was attempted for a model that cannot be budgeted.
+			for _, got := range stub.requests() {
+				if got.method == http.MethodPost {
+					t.Errorf("a completion was sent for a model with no length: %s", got.path)
+				}
+			}
+		})
+	}
+}
+
+// CheckAtStart is the question a server asks before it listens. It refuses what a
+// router says is wrong about the default model and nothing else — in particular
+// not a router that has not come up yet, which is a matter of ordering and not of
+// anybody's config.
+func TestCheckAtStart(t *testing.T) {
+	t.Run("an entry with a length is accepted", func(t *testing.T) {
+		stub := startStub(t)
+		if err := stubClient(t, stub, nil).CheckAtStart(context.Background()); err != nil {
+			t.Errorf("CheckAtStart refused a router that answers with a length: %v", err)
+		}
+	})
+
+	for _, tc := range []struct{ name, models, want string }{
+		{"no entry", `{"object":"list","data":[{"id":"Other-1","meta":{"n_ctx":4096}}]}`, stubModel},
+		{"no n_ctx", `{"object":"list","data":[{"id":"` + stubModel + `","meta":{}}]}`, stubModel},
+		{"a list that is not one", `nonsense`, "not readable"},
+		{"a router that answers no", `{"error":"model list is private"}`, ""},
+	} {
+		t.Run("refused: "+tc.name, func(t *testing.T) {
+			stub := startStub(t)
+			stub.Models = tc.models
+
+			err := stubClient(t, stub, nil).CheckAtStart(context.Background())
+			if err == nil {
+				t.Fatal("CheckAtStart accepted a router that says nothing usable about the default model")
+			}
+			if !errors.Is(err, ErrUpstream) {
+				t.Errorf("error %v does not report itself as an upstream failure", err)
+			}
+			if tc.want != "" && !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not name %s", err, tc.want)
+			}
+		})
+	}
+
+	t.Run("a router that does not answer is not refused", func(t *testing.T) {
+		// A port with nothing behind it: the router is down, restarting, or not
+		// reachable from here, and none of that is a mistake in a config file.
+		addr := closedAddr(t)
+		c, err := New(Config{BaseURL: "http://" + addr + "/v1", Model: stubModel, Timeout: 2 * time.Second})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := c.CheckAtStart(context.Background()); err != nil {
+			t.Errorf("CheckAtStart refused to start over a router that is down: %v", err)
+		}
+
+		// The same silence on a call is a failed turn, and says so.
+		_, err = c.Complete(context.Background(), Request{Conversation: "conv1", Messages: msg("hi")})
+		if err == nil || !errors.Is(err, ErrUpstream) {
+			t.Errorf("Complete over a silent router = %v, want an upstream failure", err)
+		}
+	})
+}
+
+// A refusal is passed through in the router's own words, in whichever shape it
+// wrote them, because whether to retry, shorten or reconfigure is a question only
+// the router's sentence answers. The status travels with it, and none of these is
+// an overflow.
+func TestARefusalPassesTheRoutersOwnWordsThrough(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{
+			name:   "the OpenAI shape",
+			status: http.StatusBadRequest,
+			body:   `{"error":{"message":"the model is busy right now","type":"server_error"}}`,
+			want:   "the model is busy right now",
+		},
+		{
+			name:   "an error that is a bare string",
+			status: http.StatusBadRequest,
+			body:   `{"error":"no such sampler"}`,
+			want:   `{"error":"no such sampler"}`,
+		},
+		{
+			name:   "an error page from something in front",
+			status: http.StatusBadGateway,
+			body:   `<html><body>502 Bad Gateway</body></html>`,
+			want:   "502 Bad Gateway",
+		},
+		{
+			name:   "nothing at all",
+			status: http.StatusServiceUnavailable,
+			body:   ``,
+			want:   "the router gave no reason",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := startStub(t)
+			stub.CompletionStatus = tc.status
+			stub.Completion = tc.body
+			stub.NoBody = tc.body == ""
+			c := stubClient(t, stub, nil)
+
+			_, err := c.Complete(context.Background(), Request{Conversation: "conv1", Messages: msg("hi")})
+			if err == nil {
+				t.Fatalf("a %d from the router was accepted", tc.status)
+			}
+			var ue *UpstreamError
+			if !errors.As(err, &ue) {
+				t.Fatalf("error %v is not an *UpstreamError", err)
+			}
+			if !errors.Is(err, ErrUpstream) {
+				t.Errorf("error %v does not report itself as an upstream failure", err)
+			}
+			if ue.IsContextOverflow() {
+				t.Errorf("error %v is typed a context overflow, and a rewrite of the conversation would follow", err)
+			}
+			if ue.Status != tc.status {
+				t.Errorf("Status = %d, want the router's %d", ue.Status, tc.status)
+			}
+			if !strings.Contains(ue.Detail, tc.want) {
+				t.Errorf("Detail = %q, want the router's words %q", ue.Detail, tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not carry the router's words", err)
+			}
+		})
+	}
+}
+
+// A router that answers a refusal with an error page fifty kilobytes long gets its
+// detail cut short: the cap exists so a refusal stays a line, and what is cut says
+// so rather than silently ending.
+func TestARefusalTooLongToCarrySaysItWasCut(t *testing.T) {
+	stub := startStub(t)
+	stub.CompletionStatus = http.StatusInternalServerError
+	stub.Completion = `{"error":{"message":"` + strings.Repeat("x", maxDetailBytes+5000) + `"}}`
+	c := stubClient(t, stub, nil)
+
+	_, err := c.Complete(context.Background(), Request{Conversation: "conv1", Messages: msg("hi")})
+	var ue *UpstreamError
+	if !errors.As(err, &ue) {
+		t.Fatalf("error %v is not an *UpstreamError", err)
+	}
+	if !strings.HasSuffix(ue.Detail, "(truncated)") {
+		t.Errorf("Detail ends %q, want the mark saying it was cut", ue.Detail[len(ue.Detail)-20:])
+	}
+	if len(ue.Detail) > maxDetailBytes+len("… (truncated)") {
+		t.Errorf("Detail is %d bytes, want at most %d", len(ue.Detail), maxDetailBytes+len("… (truncated)"))
+	}
+}
+
+// The refusal that means the prompt is longer than the model is written several
+// ways — llama.cpp's own notification, the OpenAI code, a proxy's sentence — and
+// all of them arrive as a context overflow, whatever status they arrived with.
+// Everything else stays an ordinary failure: mistaking a refusal for an overflow
+// costs somebody a compaction they did not need.
+func TestAContextOverflowRefusalIsTyped(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusBadRequest, `{"error":{"message":"nctx_exceed: server_context_full"}}`},
+		{http.StatusInternalServerError, `{"error":{"message":"The input (9100 tokens) is longer than the model's context length (8192 tokens)."}}`},
+		{http.StatusBadRequest, `{"error":{"message":"This model's maximum context length is 8192 tokens. Please reduce the length of the messages.","code":"context_length_exceeded"}}`},
+		{http.StatusRequestEntityTooLarge, `{"error":{"message":"prompt (12000 tokens) exceeds the available context size (8192 tokens)"}}`},
+		{http.StatusBadRequest, `prompt is too long: 9000 tokens for a 8192 context`},
+	} {
+		stub := startStub(t)
+		stub.CompletionStatus = tc.status
+		stub.Completion = tc.body
+		c := stubClient(t, stub, nil)
+
+		_, err := c.Complete(context.Background(), Request{Conversation: "conv1", Messages: msg("hi")})
+		if !errors.Is(err, ErrContextOverflow) {
+			t.Errorf("a %d answering %s is %v, want a context overflow", tc.status, tc.body, err)
+		}
+		if !errors.Is(err, ErrUpstream) {
+			t.Errorf("a context overflow %v is not an upstream failure", err)
+		}
+
+		var ue *UpstreamError
+		if errors.As(err, &ue) && !ue.IsContextOverflow() {
+			t.Errorf("the error's own report is %v, want it to say overflow", err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"a key nobody gave", http.StatusUnauthorized, `{"error":{"message":"invalid or missing API key"}}`},
+		{"a model that is not loaded", http.StatusNotFound, `{"error":{"message":"model not found"}}`},
+		{"a sampler that fell over", http.StatusInternalServerError, `{"error":{"message":"sampler crashed mid-generation"}}`},
+		{"a sentence about a length", http.StatusBadRequest, `{"error":{"message":"the requested length is over the maximum tokens for one reply"}}`},
+		// The three that used to be marked as overflows by a bare substring, and
+		// would have set off ticket conversation-compaction-e421c72c on a
+		// conversation that fitted: load, a parameter complaint and a field name
+		// all say these words about something that is not the prompt's length.
+		{"a rate limit on tokens", http.StatusTooManyRequests, `{"error":{"message":"Rate limit reached: too many tokens per minute. Try again in 12 seconds."}}`},
+		{"a parameter complaint naming n_ctx", http.StatusBadRequest, `{"error":{"message":"unknown parameter n_ctx: set it when the model is loaded","param":"n_ctx"}}`},
+		{"a field called context_length", http.StatusBadRequest, `{"error":{"message":"field context_length is not accepted by this endpoint","fields":["context_length","n_ctx"]}}`},
+		{"a debug dump of load settings", http.StatusBadRequest, `{"error":{"message":"reload refused","settings":{"n_ctx":8192,"n_batch":512,"context_length":8192}}}`},
+	} {
+		stub := startStub(t)
+		stub.CompletionStatus = tc.status
+		stub.Completion = tc.body
+		c := stubClient(t, stub, nil)
+
+		_, err := c.Complete(context.Background(), Request{Conversation: "conv1", Messages: msg("hi")})
+		if errors.Is(err, ErrContextOverflow) {
+			t.Errorf("%s was typed a context overflow: %v", tc.name, err)
+		}
+		if !errors.Is(err, ErrUpstream) {
+			t.Errorf("%s is %v, want an upstream failure", tc.name, err)
+		}
+	}
+
+	// An error that came from nowhere near the router is not an overflow either:
+	// the check is on the router's refusal and on nothing else.
+	if (&UpstreamError{Detail: "the context length is a matter of opinion"}).IsContextOverflow() {
+		t.Error("an *UpstreamError with no Kind is reported as an overflow")
+	}
+}
+
+// The model the failure names is the model the call was made for. A conversation
+// with meta.model set is called with that model, so that is the entry its log line
+// and its 502 have to name: reporting the configured default instead sends whoever
+// is reading the log to a model that was never called, which is the same mistake
+// this package goes out of its way to avoid on the budget side.
+func TestAFailureNamesTheModelTheCallWasMadeFor(t *testing.T) {
+	const override = "OverrideModel-7"
+
+	t.Run("a refusal from the completion", func(t *testing.T) {
+		stub := startStub(t)
+		stub.Models = `{"object":"list","data":[{"id":"` + override + `","meta":{"n_ctx":2048}}]}`
+		stub.CompletionStatus = http.StatusInternalServerError
+		stub.Completion = `{"error":{"message":"sampler fell over"}}`
+		c := stubClient(t, stub, nil)
+
+		_, err := c.Complete(context.Background(), Request{Model: override, Conversation: "conv1", Messages: msg("hi")})
+		var ue *UpstreamError
+		if !errors.As(err, &ue) {
+			t.Fatalf("Complete = %v, want an *UpstreamError", err)
+		}
+		if ue.Model != override {
+			t.Errorf("error names model %q, want the one the call asked for", ue.Model)
+		}
+		if !strings.Contains(err.Error(), override) || strings.Contains(err.Error(), stubModel) {
+			t.Errorf("error %q does not name %q and only that model", err, override)
+		}
+	})
+
+	t.Run("a refusal from the model list", func(t *testing.T) {
+		stub := startStub(t)
+		stub.ModelsStatus = http.StatusServiceUnavailable
+		stub.Models = `{"error":"the model list is private"}`
+		c := stubClient(t, stub, nil)
+
+		_, err := c.BudgetFor(context.Background(), override)
+		var ue *UpstreamError
+		if !errors.As(err, &ue) {
+			t.Fatalf("BudgetFor = %v, want an *UpstreamError", err)
+		}
+		if ue.Model != override || !strings.Contains(err.Error(), override) {
+			t.Errorf("error %q (model %q) does not name the model the list was read for", err, ue.Model)
+		}
+	})
+
+	t.Run("a router that answers nothing", func(t *testing.T) {
+		c, err := New(Config{BaseURL: "http://" + closedAddr(t) + "/v1", Model: stubModel, Timeout: 2 * time.Second})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = c.Complete(context.Background(), Request{Model: override, Conversation: "conv1", Messages: msg("hi")})
+		var ue *UpstreamError
+		if !errors.As(err, &ue) {
+			t.Fatalf("Complete over a silent router = %v, want an *UpstreamError", err)
+		}
+		if ue.Model != override || strings.Contains(err.Error(), stubModel) {
+			t.Errorf("error %q (model %q) does not name the model the call was for", err, ue.Model)
+		}
+	})
+
+	// And a call with no model of its own still names the default, since that is
+	// the model it was made for.
+	t.Run("the default when the call named none", func(t *testing.T) {
+		stub := startStub(t)
+		stub.CompletionStatus = http.StatusBadGateway
+		stub.Completion = `{"error":{"message":"upstream exploded"}}`
+		c := stubClient(t, stub, nil)
+
+		_, err := c.Complete(context.Background(), Request{Conversation: "conv1", Messages: msg("hi")})
+		var ue *UpstreamError
+		if !errors.As(err, &ue) {
+			t.Fatalf("Complete = %v, want an *UpstreamError", err)
+		}
+		if ue.Model != stubModel {
+			t.Errorf("error names model %q, want the configured default %q", ue.Model, stubModel)
+		}
+	})
+}
+
+// model.timeout is a promise about how long a person waits, not a suggestion: a
+// router that never answers at all is answered as a failed call that says how long
+// it waited, and the conversation is left alone.
+func TestTheTimeoutIsKept(t *testing.T) {
+	stub := startStub(t)
+	hold := make(chan struct{})
+	// Registered after startStub's, so it runs first: the held call is released
+	// before the stub is closed, and the test ends when the client gives up rather
+	// than when the stub is finally allowed to finish.
+	t.Cleanup(func() { close(hold) })
+	stub.Hold = hold
+	c := stubClient(t, stub, func(cfg *Config) { cfg.Timeout = 100 * time.Millisecond })
+
+	started := time.Now()
+	_, err := c.Complete(context.Background(), Request{Conversation: "conv1", Messages: msg("hi")})
+	if err == nil {
+		t.Fatal("a completion that outstayed the timeout was awaited forever")
+	}
+	// The stub answers nothing at all. Coming back in well under a second is what
+	// proves it was the client's own deadline that ended the call.
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Errorf("the call gave up after %s, long after the 100ms it was given", elapsed)
+	}
+	if !errors.Is(err, ErrUpstream) {
+		t.Errorf("error %v does not report itself as an upstream failure", err)
+	}
+	if !strings.Contains(err.Error(), "100ms") {
+		t.Errorf("error %q does not say how long it waited", err)
+	}
+}
+
+// The promise about the timeout is about model.timeout, not about whichever
+// http.Client happened to be handed over: Config.HTTP exists so a test (or a
+// caller with its own transport) can bring one, and one with no deadline of its own
+// — or with an hour in it — must not turn a bounded call into an unbounded one.
+// What ends the call is the deadline on the request's context, so both of these
+// come back at 100ms.
+func TestTheTimeoutBindsAClientThatBringsOneOfItsOwn(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		http *http.Client
+	}{
+		{"no timeout of its own", &http.Client{}},
+		{"an hour of its own", &http.Client{Timeout: time.Hour}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := startStub(t)
+			hold := make(chan struct{})
+			// Registered after startStub's, so it runs first: the held call is
+			// released before the stub closes.
+			t.Cleanup(func() { close(hold) })
+			stub.Hold = hold
+
+			c := stubClient(t, stub, func(cfg *Config) {
+				cfg.Timeout = 100 * time.Millisecond
+				cfg.HTTP = tc.http
+			})
+
+			started := time.Now()
+			_, err := c.Complete(context.Background(), Request{Conversation: "conv1", Messages: msg("hi")})
+			if err == nil {
+				t.Fatal("a completion that outstayed model.timeout was awaited")
+			}
+			if !errors.Is(err, ErrUpstream) {
+				t.Errorf("error %v does not report itself as an upstream failure", err)
+			}
+			if elapsed := time.Since(started); elapsed > time.Second {
+				t.Errorf("the call gave up after %s, want model.timeout's 100ms and not the client's %v",
+					elapsed, tc.http.Timeout)
+			}
+			if !strings.Contains(err.Error(), "100ms") {
+				t.Errorf("error %q does not say the wait ran out at model.timeout", err)
+			}
+		})
+	}
+}
+
+// The configured key is not repeated: a router that quotes it back inside its own
+// error message is a router whose message this application passes to an endpoint
+// response and to a log line.
+func TestAKeyTheRouterQuotesBackIsNotPassedOn(t *testing.T) {
+	const key = "sk-stub-key-not-a-real-one"
+
+	stub := startStub(t)
+	stub.CompletionStatus = http.StatusUnauthorized
+	stub.Completion = `{"error":{"message":"invalid API key ` + key + ` for this router"}}`
+	c := stubClient(t, stub, func(cfg *Config) { cfg.APIKey = key })
+
+	_, err := c.Complete(context.Background(), Request{Conversation: "conv1", Messages: msg("hi")})
+	if err == nil {
+		t.Fatal("a 401 from the router was accepted")
+	}
+	if strings.Contains(err.Error(), key) {
+		t.Errorf("the error carries the configured key: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[redacted]") {
+		t.Errorf("error %q does not say a key was there", err)
+	}
+}
+
+// The arguments of an ask_user call, read strictly enough that nothing the log
+// cannot answer gets through, and loosely enough that a model adding fields it was
+// not told about is read past rather than refused.
+func TestParseAskUser(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		args    string
+		want    AskUserOptions
+		wantErr bool
+	}{
+		{
+			name: "a question and two buttons",
+			args: `{"prompt":"Which one?","options":[{"name":"left"},{"name":"right","detail":"the other"}]}`,
+			want: AskUserOptions{
+				Prompt:  "Which one?",
+				Options: []AskOption{{Name: "left"}, {Name: "right", Detail: "the other"}},
+			},
+		},
+		{
+			name: "fields the model invented",
+			args: `{"prompt":"Which one?","id":"x","options":[{"name":"left","id":"1","source":"m"}]}`,
+			want: AskUserOptions{Prompt: "Which one?", Options: []AskOption{{Name: "left"}}},
+		},
+		{
+			name: "an unlabelled button dropped",
+			args: `{"prompt":"Which one?","options":[{"name":"left"},{"name":"  "},{"detail":"no label"}]}`,
+			want: AskUserOptions{Prompt: "Which one?", Options: []AskOption{{Name: "left"}}},
+		},
+		{
+			name: "whitespace trimmed off both ends",
+			args: `{"prompt":"  Which one?  ","options":[{"name":"  left  "}]}`,
+			want: AskUserOptions{Prompt: "Which one?", Options: []AskOption{{Name: "left"}}},
+		},
+		{name: "no arguments at all", args: ``, wantErr: true},
+		{name: "text that is not JSON", args: `Which one?`, wantErr: true},
+		{name: "an array", args: `["left","right"]`, wantErr: true},
+		{name: "no prompt", args: `{"options":[{"name":"left"}]}`, wantErr: true},
+		{name: "a blank prompt", args: `{"prompt":"   ","options":[{"name":"left"}]}`, wantErr: true},
+		{name: "no options", args: `{"prompt":"Which one?"}`, wantErr: true},
+		{name: "empty options", args: `{"prompt":"Which one?","options":[]}`, wantErr: true},
+		{name: "options that are not objects", args: `{"prompt":"Which one?","options":["left"]}`, wantErr: true},
+		{name: "options with no labels", args: `{"prompt":"Which one?","options":[{"name":""}]}`, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseAskUser(transcript.ToolCall{
+				Function: transcript.Function{
+					Name:      transcript.AskUser,
+					Arguments: tc.args,
+				},
+			})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ask_user arguments %q were accepted as %+v, want a refusal", tc.args, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseAskUser(%q): %v", tc.args, err)
+			}
+			if got.Prompt != tc.want.Prompt {
+				t.Errorf("prompt = %q, want %q", got.Prompt, tc.want.Prompt)
+			}
+			if len(got.Options) != len(tc.want.Options) {
+				t.Fatalf("%d options, want %d: %+v", len(got.Options), len(tc.want.Options), got.Options)
+			}
+			for i := range got.Options {
+				if got.Options[i] != tc.want.Options[i] {
+					t.Errorf("option %d = %+v, want %+v", i, got.Options[i], tc.want.Options[i])
+				}
+			}
+		})
+	}
+}
+
+// Which function a reply called is a question with one answer worth acting on.
+func TestAskUserCallPicksTheOneCallThatMatters(t *testing.T) {
+	calls := []transcript.ToolCall{
+		{Function: transcript.Function{Name: "something_else", Arguments: "{}"}},
+		{Function: transcript.Function{Name: transcript.AskUser, Arguments: `{"prompt":"q","options":[{"name":"a"}]}`}},
+	}
+
+	call, ok := AskUserCall(calls)
+	if !ok || call.Function.Name != transcript.AskUser {
+		t.Fatalf("AskUserCall(%v) = %+v, want the ask_user one", calls, call)
+	}
+	if _, ok := AskUserCall(calls[:1]); ok {
+		t.Error("a call naming another function was read as ask_user")
+	}
+	if _, ok := AskUserCall(nil); ok {
+		t.Error("no calls at all was read as ask_user")
+	}
+}
+
+// The tools array is one declaration and the same one every time: a model offered
+// two ways to ask is a model that will sometimes pick the other one.
+func TestAskUserToolIsTheWholeDeclaration(t *testing.T) {
+	tool := AskUserTool()
+	if tool.Type != "function" || tool.Function.Name != transcript.AskUser {
+		t.Errorf("AskUserTool = %s %q, want the function %s", tool.Type, tool.Function.Name, transcript.AskUser)
+	}
+	if len(tool.Function.Parameters.Required) != 2 {
+		t.Errorf("required = %v, want prompt and options", tool.Function.Parameters.Required)
+	}
+	if _, ok := tool.Function.Parameters.Properties["reply"]; ok {
+		t.Error("the declaration offers a reply knob: an assistant that can answer has no reason to call")
+	}
+}
+
+// The client takes its wiring from Config and from nowhere else: no environment,
+// no config file, no store, no other package of this application. That is what
+// makes it testable over a stub, and what keeps a router address from reappearing
+// in a place a config change will not reach.
+func TestTheClientTakesItsWiringFromConfigOnly(t *testing.T) {
+	names, err := filepath.Glob("*.go")
+	if err != nil || len(names) == 0 {
+		t.Fatalf("glob the package files: %v", err)
+	}
+
+	for _, name := range names {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, name, src, parser.ParseComments)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		imports := map[string]string{}
+		for _, imp := range f.Imports {
+			pkgPath := strings.Trim(imp.Path.Value, `"`)
+			if imp.Name != nil && imp.Name.Name == "." {
+				t.Errorf("%s dot-imports %q: the guards below match on qualified calls, which a dot-import erases",
+					name, pkgPath)
+				continue
+			}
+			if imp.Name != nil {
+				imports[imp.Name.Name] = pkgPath
+			} else {
+				imports[path.Base(pkgPath)] = pkgPath
+			}
+		}
+
+		ast.Inspect(f, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			pkg, ok := sel.X.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			pkgPath, imported := imports[pkg.Name]
+			if !imported {
+				return true
+			}
+			line := fset.Position(sel.Pos()).Line
+
+			if why := bannedFromClient(pkgPath); why != "" {
+				t.Errorf("%s line %d uses %s.%s from %q: %s", name, line, pkg.Name, sel.Sel.Name, pkgPath, why)
+			}
+			if pkgPath == "os" && (sel.Sel.Name == "Getenv" || sel.Sel.Name == "LookupEnv" || sel.Sel.Name == "Environ") {
+				t.Errorf("%s line %d reads os.%s: the client's wiring arrives in Config", name, line, sel.Sel.Name)
+			}
+			return true
+		})
+	}
+}
+
+// bannedFromClient is the reach this package may not have: its own application's
+// other packages, the environment, a shell. It talks to a router over HTTP and to
+// nothing else.
+func bannedFromClient(pkgPath string) string {
+	switch {
+	case pkgPath == "os/exec":
+		return "the client runs no commands"
+	case pkgPath == "orc.man/internal/config":
+		return "the client is wired by its Config, not by reading a config file of its own"
+	case pkgPath == "orc.man/internal/store":
+		return "the client does not read or write the conversation log; transcript.Project hands it the messages"
+	case pkgPath == "orc.man/internal/server":
+		return "the server calls the client and not the other way round"
+	}
+	return ""
+}
+
+// closedAddr is an address with nothing behind it, for a test that needs a router
+// that answers nothing rather than a router that answers no.
+func closedAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("take a port: %v", err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("release the port: %v", err)
+	}
+	return addr
+}
+
+// msg is a transcript of one user turn per string, which is all a client test needs
+// to send.
+func msg(texts ...string) []transcript.Message {
+	out := make([]transcript.Message, 0, len(texts))
+	for _, t := range texts {
+		out = append(out, transcript.Message{Role: "user", Content: t})
+	}
+	return out
+}

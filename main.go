@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"orc.man/internal/config"
+	"orc.man/internal/model"
 	"orc.man/internal/server"
 	"orc.man/internal/store"
 )
@@ -72,6 +73,25 @@ func configFromFlags(args []string) (config.Config, error) {
 // every way out: the clean shutdown, the listen error that never got to accept a
 // request, and anything that ends the serve.
 func serve(ctx context.Context, cfg config.Config) error {
+	// The model wiring is checked before anything is opened or bound: a router with
+	// no address, a model with no name and a call with no deadline are all
+	// mistakes in a config file, and the person who has to edit one should hear
+	// about it as the server refuses to start, naming the key, and not as the first
+	// message somebody posts failing with a 502.
+	mc, err := modelClient(cfg)
+	if err != nil {
+		return err
+	}
+
+	// And if the router is there to be asked, it is asked whether it carries the
+	// default model with a context length on its entry. A router that does not
+	// answer at boot is not a mistake in a file — it may be restarting after this
+	// one, or be reachable only later — so silence is allowed past, and the same
+	// question is asked again of every call, where the answer is a failed turn.
+	if err := mc.CheckAtStart(ctx); err != nil {
+		return fmt.Errorf("start with model.default %q: %w", cfg.Model.Default, err)
+	}
+
 	dataDir, release, err := openDataDir(cfg.Server.DataDir)
 	if err != nil {
 		return err
@@ -87,7 +107,7 @@ func serve(ctx context.Context, cfg config.Config) error {
 	}
 
 	srv := &http.Server{
-		Handler:           newMux(cfg, dataDir),
+		Handler:           newMux(cfg, dataDir, mc),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -154,14 +174,30 @@ func isLoopback(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// modelClient wires the model package to the configuration. Every value it hands
+// over is config's: the router address and its key, the default model, the system
+// prompt, the timeout, the working window. Nothing here names a host or a model,
+// and nothing here is optional at runtime — model.New says which key is missing by
+// name, and serve passes that error straight out.
+func modelClient(cfg config.Config) (*model.Client, error) {
+	return model.New(model.Config{
+		BaseURL:          cfg.Router.BaseURL,
+		APIKey:           cfg.Router.APIKey,
+		Model:            cfg.Model.Default,
+		SystemPrompt:     cfg.Model.SystemPrompt,
+		Timeout:          cfg.Model.Timeout.Std(),
+		MaxContextTokens: cfg.Model.MaxContextTokens,
+	})
+}
+
 // newMux is the HTTP surface. dataDir is the one already opened and locked, so
 // /health reports what the process actually has, not what config asked for, and
 // so the conversation store sits on exactly that directory. The /v1 routing is
 // the server package's to register; main owns config, listen and shutdown and
 // nothing else of the API.
-func newMux(cfg config.Config, dataDir string) *http.ServeMux {
+func newMux(cfg config.Config, dataDir string, mc *model.Client) *http.ServeMux {
 	mux := http.NewServeMux()
-	server.New(store.New(dataDir)).Register(mux)
+	server.New(store.New(dataDir), mc).Register(mux)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)

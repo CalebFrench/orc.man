@@ -1,10 +1,12 @@
 package config
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // clearEnv leaves the environment with nothing that could supply a value, so
@@ -59,9 +61,12 @@ server:
   data_dir: /var/lib/orc.man
 router:
   base_url: http://router.internal:8000
+  api_key: sk-from-the-file
 model:
   default: SomeModel-4
   system_prompt: Be brief.
+  timeout: 45s
+  max_context_tokens: 8000
 `)
 
 	got, err := Load(path)
@@ -70,8 +75,13 @@ model:
 	}
 	want := Config{
 		Server: Server{Listen: "127.0.0.1:9000", DataDir: "/var/lib/orc.man"},
-		Router: Router{BaseURL: "http://router.internal:8000"},
-		Model:  Model{Default: "SomeModel-4", SystemPrompt: "Be brief."},
+		Router: Router{BaseURL: "http://router.internal:8000", APIKey: "sk-from-the-file"},
+		Model: Model{
+			Default:          "SomeModel-4",
+			SystemPrompt:     "Be brief.",
+			Timeout:          Duration(45 * time.Second),
+			MaxContextTokens: 8000,
+		},
 	}
 	if got != want {
 		t.Errorf("Load gave %+v, want %+v", got, want)
@@ -341,5 +351,156 @@ func TestDefaultPathIsWhereLoadReads(t *testing.T) {
 	}
 	if got.Model.Default != "FromHomeDir-1" {
 		t.Errorf("model.default = %q, want FromHomeDir-1 from %s", got.Model.Default, path)
+	}
+}
+
+// The defaults are what the application starts with when nothing else speaks, and
+// every one of them is now load-bearing: a server with no config file has a router
+// to call, a model to call it with and a deadline to give up by. Pinning them here
+// is what makes a change to one a deliberate act rather than an edit somewhere a
+// reader would not look.
+func TestTheDefaultsAreWhatTheApplicationStartsWith(t *testing.T) {
+	got := Default()
+
+	for _, tc := range []struct {
+		name string
+		got  any
+		want any
+	}{
+		{"server.listen", got.Server.Listen, DefaultListen},
+		{"server.data_dir", got.Server.DataDir, DefaultDataDir},
+		{"router.base_url", got.Router.BaseURL, DefaultRouterBaseURL},
+		{"model.default", got.Model.Default, DefaultModel},
+		{"model.timeout", got.Model.Timeout.Std(), 60 * time.Second},
+		{"model.max_context_tokens", got.Model.MaxContextTokens, 0},
+		// The key is the one value that is a secret, so the default is that
+		// there is none: no header, no credential in a file nobody wrote.
+		{"router.api_key", got.Router.APIKey, ""},
+		{"model.system_prompt", got.Model.SystemPrompt, ""},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s = %v, want %v", tc.name, tc.got, tc.want)
+		}
+	}
+
+	// The default router address is an API root with its path, not a bare host and
+	// port: the calls are {base_url}/chat/completions and {base_url}/models, so a
+	// default that stops at the port is one whose every turn answers 404 — a failure
+	// nobody sees until the first message somebody posts fails.
+	if u, err := url.Parse(DefaultRouterBaseURL); err != nil || strings.Trim(u.Path, "/") == "" {
+		t.Errorf("DefaultRouterBaseURL %q is not an endpoint with a path to append to: %v", DefaultRouterBaseURL, err)
+	}
+}
+
+// A timeout is written however a person writes one, and a value that is not one is
+// refused naming the key: a timeout that quietly became zero is a model call that
+// never gives up, which is the opposite of what the setting is for.
+func TestModelTimeoutAcceptsTheWaysItIsWritten(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want time.Duration
+	}{
+		{"timeout: 45s", 45 * time.Second},
+		{"timeout: 1m30s", 90 * time.Second},
+		{"timeout: \"2m\"", 2 * time.Minute},
+		{"timeout: 90", 90 * time.Second},
+		{"timeout: 0.5s", 500 * time.Millisecond},
+		// Zero is not a way of writing a duration here; it is the absence of one,
+		// and what the default does with an absence is its own test.
+	} {
+		clearEnv(t)
+		path := writeConfig(t, "model:\n  "+tc.body+"\n")
+
+		got, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load(%s): %v", tc.body, err)
+		}
+		if got.Model.Timeout.Std() != tc.want {
+			t.Errorf("%s gave %v, want %v", tc.body, got.Model.Timeout, tc.want)
+		}
+	}
+}
+
+func TestModelTimeoutRefusesWhatIsNotATimeout(t *testing.T) {
+	clearEnv(t)
+	path := writeConfig(t, "model:\n  timeout: soon\n")
+
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("a timeout of `soon` loaded")
+	}
+	if !strings.Contains(err.Error(), "model.timeout") {
+		t.Errorf("error %q does not name model.timeout", err)
+	}
+}
+
+// A key written as zero is a key that says nothing, which is how every other key
+// of this loader behaves and why the defaults are hard to lose: the way to wait
+// longer is to write a longer number, and the way to have no working window is to
+// write none — which is also what zero means, since zero tokens is no window.
+func TestZeroMeansTheDefaultAsEverywhereElseInThisLoader(t *testing.T) {
+	clearEnv(t)
+	path := writeConfig(t, "model:\n  timeout: 0\n  max_context_tokens: 0\n")
+
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.Model.Timeout.Std() != 60*time.Second {
+		t.Errorf("timeout = %v, want the 60s default to stand under a written zero", got.Model.Timeout)
+	}
+	if got.Model.MaxContextTokens != 0 {
+		t.Errorf("max_context_tokens = %d, want no window", got.Model.MaxContextTokens)
+	}
+}
+
+// An empty value leaves the default standing, so no file can clear a built-in one.
+// Pinned here because internal/model refuses a wiring whose router address or model
+// name is empty at start, and it is tempting — the ticket asks for exactly that
+// refusal — to believe writing `base_url:` with nothing after it reaches it. It does
+// not: the built-in address survives, and what the refusal catches is an empty value
+// assembled in code. Dropping the built-in defaults is the change that would let a
+// file say "there is no router", and it changes what `devenv shell run` does.
+func TestAnEmptyValueCannotClearABuiltInDefault(t *testing.T) {
+	clearEnv(t)
+	path := writeConfig(t, "router:\n  base_url: \"\"\nmodel:\n  default: \"\"\n")
+
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.Router.BaseURL != DefaultRouterBaseURL {
+		t.Errorf("router.base_url = %q, want the built-in %q to stand: an empty value is no value", got.Router.BaseURL, DefaultRouterBaseURL)
+	}
+	if got.Model.Default != DefaultModel {
+		t.Errorf("model.default = %q, want the built-in %q to stand", got.Model.Default, DefaultModel)
+	}
+}
+
+// The router key is optional in the strongest sense: a file without it loads, the
+// value stays empty, and a second document or a partial file cannot invent one.
+func TestRouterAPIKeyIsOptionalAndOnlyComesFromItsKey(t *testing.T) {
+	clearEnv(t)
+	path := writeConfig(t, "router:\n  base_url: http://router.internal:8000\n")
+
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load without a key: %v", err)
+	}
+	if got.Router.APIKey != "" {
+		t.Errorf("api_key = %q, want empty when the file names none", got.Router.APIKey)
+	}
+
+	clearEnv(t)
+	path = writeConfig(t, "router:\n  api_key: sk-abc123\n")
+	got, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.Router.APIKey != "sk-abc123" {
+		t.Errorf("api_key = %q, want sk-abc123", got.Router.APIKey)
+	}
+	if got.Router.BaseURL != DefaultRouterBaseURL {
+		t.Errorf("base_url = %q, want the default beside a key of its own", got.Router.BaseURL)
 	}
 }

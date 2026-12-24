@@ -18,6 +18,11 @@
   # check: the bar a change has to clear - build, vet, formatted, tests. The build
   # writes into a scratch dir: `go build ./...` puts a binary named after the module
   # in the working directory, which dirties a tree that may be mounted read-only.
+  #
+  # The vet under -tags routercheck covers internal/model/router_check_test.go, the
+  # real-router check that no plain build compiles: it is a test file nobody builds
+  # on the way to anything else, and a rot in it would be found by whoever first
+  # tries to check a live router, which is the worst moment to find it.
   # Tests run under -race: the store guards each conversation with a lock, and a lost
   # update to a Go map is a crash rather than a wrong answer, so a data race here is
   # not something a test run can be lucky about.
@@ -33,6 +38,7 @@
     trap 'rm -rf "$out"' EXIT
     go build -o "$out/" ./...
     go vet ./...
+    go vet -tags routercheck ./...
     unformatted=$(gofmt -l .)
     if [ -n "$unformatted" ]; then
       echo "not gofmt'd:" >&2
