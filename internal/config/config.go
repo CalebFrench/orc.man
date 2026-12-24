@@ -61,11 +61,23 @@ const (
 // somebody asks for less of it.
 const DefaultMaxContextTokens = 0
 
+// DefaultCompactionMethod is `tool`: one request, one function, and the handoff
+// arrives in the field it was asked for rather than in whichever shape the model
+// preferred. `text` is for a router whose model answers a forced tool call badly.
+//
+// The string is written here and not taken from internal/compact because that package
+// imports the model client, and the model client's real-router check imports this one:
+// a config that reached back would close the loop the check is built on. The default is
+// checked against the methods compact actually offers — see TestDefaultCompactionMethod
+// in config_test.go, which is what keeps the two from drifting apart.
+const DefaultCompactionMethod = "tool"
+
 // Config is everything the server is told, in the shape of the YAML file.
 type Config struct {
-	Server Server `yaml:"server"`
-	Router Router `yaml:"router"`
-	Model  Model  `yaml:"model"`
+	Server     Server     `yaml:"server"`
+	Router     Router     `yaml:"router"`
+	Model      Model      `yaml:"model"`
+	Compaction Compaction `yaml:"compaction"`
 }
 
 // Server is how the process faces its host.
@@ -100,6 +112,18 @@ type Model struct {
 	MaxContextTokens int `yaml:"max_context_tokens"`
 }
 
+// Compaction is how a conversation that has filled its working window is carried on
+// to a new one. The window decides when a conversation is compacted; this decides who
+// writes the text the new conversation opens with.
+type Compaction struct {
+	// Method is `tool` or `text`. An unrecognised value is refused at startup, naming
+	// this key and the two accepted values (internal/compact.NewStrategy, called by
+	// serve), rather than falling back to the default: a deployment that asked for a
+	// method it did not get should hear about it in the line the server refuses to
+	// start with, not in the shape of a handoff weeks later.
+	Method string `yaml:"method"`
+}
+
 // Default is the built-in configuration: what Load returns when no source
 // supplies a value.
 func Default() Config {
@@ -111,6 +135,7 @@ func Default() Config {
 			Timeout:          DefaultTimeout,
 			MaxContextTokens: DefaultMaxContextTokens,
 		},
+		Compaction: Compaction{Method: DefaultCompactionMethod},
 	}
 }
 
@@ -231,5 +256,8 @@ func (c *Config) merge(f Config) {
 	}
 	if f.Model.MaxContextTokens != 0 {
 		c.Model.MaxContextTokens = f.Model.MaxContextTokens
+	}
+	if f.Compaction.Method != "" {
+		c.Compaction.Method = f.Compaction.Method
 	}
 }

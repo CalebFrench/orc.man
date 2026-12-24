@@ -1,19 +1,34 @@
 #!/bin/sh
-# check.sh — the real-router check of ticket model-wiring-and-budget-c97e3b18.
+# check.sh — the real-router check of the model wiring (model-wiring-and-budget-c97e3b18)
+# and of the compaction request that depends on it (conversation-compaction-e421c72c).
 #
 # `go test ./...` never reaches a network: every model test in this repository runs
 # against a fake upstream inside the same process, and it passes with a router
-# nowhere in sight. Two things a fake cannot vouch for are checked here instead,
+# nowhere in sight. Things a fake cannot vouch for are checked here instead,
 # against a router that is actually running:
 #
 #   - that the router accepts a chat completion declaring `tools`
 #   - that a model asked to choose between two things calls ask_user
+#   - which `tool_choice` forms the router honours, in the two shapes compaction sends:
+#     the named object pinning one function ({"type":"function","function":{"name":
+#     "compact"}}), which is what `compaction.method: tool` — the default — rests on, and
+#     the same history with no `tools` and no `tool_choice` at all, which is what
+#     `compaction.method: text` sends. A router that ignores the named form answers the
+#     handoff request in prose: the check says so and names the method to run instead,
+#     rather than leaving it to be found by a conversation that ran out of room.
 #
 # and with them the facts only a live router supplies: meta.n_ctx on a model entry,
-# the session it reports back as pinned by prompt_cache_key, and usage.prompt_tokens.
+# the session it reports back as pinned by prompt_cache_key, usage.prompt_tokens, and the
+# two figures a handoff is recorded by — what the compaction call's prompt measured and
+# what it reported writing. That second pair is where a router that thinks out loud shows
+# itself: such a router counts its reasoning tokens in usage.completion_tokens, so the
+# check logs the reported figure beside a rough count of the handoff text and says what a
+# wide gap means. The claims these renew are the ones in the README's "Compaction"
+# section; run this after changing router, model, or anything about the handoff request.
 #
-# The check lives in internal/model/router_check_test.go behind the `routercheck`
-# build tag, so it is compiled and run only from here.
+# The checks live behind the `routercheck` build tag, in
+# internal/model/router_check_test.go and internal/compact/router_check_test.go, so they
+# are compiled and run only from here.
 #
 # Usage:
 #
@@ -75,4 +90,4 @@ fi
 echo "checking router ${ORCMAN_CHECK_BASE_URL}${ORCMAN_CHECK_KEY:+ with an API key}${ORCMAN_CHECK_MODEL:+, model ${ORCMAN_CHECK_MODEL}}${ORCMAN_CHECK_OVERFLOW:+, including an over-long prompt}"
 
 cd "$(dirname "$0")"
-go test -tags routercheck -count=1 -v ./internal/model/ "$@"
+go test -tags routercheck -count=1 -v ./internal/model/ ./internal/compact/ "$@"

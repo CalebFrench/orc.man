@@ -710,6 +710,8 @@ func TestCreateAndUpdateMetaRefuseTextJsonCannotHold(t *testing.T) {
 		{"owner", NewConversation{Title: "ok", Owner: bad}, "owner"},
 		{"source_session", NewConversation{Title: "ok", SourceSession: bad}, "source_session"},
 		{"model", NewConversation{Title: "ok", Model: bad}, "model"},
+		{"continues", NewConversation{Title: "ok", Continues: bad}, "continues"},
+		{"compaction.method", NewConversation{Title: "ok", Compaction: &Compaction{Method: bad}}, "compaction.method"},
 	} {
 		_, err := st.Create(tc.nc)
 		if !errors.Is(err, ErrInvalidEntry) {
@@ -745,6 +747,9 @@ func TestCreateAndUpdateMetaRefuseTextJsonCannotHold(t *testing.T) {
 		{"delivery key", func(mm *Meta) { mm.Deliveries = map[string]Delivery{bad: {Status: "sent"}} }, "deliveries key"},
 		{"delivery status", func(mm *Meta) { mm.Deliveries = map[string]Delivery{"offerA": {Status: bad}} }, "deliveries[offerA].status"},
 		{"delivery last_error", func(mm *Meta) { mm.Deliveries = map[string]Delivery{"offerA": {LastError: bad}} }, "deliveries[offerA].last_error"},
+		{"continues", func(mm *Meta) { mm.Continues = bad }, "continues"},
+		{"continued_by", func(mm *Meta) { mm.ContinuedBy = bad }, "continued_by"},
+		{"compaction.method", func(mm *Meta) { mm.Compaction = &Compaction{Method: bad} }, "compaction.method"},
 	} {
 		err := st.UpdateMeta(m.ID, func(mm *Meta) error { tc.fn(mm); return nil })
 		if !errors.Is(err, ErrInvalidEntry) {
@@ -771,6 +776,59 @@ func TestCreateAndUpdateMetaRefuseTextJsonCannotHold(t *testing.T) {
 	}
 	if len(got.Damaged) != 0 {
 		t.Errorf("the refused writes damaged the conversation: %+v", got.Damaged)
+	}
+}
+
+// TestCreateKeepsItsOwnCopyOfTheLineage: a conversation's lineage is a fact about the
+// conversation, recorded when it was created. Create copies the compaction record rather
+// than keeping the caller's pointer, so what a conversation says about the cut-over that
+// made it cannot be edited afterwards by whoever still holds that pointer — and the
+// lineage survives every later meta rewrite, because it is in the file like any other
+// field. A handoff is written once and never recomputed; the numbers beside it are the
+// same kind of thing.
+func TestCreateKeepsItsOwnCopyOfTheLineage(t *testing.T) {
+	st, _ := newStore(t)
+	rec := &Compaction{Method: "tool", FromPromptTokens: 6400, HandoffTokens: 180}
+	m, err := st.Create(NewConversation{
+		Title:      "carried on",
+		Owner:      AuthorApp,
+		Continues:  "parentid1",
+		Compaction: rec,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The caller rewrites what it handed in; the conversation keeps what it was made with.
+	*rec = Compaction{Method: "text", FromPromptTokens: 1, HandoffTokens: 1}
+
+	got, err := st.GetMeta(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Continues != "parentid1" {
+		t.Errorf("continues = %q, want parentid1", got.Continues)
+	}
+	if got.ContinuedBy != "" {
+		t.Errorf("continued_by = %q on a conversation just created, want empty", got.ContinuedBy)
+	}
+	if got.Compaction == nil {
+		t.Fatal("the compaction record was not carried into the new conversation's meta")
+	}
+	if *got.Compaction != (Compaction{Method: "tool", FromPromptTokens: 6400, HandoffTokens: 180}) {
+		t.Errorf("compaction = %+v, want the record Create was given", *got.Compaction)
+	}
+
+	// An unrelated meta write leaves the lineage in place.
+	if err := st.UpdateMeta(m.ID, func(mm *Meta) error { mm.LiveOffer = "offerA"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	again, err := st.GetMeta(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Continues != "parentid1" || again.Compaction == nil || *again.Compaction != (Compaction{Method: "tool", FromPromptTokens: 6400, HandoffTokens: 180}) {
+		t.Errorf("after an unrelated update the lineage is %+v, wants continues=parentid1 and compaction={tool 6400 180}", again)
 	}
 }
 

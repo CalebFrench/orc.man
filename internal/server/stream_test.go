@@ -362,7 +362,7 @@ func TestAStreamedOfferIsAnsweredAndProjectedLikeAnyOther(t *testing.T) {
 		t.Fatal("the follow-up turn came back empty")
 	}
 
-	req := ts.Upstream.lastRequest(t)
+	req := ts.Upstream.LastRequest(t)
 	var sawAsk, sawResult bool
 	for _, m := range req.Messages {
 		for _, c := range m.ToolCalls {
@@ -400,7 +400,7 @@ func TestAPlainMessageWithAStreamedOfferLiveProjectsNoDanglingCall(t *testing.T)
 
 	ts.mustPostEntry(conv.ID, "actually just make it green")
 
-	req := ts.Upstream.lastRequest(t)
+	req := ts.Upstream.LastRequest(t)
 	for _, m := range req.Messages {
 		if len(m.ToolCalls) > 0 {
 			t.Errorf("the projection carries a tool_calls message with the live offer unanswered: %+v", m)
@@ -411,7 +411,7 @@ func TestAPlainMessageWithAStreamedOfferLiveProjectsNoDanglingCall(t *testing.T)
 	}
 	// What it does carry is the two messages, nothing invented between them.
 	want := []string{"user: paint it", "user: actually just make it green"}
-	if got := req.texts(); strings.Join(got, " | ") != strings.Join(want, " | ") {
+	if got := req.Texts(); strings.Join(got, " | ") != strings.Join(want, " | ") {
 		t.Errorf("transcript = %v, want %v", got, want)
 	}
 }
@@ -560,8 +560,8 @@ func TestAClientDisconnectMidStreamStoresThePartialIncomplete(t *testing.T) {
 	// in the transcript as itself, no wrapper, no invention.
 	ts.Upstream.Reply = nil
 	ts.mustPostEntry(conv.ID, "go on")
-	req := ts.Upstream.lastRequest(t)
-	if got := req.texts(); !strings.Contains(strings.Join(got, "\n"), "assistant: "+streamed) {
+	req := ts.Upstream.LastRequest(t)
+	if got := req.Texts(); !strings.Contains(strings.Join(got, "\n"), "assistant: "+streamed) {
 		t.Errorf("the next projection does not read the partial as assistant text: %v", got)
 	}
 }

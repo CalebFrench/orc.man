@@ -7,13 +7,14 @@ package server
 // the endpoint tests do.
 //
 // Nothing here reaches a router or a network. Every model call a test makes goes
-// to the fake below, on a loopback port httptest opened, and the fake answers
+// to the fake upstream, on a loopback port httptest opened, and the fake answers
 // both ends of it: the completion and the model list the context length is read
-// from.
+// from. The fake itself is internal/fakeupstream, so that the package compacting a
+// conversation answers to the same one instead of writing a second fake that drifts
+// from this one; the names the tests here use are aliases into it.
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,9 +27,10 @@ import (
 	"time"
 
 	"orc.man/internal/authz"
+	"orc.man/internal/compact"
+	"orc.man/internal/fakeupstream"
 	"orc.man/internal/model"
 	"orc.man/internal/store"
-	"orc.man/internal/transcript"
 )
 
 // What the test wiring calls the router and its model. Neither is a real name:
@@ -120,6 +122,56 @@ func newServed(t *testing.T, tune func(*model.Config)) *testServer {
 		t: t, Server: srv, Store: st, Tokens: tokens, Warns: w, Logs: logs, Upstream: fake, Model: mc,
 		handler: RejectDotSegments(mux),
 	}
+}
+
+// withCompaction wires compaction into this server the way serve does it: the strategy for
+// method resolved once over the model client the turns go through, and the cut-over over
+// the same store the conversations live in. A test that does not call it has a server with
+// no compaction at all, which is a state worth testing on its own.
+func (ts *testServer) withCompaction(method string) *compact.Compactor {
+	ts.t.Helper()
+
+	strategy, err := compact.NewStrategy(method, ts.Model)
+	if err != nil {
+		ts.t.Fatalf("NewStrategy(%q): %v", method, err)
+	}
+	c := compact.NewCompactor(ts.Store, strategy)
+	c.Warn = ts.Warns.logf
+	ts.Server.Compact = c
+	return c
+}
+
+// answerTurnAndHandoff answers a normal turn with text at turnPromptTokens and a
+// compaction request with the forced compact call carrying summary, because one fake serves
+// both halves of these tests and the two requests are told apart by the one thing only a
+// compaction request has: the compact function in front of it.
+func (ts *testServer) answerTurnAndHandoff(text string, turnPromptTokens int, summary string, handoffPromptTokens, handoffTokens int) {
+	ts.t.Helper()
+	ts.Upstream.Reply = func(req fakeUpstreamRequest) (int, string) {
+		if slices.Contains(req.ToolNames(), compact.ToolName) {
+			return http.StatusOK, fakeupstream.ToolCallBody(testModel, "call-handoff-1", compact.ToolName,
+				`{"summary":`+fakeupstream.JSONString(summary)+`}`, handoffPromptTokens, handoffTokens)
+		}
+		return http.StatusOK, fakeupstream.AssistantBody(testModel, text, "stop", turnPromptTokens, 7)
+	}
+}
+
+// overflowBody is a router's refusal of a prompt too long for its context, in the shape
+// internal/model reads as a context-length overflow.
+const overflowBody = `{"error":{"message":"the prompt is 5200 tokens, which exceeds the available context size of 4096 tokens"}}`
+
+// keysOf is the body's top-level keys, for the assertions about a field that is absent
+// rather than empty.
+func keysOf(t *testing.T, rec *httptest.ResponseRecorder) []string {
+	t.Helper()
+	var body map[string]json.RawMessage
+	mustDecode(t, rec, &body)
+	keys := make([]string, 0, len(body))
+	for k := range body {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 // mint issues a source token and returns its plaintext — the only moment a
@@ -353,513 +405,51 @@ func (w *warnings) reset() {
 	w.msgs = nil
 }
 
-// fakeUpstream stands in for local-router: the OpenAI-compatible endpoint the
-// model tickets call. It answers POST /v1/chat/completions with a canned
-// completion, GET /v1/models with the one model the wiring is configured for,
-// records every request it got, and hands the next tickets one place to change
-// what "the model said": set Reply.
+// The fake model upstream these tests answer to lives in internal/fakeupstream,
+// which is a package rather than a test file for one reason: internal/compact tests
+// the one request a handoff is over the same wire, and a fake that exists twice is
+// two fakes that drift — which is how a test starts passing for the wrong reason.
 //
-// startFakeUpstream closes it with the test.
-type fakeUpstream struct {
-	t *testing.T
-	s *srvHandle
+// The names below are the ones this package's tests use; they are aliases, not
+// copies, so a test that reads a recorded request is reading what the fake recorded
+// and not a translation of it. startFakeUpstream fixes the two answers this package
+// configures its model wiring with — the model name it calls the router for, and the
+// length that model was loaded with — so a test never depends on what a real router
+// happens to carry.
+type (
+	fakeUpstream        = fakeupstream.Upstream
+	fakeUpstreamRequest = fakeupstream.Request
+	fakeModel           = fakeupstream.Model
+	streamScript        = fakeupstream.StreamScript
+)
 
-	// Reply produces (status, body) for a request. When nil the canned reply
-	// answers: an assistant turn of CannedReply text, or the default sentence.
-	Reply func(req fakeUpstreamRequest) (int, string)
-
-	// CannedReply overrides the text the default reply carries.
-	CannedReply string
-
-	// PromptTokens is the usage.prompt_tokens every reply reports.
-	PromptTokens int
-
-	// DefaultModel and NCtx are what GET /v1/models answers with when Models is
-	// nil: one entry, the id the test wiring calls.
-	DefaultModel string
-	NCtx         int
-
-	// Models replaces the model list wholesale. An empty non-nil slice is a
-	// router that lists nothing, which is a different answer from a list whose
-	// entry has no meta.n_ctx — and both are tested, because both are config
-	// mistakes a person can make.
-	Models []fakeModel
-
-	// Session and SessionSource are the two headers an answer carries. By
-	// default the session echoes the prompt_cache_key the request arrived with,
-	// the way the router pins a conversation, and the source says it came from
-	// the body. OmitSessionHeaders sends neither, which is the shape of a router
-	// that ignores the cache key.
-	OmitSessionHeaders bool
-
-	// StreamScript is what a request that says stream: true is answered with:
-	// the deltas, the tool call, the way the stream ends, and gates to hold it
-	// open at chosen points. A streamed request arriving with no script is the
-	// test's mistake and says so in its reply; a test that wants a streamed
-	// call to fail before any delta gives Reply a whole-body refusal, since a
-	// non-2xx is answered before the stream would have started.
-	StreamScript *streamScript
-
-	mu          sync.Mutex
-	requests    []fakeUpstreamRequest
-	modelCalls  int
-	modelAuth   string
-	completions int
-}
-
-// fakeUpstreamRequest is what a chat completion request holds, in the shape the
-// transcript package produces: model, messages, stream flag, the cache key, and
-// the tools declaration — with tools and tool_choice kept as raw JSON, because
-// what a test asserts about a schema is its shape on the wire, not one reviewer's
-// struct for it.
-type fakeUpstreamRequest struct {
-	Model          string                `json:"model"`
-	Messages       []fakeUpstreamMessage `json:"messages"`
-	Stream         *bool                 `json:"stream"`
-	PromptCacheKey string                `json:"prompt_cache_key"`
-	Tools          json.RawMessage       `json:"tools"`
-	ToolChoice     string                `json:"tool_choice"`
-
-	// Auth is the Authorization header the request arrived with, empty when none
-	// was sent at all. It is kept out of the JSON because it is not part of the
-	// chat shape: it is what the wiring did on the way past.
-	Auth string `json:"-"`
-}
-
-type fakeUpstreamMessage struct {
-	Role       string                `json:"role"`
-	Content    string                `json:"content"`
-	ToolCalls  []transcript.ToolCall `json:"tool_calls"`
-	ToolCallID string                `json:"tool_call_id"`
-	Name       string                `json:"name"`
-}
-
-// texts is the messages' role and content, flattened for the assertions about
-// what reached the model: one string per message, "role: content".
-func (r fakeUpstreamRequest) texts() []string {
-	out := make([]string, 0, len(r.Messages))
-	for _, m := range r.Messages {
-		switch {
-		case len(m.ToolCalls) > 0:
-			names := make([]string, 0, len(m.ToolCalls))
-			for _, c := range m.ToolCalls {
-				names = append(names, c.Function.Name+"("+c.Function.Arguments+")")
-			}
-			out = append(out, m.Role+": tool_calls "+strings.Join(names, " "))
-		default:
-			out = append(out, m.Role+": "+m.Content)
-		}
-	}
-	return out
-}
-
-// fakeModel is one entry of the fake's model list.
-type fakeModel struct {
-	ID   string
-	NCtx int
-
-	// OmitNCtx leaves meta.n_ctx out of the entry altogether, which is a
-	// different answer from one that says zero: a router whose entry has the
-	// field, and one whose entry does not.
-	OmitNCtx bool
-}
-
-// srvHandle is the httptest.Server behind a field name that reads better in
-// this struct.
-type srvHandle = httptest.Server
+// jsonString is the fake's quoting of a string as JSON, without the HTML escaping
+// encoding/json's defaults add, kept under the name this package's tests write a
+// request body with.
+func jsonString(s string) string { return fakeupstream.JSONString(s) }
 
 // startFakeUpstream runs the fake on a loopback port for the duration of t.
 func startFakeUpstream(t *testing.T) *fakeUpstream {
 	t.Helper()
-	f := &fakeUpstream{t: t, PromptTokens: testPromptTokens, DefaultModel: testModel, NCtx: testNCtx}
-	f.s = httptest.NewServer(http.HandlerFunc(f.serve))
-	t.Cleanup(f.s.Close)
+	f := fakeupstream.Start(t)
+	f.DefaultModel = testModel
+	f.NCtx = testNCtx
+	f.PromptTokens = testPromptTokens
 	return f
 }
 
-// URL is the base to configure as router.base_url. The fake serves under /v1,
-// the way the router does, so a base_url is configured with its path the same way.
-func (f *fakeUpstream) URL() string { return f.s.URL }
-
-func (f *fakeUpstream) serve(w http.ResponseWriter, r *http.Request) {
-	switch {
-	case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
-		f.serveModels(w, r)
-	case r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions":
-		f.serveCompletion(w, r)
-	default:
-		http.Error(w, "fake upstream: no "+r.Method+" "+r.URL.Path, http.StatusNotFound)
-	}
-}
-
-// serveModels answers the model list. It records the Authorization header it saw:
-// the list belongs to the same API root as the completions, so a test that cares
-// about where the key goes wants to know whether it rode along here too.
-func (f *fakeUpstream) serveModels(w http.ResponseWriter, r *http.Request) {
-	f.mu.Lock()
-	f.modelCalls++
-	f.modelAuth = r.Header.Get("Authorization")
-	entries := f.Models
-	if entries == nil {
-		entries = []fakeModel{{ID: f.DefaultModel, NCtx: f.NCtx}}
-	}
-	f.mu.Unlock()
-
-	list := struct {
-		Object string           `json:"object"`
-		Data   []fakeModelEntry `json:"data"`
-	}{Object: "list"}
-	for _, m := range entries {
-		e := fakeModelEntry{ID: m.ID, Object: "model"}
-		e.Meta.NVocab = 151643
-		if !m.OmitNCtx {
-			nctx := m.NCtx
-			e.Meta.NCtx = &nctx
-		}
-		list.Data = append(list.Data, e)
-	}
-
-	body, err := json.Marshal(list)
-	if err != nil {
-		f.t.Fatalf("fake upstream: encode the model list: %v", err)
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	io.WriteString(w, string(body))
-}
-
-// fakeModelEntry is one entry of the model list in the shape the router gives it:
-// an id, and the length the model was loaded with under meta.
-type fakeModelEntry struct {
-	ID     string        `json:"id"`
-	Object string        `json:"object"`
-	Meta   fakeModelMeta `json:"meta"`
-}
-
-type fakeModelMeta struct {
-	// NCtx is a pointer so that leaving it out is different from writing zero,
-	// which is the one distinction the "no n_ctx" case turns on.
-	NCtx   *int `json:"n_ctx,omitempty"`
-	NVocab int  `json:"n_vocab"`
-}
-
-func (f *fakeUpstream) serveCompletion(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		f.t.Errorf("fake upstream: read body: %v", err)
-		http.Error(w, "read", http.StatusBadRequest)
-		return
-	}
-	var req fakeUpstreamRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		f.t.Errorf("fake upstream: body is not a chat completion request: %v\n%s", err, body)
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-	req.Auth = r.Header.Get("Authorization")
-
-	f.mu.Lock()
-	f.requests = append(f.requests, req)
-	f.completions++
-	f.mu.Unlock()
-
-	if req.Stream != nil && *req.Stream && f.Reply == nil {
-		f.serveStream(w, r, req)
-		return
-	}
-
-	status, respBody := http.StatusOK, f.completion(req)
-	if f.Reply != nil {
-		status, respBody = f.Reply(req)
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	if !f.OmitSessionHeaders {
-		// The session echoes the cache key, which is how a router that pins by
-		// prompt_cache_key identifies itself; the source names where it read it.
-		session := req.PromptCacheKey
-		if session == "" {
-			session = "fake-session"
-		}
-		w.Header().Set("X-Local-Router-Session", session)
-		w.Header().Set("X-Local-Router-Session-Source", "body:prompt_cache_key")
-	}
-	w.WriteHeader(status)
-	io.WriteString(w, respBody)
-}
-
-// streamScript is the streaming completion the fake answers with: the content
-// deltas in order, an optional tool call after them, and a choice of how the
-// body ends — cleanly, without its [DONE], or cut short after N deltas. Gate
-// lets a test hold the writer at a chosen chunk until it says otherwise, which
-// is how "the client saw this line before the next one existed" becomes an
-// assertion instead of a hope.
-type streamScript struct {
-	// Deltas are the content deltas, one SSE chunk each, written in order.
-	Deltas []string
-
-	// ToolName and ToolArgs append one tool-call chunk after the deltas — the
-	// whole call in one chunk, since what matters is that the wiring assembles
-	// a call out of stream chunks, not how many chunks one call takes.
-	ToolName string
-	ToolArgs string
-
-	// Finish overrides the last chunk's finish_reason: stop and tool_calls are
-	// derived from the script when it says nothing.
-	Finish string
-
-	// FailAfter closes the body after this many delta chunks with no finish
-	// chunk, no usage and no [DONE]: the upstream died mid-stream, having said
-	// exactly FailAfter deltas.
-	FailAfter int
-
-	// NoDone writes everything and then closes without the [DONE] line, which
-	// is a subtler death: every chunk arrived, and nobody attested the end.
-	NoDone bool
-
-	// Gate runs in the fake's handler immediately before writing chunk number
-	// chunk (deltas first, then the tool call, the finish, the usage and the
-	// [DONE]); it may block, and it gets the request's context, which is
-	// cancelled when the client hangs up — that is how a disconnect test knows
-	// the cancellation reached the upstream.
-	Gate func(chunk int, ctx context.Context)
-}
-
-// serveStream answers a streamed request in the OpenAI SSE shape: data: lines,
-// each one chunk, [DONE] last. The headers go out before the first delta — a
-// 200 is decided before the body, as it is on a real router — and every chunk
-// is flushed, because a buffered fake could not tell a flushing client from a
-// buffering one and the flush test would pass on nothing.
-func (f *fakeUpstream) serveStream(w http.ResponseWriter, r *http.Request, req fakeUpstreamRequest) {
-	sc := f.StreamScript
-	if sc == nil {
-		f.t.Errorf("fake upstream: a streamed request arrived with no StreamScript")
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		io.WriteString(w, `{"error":{"message":"fake upstream: no stream script"}}`)
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	if !f.OmitSessionHeaders {
-		session := req.PromptCacheKey
-		if session == "" {
-			session = "fake-session"
-		}
-		w.Header().Set("X-Local-Router-Session", session)
-		w.Header().Set("X-Local-Router-Session-Source", "body:prompt_cache_key")
-	}
-	w.WriteHeader(http.StatusOK)
-	w.(http.Flusher).Flush()
-
-	fin := sc.Finish
-	if fin == "" {
-		fin = "stop"
-		if sc.ToolName != "" {
-			fin = "tool_calls"
-		}
-	}
-	tokens := f.PromptTokens
-	if tokens == 0 {
-		tokens = testPromptTokens
-	}
-
-	writeChunk := func(n int, payload string) bool {
-		if sc.Gate != nil {
-			sc.Gate(n, r.Context())
-		}
-		if _, err := io.WriteString(w, "data: "+payload+"\n\n"); err != nil {
-			return false
-		}
-		w.(http.Flusher).Flush()
-		return true
-	}
-
-	for i, d := range sc.Deltas {
-		if sc.FailAfter > 0 && i >= sc.FailAfter {
-			return // died with exactly FailAfter deltas said and nothing else
-		}
-		if !writeChunk(i, sseContentChunk(d)) {
-			return
-		}
-	}
-	if sc.FailAfter > 0 {
-		return
-	}
-
-	n := len(sc.Deltas)
-	if sc.ToolName != "" {
-		if !writeChunk(n, sseToolCallChunk(sc.ToolName, sc.ToolArgs)) {
-			return
-		}
-		n++
-	}
-	if !writeChunk(n, sseFinishChunk(fin)) {
-		return
-	}
-	n++
-	if !writeChunk(n, sseUsageChunk(tokens)) {
-		return
-	}
-	n++
-	if sc.NoDone {
-		return
-	}
-	if sc.Gate != nil {
-		sc.Gate(n, r.Context())
-	}
-	io.WriteString(w, "data: "+streamDoneBody+"\n\n")
-	w.(http.Flusher).Flush()
-}
-
-// streamDoneBody is the terminating payload, spelled once here and checked
-// once by the model package's reader.
-const streamDoneBody = "[DONE]"
-
-// The chunk builders keep the SSE shapes in one place, with the field set a
-// real router's chunks carry, so a test script states deltas and calls rather
-// than wire format.
-func sseContentChunk(delta string) string {
-	return `{"id":"chatcmpl-fake","object":"chat.completion.chunk","choices":` +
-		`[{"index":0,"delta":{"role":"assistant","content":` + jsonString(delta) + `}}]}`
-}
-
-func sseToolCallChunk(name, args string) string {
-	return `{"id":"chatcmpl-fake","object":"chat.completion.chunk","choices":` +
-		`[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_fake_1","type":"function",` +
-		`"function":{"name":` + jsonString(name) + `,"arguments":` + jsonString(args) + `}}]}}]}`
-}
-
-func sseFinishChunk(reason string) string {
-	return `{"id":"chatcmpl-fake","object":"chat.completion.chunk","choices":` +
-		`[{"index":0,"delta":{},"finish_reason":` + jsonString(reason) + `}]}`
-}
-
-func sseUsageChunk(promptTokens int) string {
-	return fmt.Sprintf(`{"id":"chatcmpl-fake","object":"chat.completion.chunk","choices":[],`+
-		`"usage":{"prompt_tokens":%d,"completion_tokens":4,"total_tokens":%d}}`,
-		promptTokens, promptTokens+4)
-}
-
-// completion is the canned non-streaming reply, in the OpenAI shape a caller of
-// local-router parses, usage included: every response reports what the prompt
-// measured, and the wiring stores it.
-func (f *fakeUpstream) completion(req fakeUpstreamRequest) string {
-	text := f.CannedReply
-	if text == "" {
-		text = "the model said hello"
-	}
-	tokens := f.PromptTokens
-	if tokens == 0 {
-		tokens = testPromptTokens
-	}
-	out := map[string]any{
-		"id":      "chatcmpl-fake",
-		"object":  "chat.completion",
-		"model":   req.Model,
-		"choices": []any{},
-		"usage": map[string]any{
-			"prompt_tokens":     tokens,
-			"completion_tokens": 4,
-			"total_tokens":      tokens + 4,
-		},
-	}
-	body, err := json.Marshal(out)
-	if err != nil {
-		f.t.Fatalf("fake upstream: encode reply: %v", err)
-	}
-	// The choices array is spelled out as JSON so message keeps the exact
-	// field set a real reply has; building it as a map would let omitempty
-	// rules differ from the upstream's.
-	body = bytes.Replace(body, []byte(`"choices":[]`), []byte(
-		`"choices":[{"index":0,"message":{"role":"assistant","content":`+
-			jsonString(text)+`},"finish_reason":"stop"}]`), 1)
-	return string(body)
-}
-
-// completionBody writes a completion body with the message and finish_reason a
-// test needs, so a test of a tool call states the call rather than editing a
-// template. usage is the fake's reported figure, so the number a test asserts on
-// is the one it set.
+// completionBody writes a completion body with the message and finish_reason a test
+// needs, so a test of a tool call states the call rather than editing a template.
+// usage is the fake's reported prompt figure and four tokens of text, which is what
+// a test that does not care about usage gets.
 func completionBody(message, finishReason string, promptTokens int) string {
-	if promptTokens == 0 {
-		promptTokens = testPromptTokens
-	}
-	return fmt.Sprintf(`{"id":"chatcmpl-fake","object":"chat.completion","model":%q,`+
-		`"choices":[{"index":0,"message":%s,"finish_reason":%q}],`+
-		`"usage":{"prompt_tokens":%d,"completion_tokens":4,"total_tokens":%d}}`,
-		testModel, message, finishReason, promptTokens, promptTokens+4)
+	return fakeupstream.CompletionBody(testModel, message, finishReason, promptTokens, 0)
 }
 
 // toolCallReply is a completion whose assistant turn calls a function with these
-// arguments. The call id is the upstream's own and is here to be seen going
-// nowhere: the log mints call_<offer_id> for the round-trip and keeps nothing of
-// the id that arrived.
+// arguments. The call id is the upstream's own and is here to be seen going nowhere:
+// the log mints call_<offer_id> for the round-trip and keeps nothing of the id that
+// arrived.
 func toolCallReply(callID, name, arguments string) string {
-	return completionBody(
-		`{"role":"assistant","content":null,"tool_calls":[{"id":`+jsonString(callID)+
-			`,"type":"function","function":{"name":`+jsonString(name)+
-			`,"arguments":`+jsonString(arguments)+`}}]}`, "tool_calls", 0)
-}
-
-// jsonString quotes s as a JSON string without the HTML escaping
-// encoding/json's defaults add to "<" and "&" — the reply text a test brings
-// is meant to arrive as written.
-func jsonString(s string) string {
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(s); err != nil {
-		panic("fake upstream: " + err.Error())
-	}
-	return strings.TrimSuffix(b.String(), "\n")
-}
-
-// Requests returns the recorded completion requests in arrival order.
-func (f *fakeUpstream) Requests() []fakeUpstreamRequest {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.requests)
-}
-
-// lastRequest is the one request a test just caused, failing when there was not
-// exactly one reason to expect it.
-func (f *fakeUpstream) lastRequest(t *testing.T) fakeUpstreamRequest {
-	t.Helper()
-	reqs := f.Requests()
-	if len(reqs) == 0 {
-		t.Fatalf("the fake upstream got no completion request at all")
-	}
-	return reqs[len(reqs)-1]
-}
-
-// Completions is how many completion requests arrived.
-func (f *fakeUpstream) Completions() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.completions
-}
-
-// ModelCalls is how many model-list requests arrived, and ModelAuth is the
-// Authorization header the last of them carried.
-func (f *fakeUpstream) ModelCalls() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.modelCalls
-}
-
-func (f *fakeUpstream) ModelAuth() string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.modelAuth
-}
-
-// Reset forgets the recorded requests, leaving configuration alone.
-func (f *fakeUpstream) Reset() {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.requests = nil
-	f.modelCalls = 0
-	f.modelAuth = ""
-	f.completions = 0
+	return fakeupstream.ToolCallBody(testModel, callID, name, arguments, 0, 0)
 }

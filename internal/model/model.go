@@ -285,6 +285,13 @@ type Reply struct {
 	// gets stored as last_prompt_tokens.
 	PromptTokens int
 
+	// CompletionTokens is usage.completion_tokens: what the router says the text this
+	// call wrote measured. An ordinary turn discards it; a handoff is text somebody has
+	// to judge the length of, and this is the only measurement of it worth trusting —
+	// which is why the 500-token request in internal/compact is checked against this
+	// rather than against a count of the words.
+	CompletionTokens int
+
 	// Session and SessionSource are the router's X-Local-Router-Session and
 	// X-Local-Router-Session-Source. An empty SessionSource means the router said
 	// nothing about what pinned the session, which is the case a silently ignored
@@ -306,7 +313,63 @@ type Reply struct {
 // The caller's context and the configured timeout both bound the call, and
 // either one ending is an *UpstreamError.
 func (c *Client) Complete(ctx context.Context, req Request) (*Reply, error) {
-	model := req.Model
+	// One function tool, offered to be taken or left: the ordinary turn of a
+	// conversation, which is the only thing this entry point has ever been.
+	return c.complete(ctx, req.Model, req.Conversation, req.Messages, []Tool{askUserTool}, ToolChoiceAuto)
+}
+
+// ChatRequest is one completion whose tools the caller declares. It is Request with
+// the two fields a turn fixes for itself made arguments, because a request that
+// asks for something other than "answer, or ask the person a question" needs a say
+// in what the model may call: a compaction offering one `compact` function and a
+// turn offering `ask_user` are the same call with different tools and nothing else
+// differing.
+type ChatRequest struct {
+	// Model is the model to call. Empty means the configured default.
+	Model string
+
+	// Conversation is the conversation id. It goes out as prompt_cache_key, a
+	// compaction included: the handoff is written from the same history the turn
+	// before it was read from, and a compaction that missed the cache pays for the
+	// whole prompt every time it is asked.
+	Conversation string
+
+	// Messages is the transcript, in order, holding no system message: the configured
+	// system prompt is prepended here, as for Request.
+	Messages []transcript.Message
+
+	// Tools is the tools array as it goes out. Empty declares nothing, and the tools
+	// key is then absent from the body rather than present and empty — a router that
+	// reads "tools": [] as a request to enable its own defaults would turn a
+	// no-tools call into a call with tools.
+	Tools []Tool
+
+	// ToolChoice is ToolChoiceAuto, ToolChoiceNone, or a ForcedToolChoice naming one
+	// function. Nil leaves the key out, which is what a request declaring no tools
+	// wants: there is nothing to choose between.
+	ToolChoice any
+}
+
+// Chat makes one non-streaming chat completion with the tools the caller declares.
+//
+// It is Complete with the tools asked for rather than the tools a turn needs, and it
+// exists so a request that must not offer `ask_user` — a compaction, whose job is to
+// summarise and not to ask — cannot offer it by accident: the tools array is written
+// in one place per caller and the wire rules (the cache key, the deadline, the API
+// key and its redaction, the error shape, the session note) are shared with every
+// other call rather than reimplemented next to it.
+//
+// The model's context is read first, as for Complete.
+func (c *Client) Chat(ctx context.Context, req ChatRequest) (*Reply, error) {
+	return c.complete(ctx, req.Model, req.Conversation, req.Messages, req.Tools, req.ToolChoice)
+}
+
+// complete is both entry points: the only difference between a turn and a call whose
+// tools the caller picked is the two values passed here, and keeping one body is what
+// makes "the compaction call is wired the same way as the turn it was asked about"
+// true of the code rather than of intent.
+func (c *Client) complete(ctx context.Context, model, conversation string,
+	messages []transcript.Message, tools []Tool, toolChoice any) (*Reply, error) {
 	if model == "" {
 		model = c.model
 	}
@@ -316,7 +379,6 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Reply, error) {
 		return nil, err
 	}
 
-	messages := req.Messages
 	if c.systemPrompt != "" {
 		messages = append([]transcript.Message{{Role: "system", Content: c.systemPrompt}}, messages...)
 	}
@@ -325,9 +387,9 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Reply, error) {
 		Model:          model,
 		Messages:       messages,
 		Stream:         false,
-		PromptCacheKey: req.Conversation,
-		Tools:          []Tool{askUserTool},
-		ToolChoice:     "auto",
+		PromptCacheKey: conversation,
+		Tools:          tools,
+		ToolChoice:     toolChoice,
 	}
 
 	resp, err := c.post(ctx, "/chat/completions", model, body)
@@ -355,17 +417,18 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Reply, error) {
 
 	choice := out.Choices[0]
 	reply := &Reply{
-		Model:        model,
-		FinishReason: choice.FinishReason,
-		ToolCalls:    choice.Message.ToolCalls,
-		PromptTokens: out.Usage.PromptTokens,
-		Budget:       budget,
+		Model:            model,
+		FinishReason:     choice.FinishReason,
+		ToolCalls:        choice.Message.ToolCalls,
+		PromptTokens:     out.Usage.PromptTokens,
+		CompletionTokens: out.Usage.CompletionTokens,
+		Budget:           budget,
 	}
 	if choice.Message.Content != nil {
 		reply.Content = *choice.Message.Content
 	}
 	reply.Session, reply.SessionSource = resp.session, resp.source
-	c.noteSession(req.Conversation, reply.Session, reply.SessionSource)
+	c.noteSession(conversation, reply.Session, reply.SessionSource)
 	return reply, nil
 }
 
@@ -1040,6 +1103,42 @@ var contextOverflowMarkers = []string{
 	"reduce the length",
 }
 
+// The two string forms of tool_choice. A request that declares no tools sends
+// neither: the key is left out, since what it would choose between is not there.
+const (
+	// ToolChoiceAuto lets the model answer in text or call one of the declared tools.
+	// It is what every ordinary turn of a conversation sends.
+	ToolChoiceAuto = "auto"
+	// ToolChoiceNone forbids calls: the model must answer in text. It is not the same
+	// as declaring no tools — a router told "none" still sees the declarations — so a
+	// request that offers nothing needs no instruction of either kind.
+	ToolChoiceNone = "none"
+)
+
+// ForcedToolChoice is the third form of tool_choice: the object naming one function
+// and requiring that one call.
+//
+// It is what makes a completion say the thing in the shape that was asked for rather
+// than in whatever prose the model prefers, and it is a type rather than a bare
+// string because {"type":"function","function":{"name":…}} is JSON inside the body:
+// a field that could only hold a string could not hold this at all. Build one with
+// ForceTool.
+type ForcedToolChoice struct {
+	Type     string           `json:"type"`
+	Function ForcedToolTarget `json:"function"`
+}
+
+// ForcedToolTarget is the function half of a ForcedToolChoice.
+type ForcedToolTarget struct {
+	Name string `json:"name"`
+}
+
+// ForceTool names the one function a request requires to be called. It is the whole
+// of forcing a tool: a name, and the wire shape around it.
+func ForceTool(name string) ForcedToolChoice {
+	return ForcedToolChoice{Type: "function", Function: ForcedToolTarget{Name: name}}
+}
+
 // Tool is one entry of the tools array: a function the model may call.
 type Tool struct {
 	Type     string       `json:"type"`
@@ -1051,18 +1150,18 @@ type ToolFunction struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	// Parameters is a JSON schema in the subset a chat endpoint reads.
-	Parameters schema `json:"parameters"`
+	Parameters Schema `json:"parameters"`
 }
 
-// schema is the subset of JSON Schema a tool declaration needs: an object with
+// Schema is the subset of JSON Schema a tool declaration needs: an object with
 // typed properties, an array of them, and the names that are required. Field
 // order is fixed by the struct, so the bytes of the tools array are the same on
 // every call — which is what keeps the prompt prefix cacheable.
-type schema struct {
+type Schema struct {
 	Type        string            `json:"type"`
 	Description string            `json:"description,omitempty"`
-	Properties  map[string]schema `json:"properties,omitempty"`
-	Items       *schema           `json:"items,omitempty"`
+	Properties  map[string]Schema `json:"properties,omitempty"`
+	Items       *Schema           `json:"items,omitempty"`
 	Required    []string          `json:"required,omitempty"`
 }
 
@@ -1098,10 +1197,10 @@ var askUserTool = Tool{
 		Description: "Ask the person one question with a set of buttons to answer it with. " +
 			"Use it when the conversation cannot go on without them choosing; " +
 			"ask one question at a time, and put anything they need in order to choose in the question.",
-		Parameters: schema{
+		Parameters: Schema{
 			Type:        "object",
 			Description: "the question and the buttons",
-			Properties: map[string]schema{
+			Properties: map[string]Schema{
 				"prompt": {
 					Type:        "string",
 					Description: "the question, in the conversation's own words",
@@ -1109,9 +1208,9 @@ var askUserTool = Tool{
 				"options": {
 					Type:        "array",
 					Description: "the buttons, in the order to show them",
-					Items: &schema{
+					Items: &Schema{
 						Type: "object",
-						Properties: map[string]schema{
+						Properties: map[string]Schema{
 							"name": {
 								Type:        "string",
 								Description: "the button label: a few words, and what an answer of it says",
@@ -1219,8 +1318,14 @@ type chatRequest struct {
 	Messages       []transcript.Message `json:"messages"`
 	Stream         bool                 `json:"stream"`
 	PromptCacheKey string               `json:"prompt_cache_key"`
-	Tools          []Tool               `json:"tools"`
-	ToolChoice     string               `json:"tool_choice"`
+	// Tools is the tools array, and empty leaves the key out: a request that declares
+	// nothing has to not declare it, because "tools": [] is a different request from
+	// one without the key and a router can read the difference.
+	Tools []Tool `json:"tools,omitempty"`
+
+	// ToolChoice is written as it was given — ToolChoiceAuto, ToolChoiceNone, or a
+	// ForcedToolChoice naming one function. Nil leaves the key out.
+	ToolChoice any `json:"tool_choice,omitempty"`
 
 	// StreamOptions goes out with Stream only: a stream's usage arrives on its
 	// last chunk only when asked for, and last_prompt_tokens is worth as much
@@ -1282,7 +1387,8 @@ type chatResponse struct {
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage struct {
-		PromptTokens int `json:"prompt_tokens"`
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
 	} `json:"usage"`
 }
 

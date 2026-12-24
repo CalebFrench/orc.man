@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"orc.man/internal/authz"
+	"orc.man/internal/compact"
 	"orc.man/internal/config"
 )
 
@@ -250,6 +251,10 @@ func TestConfigFromFlags(t *testing.T) {
 				// the shelf to be picked up, like every other key.
 				Timeout: config.DefaultTimeout,
 			},
+			// And so compaction.method: the file that never mentions it gets the method the
+			// application was written with, which is the difference between a deployment that
+			// chose `text` and one that has never thought about it.
+			Compaction: config.Compaction{Method: config.DefaultCompactionMethod},
 		}
 		if got != want {
 			t.Errorf("config = %+v, want %+v", got, want)
@@ -856,6 +861,103 @@ func TestServeRefusesAConfigThatCannotCallTheRouter(t *testing.T) {
 	}
 }
 
+// compaction.method is refused the same way, for the same reason: a method nobody wrote is
+// not a key that gets to run as some other method, and the person who has to edit the file
+// should read it once, at startup, rather than find out which of the two a deployment has
+// been running from the shape of a handoff weeks later. The data dir is not made and no
+// port is opened, because this is a mistake in a file and not a router that is down.
+func TestServeRefusesAnUnrecognisedCompactionMethod(t *testing.T) {
+	clearEnv(t)
+
+	for _, tc := range []struct {
+		name   string
+		method string
+		want   []string
+	}{
+		{
+			name:   "a method that does not exist",
+			method: "summarise",
+			want:   []string{"compaction.method", "summarise", compact.MethodTool, compact.MethodText},
+		},
+		{
+			name:   "a method right except for its case",
+			method: "Tool",
+			want:   []string{"compaction.method", "Tool"},
+		},
+		{
+			name:   "a method that is a method's description",
+			method: "force the compact tool",
+			want:   []string{"compaction.method"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.Server.Listen = freeAddr(t)
+			cfg.Server.DataDir = filepath.Join(t.TempDir(), "data")
+			cfg.Compaction.Method = tc.method
+
+			err := serve(context.Background(), cfg)
+			if err == nil {
+				t.Fatalf("serve started with compaction.method %q", tc.method)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %s", err, want)
+				}
+			}
+			if _, err := os.Stat(cfg.Server.DataDir); !os.IsNotExist(err) {
+				t.Errorf("a start that refused still made the data dir: %v", err)
+			}
+		})
+	}
+
+	// Both real values start. The router is the fake, because a method that resolves has to
+	// get as far as the model check to prove it resolved.
+	for _, method := range compact.Methods() {
+		t.Run("it starts on "+method, func(t *testing.T) {
+			fake := httptest.NewServer(modelListOnly(t))
+			defer fake.Close()
+
+			cfg := config.Default()
+			cfg.Server.Listen = freeAddr(t)
+			cfg.Server.DataDir = filepath.Join(t.TempDir(), "data")
+			cfg.Router.BaseURL = fake.URL + "/v1"
+			cfg.Model.Default = startupModel
+			cfg.Compaction.Method = method
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- serve(ctx, cfg) }()
+
+			if body := awaitHealth(t, cfg.Server.Listen, done); !strings.Contains(body, "model="+startupModel) {
+				t.Errorf("/health said %q, wanting the server up on %s", body, startupModel)
+			}
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("serve: %v", err)
+			}
+		})
+	}
+}
+
+// startupModel is the model the fake upstream below lists, at a length no model was loaded
+// with.
+const startupModel = "StartupModel-2"
+
+// modelListOnly answers the one question serve asks the router at start and serves nothing
+// else, so a test that expects a refusal cannot be answered by an accident.
+func modelListOnly(t *testing.T) http.Handler {
+	t.Helper()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		io.WriteString(w, `{"object":"list","data":[{"id":"`+startupModel+
+			`","object":"model","meta":{"n_ctx":8192}}]}`)
+	})
+}
+
 // What the router says about the default model is checked before the server takes
 // a lock or opens a port, because an entry with no context length is a config
 // mistake and the entry's name is what fixes it. What it does not do is refuse to
@@ -958,17 +1060,22 @@ func TestServeStartsWhileTheRouterIsStillDown(t *testing.T) {
 	}
 }
 
-// newMuxWithModel is newMux with the model wiring main builds from the same
-// config. The tests that use it never post a message, so the client is never used;
-// it is here because a mux is now built with the thing that answers, and building
-// one without it is not something main does.
+// newMuxWithModel is newMux with the model wiring and the compaction strategy main
+// builds from the same config. The tests that use it never post a message, so neither
+// is ever called; they are here because a mux is now built with the thing that answers
+// and with whatever compaction.method resolved to, and building one without them is not
+// something main does.
 func newMuxWithModel(t *testing.T, cfg config.Config, dataDir string) http.Handler {
 	t.Helper()
 	mc, err := modelClient(cfg)
 	if err != nil {
 		t.Fatalf("modelClient for %+v: %v", cfg, err)
 	}
-	return newMux(cfg, dataDir, mc, authz.NewTokens(dataDir))
+	strategy, err := compact.NewStrategy(cfg.Compaction.Method, mc)
+	if err != nil {
+		t.Fatalf("compaction strategy for %q: %v", cfg.Compaction.Method, err)
+	}
+	return newMux(cfg, dataDir, mc, authz.NewTokens(dataDir), strategy)
 }
 
 // A server that could not bind still gives the lock back: the next one must not

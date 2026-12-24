@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"orc.man/internal/authz"
+	"orc.man/internal/compact"
 	"orc.man/internal/config"
 	"orc.man/internal/model"
 	"orc.man/internal/server"
@@ -299,6 +300,16 @@ func serve(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 
+	// And so is compaction.method, checked the same way and for the same reason: a method
+	// nobody wrote is not a key that gets to run as some other method, and the error names
+	// the key and the two values it takes. It is checked before the data dir is opened and
+	// before the router is asked anything, because it is a mistake in a file and the person
+	// who has to edit that file should read it once, at startup.
+	strategy, err := compact.NewStrategy(cfg.Compaction.Method, mc)
+	if err != nil {
+		return err
+	}
+
 	// And if the router is there to be asked, it is asked whether it carries the
 	// default model with a context length on its entry. A router that does not
 	// answer at boot is not a mistake in a file — it may be restarting after this
@@ -332,13 +343,17 @@ func serve(ctx context.Context, cfg config.Config) error {
 	}
 
 	srv := &http.Server{
-		Handler:           newMux(cfg, dataDir, mc, tokens),
+		Handler:           newMux(cfg, dataDir, mc, tokens, strategy),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	errs := make(chan error, 1)
 	go func() {
-		log.Printf("orc.man listening on %s: data dir %s, model %s", ln.Addr(), dataDir, cfg.Model.Default)
+		// The compaction method is on this line because it is otherwise invisible until
+		// the first conversation long enough to need it, which is the worst time to find
+		// out which of the two a deployment has been running.
+		log.Printf("orc.man listening on %s: data dir %s, model %s, compaction %s",
+			ln.Addr(), dataDir, cfg.Model.Default, cfg.Compaction.Method)
 		errs <- srv.Serve(ln)
 	}()
 
@@ -434,15 +449,26 @@ func modelClient(cfg config.Config) (*model.Client, error) {
 // request. The /v1 routing and the embedded page are the server package's to
 // register; main owns config, listen and shutdown and nothing else of the API.
 //
+// strategy is the resolved compaction.method, and it is resolved by serve rather than
+// here because serve is where a config is refused before it has opened anything. One
+// store is built for both the endpoints and the cut-overs: two Store values over one
+// directory would be two sets of in-memory locks over one set of logs.
+//
 // The mux comes back wrapped in server.RejectDotSegments, and the wrap belongs
 // here rather than inside Register because that is where the whole surface is
 // assembled: a path carrying "." or ".." is refused before ServeMux can clean
 // it into the path of something else and redirect — see static.go.
-func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.Tokens) http.Handler {
+func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.Tokens, strategy compact.Strategy) http.Handler {
 	mux := http.NewServeMux()
-	srv := server.New(store.New(dataDir), mc)
+	st := store.New(dataDir)
+	srv := server.New(st, mc)
 	srv.Tokens = tokens
 	srv.Web = webFS
+	// A nil strategy is a caller that asked for no compaction, and the server then lets a
+	// conversation grow, which is what it did before compaction existed.
+	if strategy != nil {
+		srv.Compact = compact.NewCompactor(st, strategy)
+	}
 	srv.Register(mux)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
