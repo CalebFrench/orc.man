@@ -162,8 +162,8 @@ every turn and show up as unexplained slowness rather than as a bug.
 ## Models
 
 `internal/model` is the whole of the router wiring: one OpenAI-compatible
-`POST {router.base_url}/chat/completions` per turn, non-streaming, preceded by one
-`GET {router.base_url}/models`. Base URL, default model, timeout and API key arrive from
+`POST {router.base_url}/chat/completions` per turn — waited, or streamed as SSE when the caller
+asked for it — preceded by one `GET {router.base_url}/models`. Base URL, default model, timeout and API key arrive from
 config and nowhere else — the address of the router a deployment talks to is not a fact the
 source gets to know. Default model comes from config; a conversation can override it with
 `meta.model`, which changes which model is called and whose `n_ctx` the turn is measured
@@ -194,6 +194,15 @@ error, so a conversation on its own model is never reported against the deployme
   nothing in them, no prompt text, or a call naming some other function append an ordinary
   `assistant` entry holding the raw content and arguments and log the conversation id: a model that
   misfires is worth finding afterwards, not worth losing the turn over.
+- A streamed call sends `stream: true` plus `stream_options.include_usage` — without the second a
+  streaming reply carries no usage — and hands every content delta to the caller as it arrives.
+  The `Reply` it returns at the end is the waited call's shape: `Content` is the deltas as they
+  concatenated, `ToolCalls` are assembled from the fragments by index, and the usage chunk's
+  `prompt_tokens` is the same figure the waited reply would have carried. `[DONE]` is the only
+  attestation that a stream ended: a body that stops without it is `ErrUpstream`, never a short
+  success, and an error from the delta callback — a person who hung up — comes back unchanged so
+  the caller can tell it from a router's. The caller's context is the upstream request's: hanging
+  up mid-stream cancels the router's call, not just the waiting.
 - `usage.prompt_tokens` is stored on the conversation meta as `last_prompt_tokens`, replacing the
   previous value, and returned with the turn. It is the only token count kept and it is the
   router's number rather than an estimate of one.
@@ -315,6 +324,19 @@ first — so a conversation's log never holds a message the model was asked abou
 that came back, and a failed call leaves the log exactly as it was. The reply is
 `{"entry": {...}, "last_prompt_tokens": n}` for an assistant turn and `{"offer": {...}, ...}` when
 the model called `ask_user`; the offer becomes the conversation's live offer.
+
+A body asking `{"content": ..., "stream": true}` gets that same turn arriving in pieces: the answer
+is `application/x-ndjson`, a `{"delta": "..."}` line per piece as it arrives, then exactly one
+terminal line — `{"entry": ...}`, `{"offer": ...}`, or `{"error": ...}` — and the body is over.
+Every line is flushed as written, and the entry the stream ends with holds exactly the deltas
+concatenated: one turn, one append, whether the answer arrived whole or in thirty pieces. The
+person's message and the response head are committed together at the first delta, so a refusal
+before any text is still an ordinary JSON answer and a body that speaks deltas always has a turn
+behind it. What a stream leaves when it dies is the ticket's one departure from "a failed turn
+appends nothing": if the person hung up or the router went quiet mid-stream, what did reach them is
+stored as one `assistant` entry marked `incomplete: true`, and `Project` reads such an entry as the
+ordinary assistant text it is — the next turn sees a half-sentence as the half-sentence that was
+said. `stream: false` and no `stream` key are the waited endpoint above, unchanged.
 
 Non-JSON, an oversized envelope and unknown fields are 400, unknown ids 404, a router that refused
 is 502 naming the conversation and carrying the router's words as `detail` (plus

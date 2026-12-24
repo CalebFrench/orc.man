@@ -1,6 +1,7 @@
-// Package model is the way to local-router: one non-streaming OpenAI-compatible
-// chat completion per turn of a conversation, made the way this application needs
-// it made.
+// Package model is the way to local-router: one OpenAI-compatible chat
+// completion per turn of a conversation, made the way this application needs it
+// made — Complete waits for the whole reply, Stream reads it as the model
+// produces it (see Stream).
 //
 // # Where the values come from
 //
@@ -60,6 +61,7 @@
 package model
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -67,8 +69,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -99,6 +103,20 @@ const maxResponseBytes = 4 << 20
 // enough for any error a chat endpoint writes (they are one-sentence JSON) and
 // keeps a misconfigured proxy's HTML page out of a response body and a log line.
 const maxDetailBytes = 4 << 10
+
+// maxStreamBodyBytes caps the whole SSE body one streamed completion may cost
+// the reader. Accumulated text is capped far tighter (maxResponseBytes); what
+// this bound stops is a router that streams forever — a generator stuck in a
+// loop still writes tokens, and the caller wants the failure, not the ocean.
+const maxStreamBodyBytes = 32 << 20
+
+// maxStreamLineBytes caps one line of an SSE body. A chunk is one delta of
+// text; a line past this is a router that has stopped speaking the format.
+const maxStreamLineBytes = 1 << 20
+
+// streamDoneMarker is the payload that ends an OpenAI-format stream. Nothing
+// after it is read.
+const streamDoneMarker = "[DONE]"
 
 // The sentinels an error from this package wraps. Test them with errors.Is and
 // read the Detail off *UpstreamError for what the router actually said.
@@ -351,6 +369,254 @@ func (c *Client) Complete(ctx context.Context, req Request) (*Reply, error) {
 	return reply, nil
 }
 
+// Stream makes one streaming chat completion and hands the reply back as the
+// model produces it.
+//
+// It sends the same body as Complete with stream: true and
+// stream_options.include_usage, reads the upstream server-sent-events body —
+// "data: {chunk}" lines ending at "data: [DONE]" — and calls onDelta with every
+// content delta in the order it arrives, before reading further. A delta is
+// exactly the chunk's content string: Stream adds or strips nothing, so text
+// that arrives in ten pieces reaches the caller in ten pieces and the caller
+// that stores their concatenation stores exactly what was said.
+//
+// The *Reply it returns on success is Complete's shape with the streamed
+// material: Content is the concatenation of the deltas, ToolCalls is assembled
+// from the tool-call fragments (arguments in argument order, one call per
+// index), FinishReason and PromptTokens are the stream's last word. An
+// ask_user made mid-stream therefore arrives the same way one made in a whole
+// completion does, and appendTurn cannot tell the two apart.
+//
+// An error from onDelta ends the stream immediately and is returned unchanged,
+// so a caller whose own write failed (a client that hung up) can tell that
+// failure from a router's with errors.Is; everything else this method fails
+// with is an *UpstreamError, including a body that dies before [DONE]. The
+// caller's context and the configured timeout both bound the whole stream: a
+// cancelled caller cancels the upstream request, which is what lets whoever
+// holds the connection store a partial rather than wait for a reply nobody is
+// reading.
+func (c *Client) Stream(ctx context.Context, req Request, onDelta func(string) error) (*Reply, error) {
+	const op = "/chat/completions"
+
+	model := req.Model
+	if model == "" {
+		model = c.model
+	}
+
+	budget, err := c.budgetFor(ctx, model)
+	if err != nil {
+		return nil, err
+	}
+
+	messages := req.Messages
+	if c.systemPrompt != "" {
+		messages = append([]transcript.Message{{Role: "system", Content: c.systemPrompt}}, messages...)
+	}
+
+	body, err := json.Marshal(chatRequest{
+		Model:          model,
+		Messages:       messages,
+		Stream:         true,
+		StreamOptions:  &streamOptions{IncludeUsage: true},
+		PromptCacheKey: req.Conversation,
+		Tools:          []Tool{askUserTool},
+		ToolChoice:     "auto",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("model: encoding the request: %w", err)
+	}
+
+	httpReq, cancel, err := c.newRequest(ctx, http.MethodPost, op, body, true)
+	if err != nil {
+		return nil, fmt.Errorf("model: POST %s: %w", c.baseURL+op, err)
+	}
+	defer cancel()
+
+	httpResp, err := c.http.Do(httpReq)
+	if err != nil {
+		return nil, c.transportError(op, model, err, ctx)
+	}
+	defer httpResp.Body.Close()
+
+	if httpResp.StatusCode < 200 || httpResp.StatusCode > 299 {
+		// A refusal arrives whole, the same way Complete reads it: the stream
+		// never started, so the caller's turn failed before any delta and the
+		// router's sentence is the whole of what it said.
+		data, _ := io.ReadAll(io.LimitReader(httpResp.Body, maxResponseBytes))
+		ue := &UpstreamError{
+			Op:     op,
+			Model:  model,
+			Status: httpResp.StatusCode,
+			Detail: c.detailOf(data),
+		}
+		if isContextOverflow(data) {
+			ue.Kind = ErrContextOverflow
+		}
+		return nil, ue
+	}
+
+	reply, err := c.scanStream(ctx, op, model, httpResp.Body, onDelta)
+	if err != nil {
+		return nil, err
+	}
+	reply.Model = model
+	reply.Budget = budget
+	reply.Session, reply.SessionSource = httpResp.Header.Get(sessionHeader), httpResp.Header.Get(sessionSourceHeader)
+	c.noteSession(req.Conversation, reply.Session, reply.SessionSource)
+	return reply, nil
+}
+
+// scanStream reads one SSE body: data: lines, each one chunk, until data:
+// [DONE]. Non-data lines (event:, id:, comments, blank separators) are framing
+// and are skipped; anything after [DONE] is not read.
+//
+// The stream is a failure rather than a short reply when the body ends before
+// [DONE] — that terminator is the router saying it wrote everything, and a
+// reply missing it is a reply whose end nobody attests. A read error is the
+// transport's (a cancelled caller among them), a chunk that is not JSON is the
+// router's.
+func (c *Client) scanStream(ctx context.Context, op, model string, body io.Reader, onDelta func(string) error) (*Reply, error) {
+	br := bufio.NewReaderSize(io.LimitReader(body, maxStreamBodyBytes), maxStreamLineBytes)
+
+	var (
+		content strings.Builder
+		finish  string
+		usage   int
+		written int // bytes accumulated toward the reply: text plus call arguments
+	)
+	calls := map[int]*streamCall{}
+
+	// account caps what one stream can accumulate, so a generator stuck in a
+	// loop fails the turn instead of growing a builder without end.
+	account := func(n int) error {
+		if written+n > maxResponseBytes {
+			return &UpstreamError{
+				Op:     op,
+				Model:  model,
+				Status: http.StatusOK,
+				Detail: fmt.Sprintf("the streamed reply is over %d bytes", maxResponseBytes),
+			}
+		}
+		written += n
+		return nil
+	}
+
+	for {
+		line, rerr := br.ReadString('\n')
+		if payload, ok := sseData(line); ok {
+			if payload == streamDoneMarker {
+				out := &Reply{
+					Content:      content.String(),
+					FinishReason: finish,
+					PromptTokens: usage,
+				}
+				for _, idx := range slices.Sorted(maps.Keys(calls)) {
+					sc := calls[idx]
+					out.ToolCalls = append(out.ToolCalls, transcript.ToolCall{
+						ID:   sc.id,
+						Type: "function",
+						Function: transcript.Function{
+							Name:      sc.name,
+							Arguments: sc.args.String(),
+						},
+					})
+				}
+				return out, nil
+			}
+			var chunk streamChunk
+			if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+				return nil, &UpstreamError{
+					Op:     op,
+					Model:  model,
+					Status: http.StatusOK,
+					Detail: "a stream chunk is not readable: " + err.Error(),
+				}
+			}
+			if chunk.Usage != nil {
+				usage = chunk.Usage.PromptTokens
+			}
+			for _, ch := range chunk.Choices {
+				if ch.FinishReason != nil && *ch.FinishReason != "" {
+					finish = *ch.FinishReason
+				}
+				if ch.Delta.Content != nil && *ch.Delta.Content != "" {
+					delta := *ch.Delta.Content
+					if err := account(len(delta)); err != nil {
+						return nil, err
+					}
+					if err := onDelta(delta); err != nil {
+						// The caller's own failure, returned unchanged: a write
+						// that failed because the person hung up is not a router
+						// failure, and the caller has to be able to say so.
+						return nil, err
+					}
+					content.WriteString(delta)
+				}
+				for _, d := range ch.Delta.ToolCalls {
+					sc := calls[d.Index]
+					if sc == nil {
+						sc = &streamCall{}
+						calls[d.Index] = sc
+					}
+					if d.ID != "" {
+						sc.id = d.ID
+					}
+					if d.Function.Name != "" {
+						sc.name = d.Function.Name
+					}
+					if d.Function.Arguments != "" {
+						if err := account(len(d.Function.Arguments)); err != nil {
+							return nil, err
+						}
+						sc.args.WriteString(d.Function.Arguments)
+					}
+				}
+			}
+		}
+		if rerr != nil {
+			switch {
+			case errors.Is(rerr, bufio.ErrBufferFull):
+				return nil, &UpstreamError{
+					Op:     op,
+					Model:  model,
+					Status: http.StatusOK,
+					Detail: fmt.Sprintf("a stream line is over %d bytes", maxStreamLineBytes),
+				}
+			case errors.Is(rerr, io.EOF):
+				return nil, &UpstreamError{
+					Op:     op,
+					Model:  model,
+					Status: http.StatusOK,
+					Detail: "the stream ended before " + streamDoneMarker + ", so its end is unattested",
+				}
+			default:
+				return nil, c.transportError(op, model, rerr, ctx)
+			}
+		}
+	}
+}
+
+// sseData is the payload of one SSE "data:" line — the field name, the colon,
+// and one optional space taken off — and whether the line carried one at all.
+// Field names are matched exactly as the format spells them; a line that is
+// blank, a comment or another field (event:, id:, retry:) is framing, not
+// payload.
+func sseData(line string) (string, bool) {
+	line = strings.TrimRight(line, "\r\n")
+	if !strings.HasPrefix(line, "data:") {
+		return "", false
+	}
+	payload := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
+	return payload, true
+}
+
+// streamCall accumulates one tool call across the fragments it arrives in.
+type streamCall struct {
+	id   string
+	name string
+	args strings.Builder
+}
+
 // Budget is what a model's context is worth for one conversation, read from the
 // router rather than from a guess.
 type Budget struct {
@@ -567,25 +833,11 @@ func (c *Client) get(ctx context.Context, path, model string) (response, error) 
 // written to the router's own base URL and nowhere else, and the key never reaches
 // a log line or a response body.
 func (c *Client) do(ctx context.Context, method, path, model string, body []byte) (response, error) {
-	var r io.Reader
-	if body != nil {
-		r = bytes.NewReader(body)
-	}
-
-	callCtx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(callCtx, method, c.baseURL+path, r)
+	req, cancel, err := c.newRequest(ctx, method, path, body, false)
 	if err != nil {
 		return response{}, fmt.Errorf("model: %s %s: %w", method, c.baseURL+path, err)
 	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json")
-	}
-	if c.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
-	}
+	defer cancel()
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -628,6 +880,40 @@ func (c *Client) do(ctx context.Context, method, path, model string, body []byte
 		return out, ue
 	}
 	return out, nil
+}
+
+// newRequest builds one router request: the deadline on the call's own context,
+// the content type, and the key where it belongs. It is shared by do and by
+// Stream so the header rules and the bound on one call cannot differ between a
+// completion that waits and one that streams; the caller owes the returned
+// cancel.
+func (c *Client) newRequest(ctx context.Context, method, path string, body []byte, stream bool) (*http.Request, context.CancelFunc, error) {
+	callCtx, cancel := context.WithTimeout(ctx, c.timeout)
+
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(callCtx, method, c.baseURL+path, r)
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+		if stream {
+			// A streaming completion is answered with server-sent events, and
+			// a router that reads Accept is told so rather than buffering one
+			// JSON body behind an application/json demand.
+			req.Header.Set("Accept", "text/event-stream")
+		} else {
+			req.Header.Set("Accept", "application/json")
+		}
+	}
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	return req, cancel, nil
 }
 
 // response is a router answer with the two headers that matter kept aside: they
@@ -935,6 +1221,50 @@ type chatRequest struct {
 	PromptCacheKey string               `json:"prompt_cache_key"`
 	Tools          []Tool               `json:"tools"`
 	ToolChoice     string               `json:"tool_choice"`
+
+	// StreamOptions goes out with Stream only: a stream's usage arrives on its
+	// last chunk only when asked for, and last_prompt_tokens is worth as much
+	// streamed as it is waited for. Its absence from Complete's body is what
+	// keeps a non-streaming request byte for byte what it was.
+	StreamOptions *streamOptions `json:"stream_options,omitempty"`
+}
+
+// streamOptions is the stream_options object of a streaming chat request.
+type streamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
+}
+
+// streamChunk is one data: payload of a streaming chat completion. Content is
+// the delta proper (a pointer because a chunk says no content as null and says
+// empty content as "", and both occur), ToolCalls the fragments of a tool
+// call, FinishReason the stream's last word, Usage the accounting that arrives
+// after the text — which is why include_usage is asked for rather than assumed.
+type streamChunk struct {
+	Choices []struct {
+		Index int `json:"index"`
+		Delta struct {
+			Role      string                `json:"role"`
+			Content   *string               `json:"content"`
+			ToolCalls []streamToolCallDelta `json:"tool_calls"`
+		} `json:"delta"`
+		FinishReason *string `json:"finish_reason"`
+	} `json:"choices"`
+	Usage *struct {
+		PromptTokens int `json:"prompt_tokens"`
+	} `json:"usage"`
+}
+
+// streamToolCallDelta is one fragment of one tool call: the index says which
+// call it belongs to, and the arguments arrive in argument order and are
+// appended in the order read.
+type streamToolCallDelta struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
 }
 
 // chatResponse is what a completion arrives as. Content is a pointer because a
