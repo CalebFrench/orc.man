@@ -27,6 +27,37 @@ go vet ./...
 # compiles it - the check itself reaches the network only when ./check.sh runs it.
 go vet -tags routercheck ./...
 
+# No innerHTML under web/. The API stores message text raw on purpose - the
+# server holds `<img src=x onerror=alert(1)>` exactly as typed - so the one
+# thing between a stored message and a script running is the renderer, and the
+# renderer's rule is that every piece of message text reaches the DOM through
+# textContent, inside renderEntry and nowhere else. One remembered rule decays;
+# this clause does not. A match prints the offending line and fails the build.
+#
+# The exit status is tested by hand because grep's three answers mean three
+# different things. It exits 1 for "searched, found nothing", which is the
+# passing answer, so this step cannot be left to errexit the way `gofmt -l .`
+# below can. Anything above 1 means the search never happened - no web/, no grep
+# on PATH - and that has to fail too: `if grep ...; then exit 1; fi` reads grep's
+# own failure as "no match" and passes a tree the gate never looked at. And
+# `! grep ... web/` is worse still, because a command whose return value is
+# inverted with ! is exempt from errexit (POSIX, and dash - /bin/sh in the
+# image's build stage - and BusyBox ash both follow it): it prints the offending
+# line and the build sails on. A gate that cannot run is not a gate, and a gate
+# that only prints is not a gate either - which is what the root package's
+# TestInnerHTMLGateFailsTheBuild runs this clause against.
+found=0
+matches=$(grep -rn "innerHTML" web/) || found=$?
+if [ "$found" -gt 1 ]; then
+  echo "scripts/check: the grep of web/ for innerHTML failed (exit $found), so the gate did not run" >&2
+  exit 1
+fi
+if [ -n "$matches" ]; then
+  echo "$matches"
+  echo "innerHTML in web/: message text must reach the DOM through textContent, in renderEntry and nowhere else" >&2
+  exit 1
+fi
+
 # A plain `gofmt -l .` exits 0 even when it names files, so the test that the list is
 # empty is the part that gates - and it is asked only of tracked Go, because gofmt
 # walks a directory tree and honours no .gitignore. devenv keeps its Go module cache

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -365,23 +366,132 @@ func TestV1APIIsWiredToTheDataDir(t *testing.T) {
 	}
 }
 
-// The two endpoints behave as they did before there was any config.
+// "/" is the embedded chat page, "/nope" is nothing, and an escaping path is
+// refused rather than cleaned into something served. The page's contents are
+// the browser's contract; what they must contain is checked against the real
+// embed by TestBuiltBinaryServesTheEmbeddedPage, and the routing rules here
+// are the ones internal/server's static_test.go pins down end to end.
 func TestRootAndUnknownPaths(t *testing.T) {
-	mux := newMuxWithModel(t, config.Default(), t.TempDir())
+	h := newMuxWithModel(t, config.Default(), t.TempDir())
 
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
 	if rec.Code != http.StatusOK {
 		t.Errorf("GET / status = %d, want 200", rec.Code)
 	}
-	if got := strings.TrimSpace(rec.Body.String()); got != "hello from orc.man" {
-		t.Errorf("GET / body = %q, want hello from orc.man", got)
+	if ct := rec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
+		t.Errorf("GET / Content-Type = %q, want text/html; charset=utf-8", ct)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "<!DOCTYPE html>") ||
+		!strings.Contains(body, "/app.js") {
+		t.Errorf("GET / body is not the chat page: %.200q", body)
 	}
 
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/nope", nil))
-	if rec.Code != http.StatusNotFound {
-		t.Errorf("GET /nope status = %d, want 404", rec.Code)
+	for _, path := range []string{"/nope", "/../../etc/passwd", "/../app.css"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s status = %d (Location %q), want 404", path, rec.Code,
+				rec.Header().Get("Location"))
+		}
+	}
+}
+
+// The page is embedded, so the binary alone is the deployment. This builds the
+// binary the way the Dockerfile builds it and runs it from a directory holding
+// nothing at all — no web/, no config, no data dir yet — on loopback. The page
+// and its two assets arrive from the binary itself: no file beside it, no
+// network. A router sits at nothing here, which CheckAtStart lets past on
+// purpose; this test opens the page, it does not post a message.
+func TestBuiltBinaryServesTheEmbeddedPage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("building and running the shipped binary, and -short means something fast")
+	}
+	// Built before the environment is sandboxed: go build writes a module
+	// cache under HOME when HOME says otherwise, and a t.TempDir that held one
+	// cannot be removed — the read-only files inside it are the toolchain's.
+	binary, _ := buildShippedBinary(t)
+	clearEnv(t)
+
+	dir := t.TempDir() // the whole world the process starts in: empty
+	addr := freeAddr(t)
+
+	// The server's own lines go to a file, not a pipe into a buffer this test
+	// would read while its writer goroutine still writes: a failure quotes
+	// the file, and the race detector sees no shared memory either way.
+	errLog := filepath.Join(dir, "server.log")
+	lf, err := os.Create(errLog)
+	if err != nil {
+		t.Fatalf("open the server log: %v", err)
+	}
+
+	cmd := exec.Command(binary, "-listen", addr)
+	cmd.Dir = dir
+	cmd.Stderr = lf
+	if err := cmd.Start(); err != nil {
+		lf.Close()
+		t.Fatalf("start %s: %v", binary, err)
+	}
+
+	// One Wait for one process: the goroutine owns it, and the way out kills
+	// and then waits for that single Wait to report back.
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	defer func() {
+		// Kill first: by the way out a clean exit and a live server are both
+		// possible, and neither is a failure worth reporting from a cleanup.
+		_ = cmd.Process.Kill()
+		select {
+		case werr := <-done:
+			if werr != nil && !strings.Contains(werr.Error(), "signal: killed") {
+				t.Errorf("the server exited oddly: %v", werr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("the server outlived the kill")
+		}
+		if cerr := lf.Close(); cerr != nil {
+			t.Errorf("close the server log: %v", cerr)
+		}
+	}()
+
+	awaitHealth(t, addr, done)
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	tests := []struct {
+		path     string
+		wantType string
+		wantIn   string
+	}{
+		{"/", "text/html; charset=utf-8", "<!DOCTYPE html>"},
+		{"/app.css", "text/css; charset=utf-8", "prefers-color-scheme"},
+		{"/app.js", "text/javascript; charset=utf-8", "renderEntry"},
+	}
+	for _, tt := range tests {
+		resp, err := client.Get("http://" + addr + tt.path)
+		if err != nil {
+			body, _ := os.ReadFile(errLog)
+			t.Fatalf("GET %s from the running binary: %v\nserver said:\n%s", tt.path, err, body)
+		}
+		got, rerr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if rerr != nil {
+			t.Fatalf("read %s: %v", tt.path, rerr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s = %d, want 200", tt.path, resp.StatusCode)
+		}
+		if ct := resp.Header.Get("Content-Type"); ct != tt.wantType {
+			t.Errorf("GET %s Content-Type = %q, want %q", tt.path, ct, tt.wantType)
+		}
+		if !strings.Contains(string(got), tt.wantIn) {
+			t.Errorf("GET %s body does not contain %q: %.200q", tt.path, tt.wantIn, got)
+		}
+	}
+
+	// The data dir is the one the working directory names, created in a place
+	// that held nothing until this process arrived.
+	if _, err := os.Stat(filepath.Join(dir, "data")); err != nil {
+		t.Errorf("the server started from %q left no data dir: %v", dir, err)
 	}
 }
 
@@ -664,8 +774,8 @@ func TestServeServesAndReleasesTheLockOnCancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read the / body: %v", err)
 	}
-	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(root)) != "hello from orc.man" {
-		t.Errorf("GET / = %d %q, want 200 hello from orc.man", resp.StatusCode, strings.TrimSpace(string(root)))
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(root), "<!DOCTYPE html>") {
+		t.Errorf("GET / = %d %.200q, want 200 and the chat page", resp.StatusCode, root)
 	}
 
 	// While this server runs, the data dir is not available to another.
@@ -852,7 +962,7 @@ func TestServeStartsWhileTheRouterIsStillDown(t *testing.T) {
 // config. The tests that use it never post a message, so the client is never used;
 // it is here because a mux is now built with the thing that answers, and building
 // one without it is not something main does.
-func newMuxWithModel(t *testing.T, cfg config.Config, dataDir string) *http.ServeMux {
+func newMuxWithModel(t *testing.T, cfg config.Config, dataDir string) http.Handler {
 	t.Helper()
 	mc, err := modelClient(cfg)
 	if err != nil {

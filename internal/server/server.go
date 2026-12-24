@@ -1,5 +1,7 @@
 // Package server is the JSON HTTP API the front end talks to: open a
-// conversation, list them, read one, post a message.
+// conversation, list them, read one, post a message — and the front end
+// itself, the three embedded files Register mounts at "/" when Server.Web is
+// set (see static.go).
 //
 // Routing lives here, behind Register, so main.go stays config, listen and
 // shutdown. The package owns nothing else: conversations are internal/store's,
@@ -33,6 +35,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"slices"
@@ -84,6 +87,14 @@ type Server struct {
 	// answers every post with a 500 naming itself, because there is nothing to answer
 	// with — see handlePostMessage.
 	Model *model.Client
+
+	// Web is the filesystem holding the browser page under the directory
+	// SiteDir — what main.go's `//go:embed web` is, and what a test hands in
+	// as an fstest.MapFS wearing the same shape. nil serves no page at all:
+	// the API alone. The static handler can read nothing but this filesystem,
+	// so whatever the embed left out does not exist to a request, however the
+	// request spells its path — see static.go.
+	Web fs.FS
 
 	// Tokens is the table that authenticates /v1/sources/*. nil means no data
 	// dir was wired to a token table, which is indistinguishable from a table
@@ -143,13 +154,23 @@ func (s *Server) Register(mux *http.ServeMux) {
 		mux.HandleFunc(rt.method+" "+rt.path, rt.handler)
 	}
 
+	// The page, when an embedded site was wired in: "/" is the catch-all the
+	// placeholder in main.go used to be, and the /v1 routes above and /health
+	// beside it are registered on more specific patterns, so they keep their
+	// paths. See handleSite for what the file server can and cannot reach,
+	// and RejectDotSegments for the request paths that never get to it.
+	if s.Web != nil {
+		mux.Handle("GET /", s.handleSite())
+	}
+
 	// A request that matched no route still answers in JSON: ServeMux's own
 	// 404 and 405 are plain text, and a front end that parses an error body
 	// cannot branch on a sentence. One catch-all with no method would do this
 	// in a line, but ServeMux rejects a method-less pattern registered over a
-	// more specific path against main.go's "GET /", so each method this API
-	// speaks gets its own. The odd method (TRACE and friends) falls through to
-	// ServeMux's plain-text 405; nothing the front end sends lands there.
+	// more specific path against the "GET /" this function registers a few lines
+	// above, so each method this API speaks gets its own. The odd method (TRACE
+	// and friends) falls through to ServeMux's plain-text 405; nothing the front
+	// end sends lands there.
 	noRoute := s.noRouteHandler(routes)
 	for _, method := range []string{
 		http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch,

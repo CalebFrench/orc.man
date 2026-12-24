@@ -100,14 +100,19 @@ func newServed(t *testing.T, tune func(*model.Config)) *testServer {
 	srv := New(st, mc)
 	tokens := authz.NewTokens(dir)
 	srv.Tokens = tokens
+	srv.Web = testSite()
 	w := &warnings{}
 	srv.Warn = w.logf
 	tokens.Warn = w.logf
 
 	mux := http.NewServeMux()
 	srv.Register(mux)
+	// The same wrap main.go puts on the mux: an escaping path is refused
+	// before the mux cleans it. Nothing a /v1 test sends has a dot segment, so
+	// this only ever stands between a static test and a served surprise.
 	return &testServer{
-		t: t, Store: st, Tokens: tokens, Warns: w, Logs: logs, Upstream: fake, Model: mc, handler: mux,
+		t: t, Store: st, Tokens: tokens, Warns: w, Logs: logs, Upstream: fake, Model: mc,
+		handler: RejectDotSegments(mux),
 	}
 }
 

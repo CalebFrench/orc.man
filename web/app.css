@@ -1,0 +1,168 @@
+/* The page's whole look, on purpose: one column of transcript and a composer,
+   nothing that needs a framework or a build step.
+
+   Three promises, each a rule below rather than a hope:
+
+   - a long reply wraps inside its line instead of pushing the page sideways
+     (white-space: pre-wrap keeps the text's own newlines, overflow-wrap:
+     anywhere breaks a run of characters no word would fit in);
+   - prefers-color-scheme: dark is honoured, because a phone opened at night
+     is not this page's reader's mistake to undo;
+   - the layout holds at a 390px viewport — a phone browser pointed at this
+     machine's address is how the page gets tried before deploy-on-vps-e7121242. */
+
+:root {
+  color-scheme: light;
+  --bg: #ffffff;
+  --fg: #1b1c1e;
+  --muted: #63666a;
+  --line: #d6d8db;
+  --user-bg: #e7f0fb;
+  --app-bg: #f4f5f6;
+  --error: #a51f13;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #16181b;
+    --fg: #e3e5e8;
+    --muted: #9aa0a6;
+    --line: #33373c;
+    --user-bg: #1d3350;
+    --app-bg: #22252a;
+    --error: #f0b7ae;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+main {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 0 0.75rem;
+}
+
+h1 {
+  font-size: 1.05rem;
+  margin: 0.75rem 0 0.5rem;
+}
+
+#transcript {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-bottom: 0.5rem;
+}
+
+.entry {
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  padding: 0.45rem 0.65rem;
+  background: var(--app-bg);
+}
+
+.entry.user {
+  background: var(--user-bg);
+}
+
+.entry.waiting {
+  border-style: dashed;
+}
+
+.entry.waiting .body {
+  color: var(--muted);
+}
+
+.entry.error {
+  border-color: var(--error);
+}
+
+.entry.error .who,
+.entry.error .body {
+  color: var(--error);
+}
+
+.who {
+  font-size: 0.75rem;
+  color: var(--muted);
+  margin-bottom: 0.15rem;
+}
+
+.body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.status {
+  color: var(--muted);
+  font-size: 0.75rem;
+  margin: 0 0 0.35rem;
+  min-height: 1em;
+}
+
+#composer {
+  display: flex;
+  gap: 0.5rem;
+  align-items: stretch;
+  padding-bottom: 0.75rem;
+}
+
+textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 3.25rem;
+  resize: vertical;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
+
+button {
+  padding: 0 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--app-bg);
+  color: var(--fg);
+  font: inherit;
+}
+
+textarea:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--muted);
+  outline-offset: 1px;
+}
+
+/* A 390px viewport (iPhone 12 and its neighbours) is the smallest the page
+   gets tried at; nothing above needs giving up there, the padding thins. */
+@media (max-width: 420px) {
+  main {
+    padding: 0 0.5rem;
+  }
+
+  h1 {
+    margin: 0.5rem 0 0.35rem;
+  }
+}

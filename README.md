@@ -230,8 +230,12 @@ search, retention, offline use.
 
 ## Status
 
-HTTP server: `GET /` and `GET /health` — `ok` plus the data dir it opened and the default model —
-graceful shutdown on SIGINT and SIGTERM, and the conversation API under `/v1` described below.
+HTTP server: `GET /` — the chat page, embedded from `web/` at build (see "Chatting in a
+browser") — and `GET /health` — `ok` plus the data dir it opened and the default model — graceful
+shutdown on SIGINT and SIGTERM, and the conversation API under `/v1` described below. A request
+path carrying `.` or `..` segments is 404 before routing rather than cleaned into another path and
+redirected there: the static handler serves what the build embedded, under exactly the names the
+build gave it, and nothing else.
 
 Config file: `-config <path>`, or `ORCMAN_CONFIG`, default `~/.config/orc.man/config.yaml`
 (`$XDG_CONFIG_HOME` respected). A file that does not exist is not an error, so the server starts
@@ -333,10 +337,37 @@ numbers a cut would need where they can be read — the router's `n_ctx` and the
 
 Open questions:
 
-- Where the front end lives: embedded and dependency-free like local-router's dashboard, or a
-  build step. This changes the image and the size of the PWA work.
 - Whether an old session key still resolves as an alias after a re-key.
 - How VAPID keys and TLS are provisioned on a headless box.
+
+## Chatting in a browser
+
+    devenv shell run        # or go run . — listens on 127.0.0.1:8090 by default
+
+and open **http://127.0.0.1:8090/**. One page — `web/index.html`, `web/app.css`, `web/app.js` —
+embedded into the binary with `go:embed` and served by `internal/server`: the binary needs no
+files beside it and no network to serve it, and a test runs the shipped binary from a directory
+holding nothing at all to keep that true. Open it, type, and the model's answer arrives in the
+transcript. The page opens a conversation titled `general`, creating it on first use and keeping
+its id in `localStorage`, so a reload resumes it with the transcript rendered fresh from
+`GET /v1/conversations/{id}` — the store holds the only copy of the history. Enter sends
+(Shift+Enter is a newline, empty sends nothing); the typed turn appears at once, a plain
+"answering…" line waits for the model — a measured short turn is ~0.5–1.3s, and an idle screen for
+a second reads as a hang — and a failed turn puts the server's `error` and `detail` in the
+transcript as their own line and hands the message back to the composer. The small status line
+carries `last_prompt_tokens`, the number `conversation-compaction-e421c72c` will one day act on;
+for now it is only shown. Message text reaches the DOM through `textContent` inside one
+`renderEntry` function — `<img src=x onerror=alert(1)>` typed into the composer shows as exactly
+that and fires nothing — and `scripts/check` greps `web/` for the HTML-assignment alternative and
+fails the build on a match.
+
+The page talks to the plain `/v1` endpoints and holds no secret, which is sound while the default
+listen address is loopback and is `single-user-login-e5a40d7f`'s to front with an identity when it
+stops being. To try it from a phone, bind past loopback — `-listen 0.0.0.0:8090` or the machine's
+address — and browse to that address; until the login ticket lands, whoever can reach it can post
+as you, which is the warning the server logs on such a start. No service worker, no install, no
+streaming, no choice buttons: `pwa-chat-shell-2a6fd54c`, `stream-assistant-replies-7e8bc4e8` and
+`choice-offer-ui-d0948655` own those.
 
 ## Container
 
@@ -351,10 +382,10 @@ image; then it links the binary with `CGO_ENABLED=0 -trimpath -buildvcs=false -l
 The second is `FROM scratch` and holds four paths: `/orc.man`, the CA bundle (outbound calls may
 be https, and a certificate the image cannot verify is a failed delivery), `/etc/orc.man/config.yaml`
 and an empty `/data`. Nothing else: no shell, no package manager, no toolchain. Measured on
-linux/amd64 with the Go version `go.mod` pins: the stripped static binary is 8,016,032 bytes — a
+linux/amd64 with the Go version `go.mod` pins: the stripped static binary is 8,192,160 bytes — a
 test rebuilds it with the Dockerfile's own build line and holds this sentence near the result — and
 the builder's CA bundle and the shipped config add a little under 0.2 MiB between them, so the
-final stage is about 7.8 MiB uncompressed and nearer 3.3 MiB once gzipped. docker is not installed
+final stage is about 8.0 MiB uncompressed and nearer 3.3 MiB once gzipped. docker is not installed
 where the gate runs, so those are measured files rather than a `docker image ls` line: the first
 number is the files plus their tar headers, the second an idea of what a registry reports for a
 layer. Replace both with the docker line the first time you have one.
@@ -409,7 +440,7 @@ merge check runs in. The two share nothing, which is why they are two files.
 
 ## Commands
 
-    devenv shell run      # start the server
+    devenv shell run      # start the server — then point a browser at http://127.0.0.1:8090/
     devenv shell check    # build, vet, gofmt, race tests (./scripts/check, which the image builds with too)
     go test ./...         # offline: every model test runs against a fake upstream in the process
     ./check.sh            # the real-router check; needs ORCMAN_CHECK_BASE_URL, header of the script explains it
