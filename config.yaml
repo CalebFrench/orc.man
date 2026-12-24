@@ -26,12 +26,15 @@ docker:
 # so nothing here may write to the tree - hence -o /dev/null, because `go build ./...`
 # over a single main package links and drops the executable in the directory it was run
 # from, which is /work, which is read-only. A plain `gofmt -l .` exits 0 even when it
-# names files, so the test that the list is empty is the part that gates.
+# names files, so the test that the list is empty is the part that gates. It is asked of
+# tracked Go only (git ls-files), because gofmt honours no .gitignore and devenv's module
+# cache lives inside the tree at .devenv/, where any `go build` can drop third-party
+# source that nobody committed - see scripts/check for the merge this cost.
 checks:
   run: |
     go build -o /dev/null ./...
     go vet ./...
-    unformatted=$(gofmt -l .)
+    unformatted=$(git ls-files '*.go' | xargs -r gofmt -l)
     test -z "$unformatted" || { printf 'not gofmt clean:\n%s\n' "$unformatted"; exit 1; }
     go test ./...
 

@@ -28,8 +28,13 @@ go vet ./...
 go vet -tags routercheck ./...
 
 # A plain `gofmt -l .` exits 0 even when it names files, so the test that the list is
-# empty is the part that gates.
-unformatted=$(gofmt -l .)
+# empty is the part that gates - and it is asked only of tracked Go, because gofmt
+# walks a directory tree and honours no .gitignore. devenv keeps its Go module cache
+# at .devenv/state/go/pkg/mod, inside the repository and ignored, and the moment
+# anything downloads a dependency there the whole tree is in front of gofmt: the
+# gate then fails a merge over someone else's unformatted vendored source. A merge
+# is judged on what it commits, so that is what gets formatted-checked.
+unformatted=$(git ls-files '*.go' | xargs -r gofmt -l)
 if [ -n "$unformatted" ]; then
   echo "not gofmt'd:" >&2
   echo "$unformatted" >&2
