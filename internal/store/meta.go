@@ -24,6 +24,17 @@ type Meta struct {
 	// Model overrides the configured default model for this conversation.
 	Model string `json:"model,omitempty"`
 
+	// LastPromptTokens is what the router said the last call for this
+	// conversation measured: usage.prompt_tokens of the most recent completion,
+	// replaced whole by every call that reported one. It is a reported count and
+	// not an estimate — nothing here counts tokens, and the number describes the
+	// request that already went out.
+	//
+	// A zero means no call has reported one yet, which is what a conversation with
+	// no model turn has. It is not a re-read of the log: a log can hold a thousand
+	// entries and this one number says what the last call cost.
+	LastPromptTokens int `json:"last_prompt_tokens,omitempty"`
+
 	Created time.Time `json:"created"`
 	Updated time.Time `json:"updated"`
 

@@ -237,7 +237,12 @@ func TestConfigFromFlags(t *testing.T) {
 		want := config.Config{
 			Server: config.Server{Listen: "127.0.0.1:1111", DataDir: "./from-file"},
 			Router: config.Router{BaseURL: config.DefaultRouterBaseURL},
-			Model:  config.Model{Default: "FileModel-1"},
+			Model: config.Model{
+				Default: "FileModel-1",
+				// A file that says nothing about the timeout leaves the default on
+				// the shelf to be picked up, like every other key.
+				Timeout: config.DefaultTimeout,
+			},
 		}
 		if got != want {
 			t.Errorf("config = %+v, want %+v", got, want)
@@ -312,7 +317,7 @@ func TestHealthReportsDataDirAndModel(t *testing.T) {
 	dataDir := "/var/lib/orc.man"
 
 	rec := httptest.NewRecorder()
-	newMux(cfg, dataDir).ServeHTTP(rec, httptest.NewRequest("GET", "/health", nil))
+	newMuxWithModel(t, cfg, dataDir).ServeHTTP(rec, httptest.NewRequest("GET", "/health", nil))
 
 	if rec.Code != http.StatusOK {
 		t.Errorf("status = %d, want 200", rec.Code)
@@ -334,7 +339,7 @@ func TestHealthReportsDataDirAndModel(t *testing.T) {
 // endpoints themselves owe is internal/server's test suite.
 func TestV1APIIsWiredToTheDataDir(t *testing.T) {
 	dataDir := t.TempDir()
-	mux := newMux(config.Default(), dataDir)
+	mux := newMuxWithModel(t, config.Default(), dataDir)
 
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/conversations", strings.NewReader(`{}`)))
@@ -356,7 +361,7 @@ func TestV1APIIsWiredToTheDataDir(t *testing.T) {
 
 // The two endpoints behave as they did before there was any config.
 func TestRootAndUnknownPaths(t *testing.T) {
-	mux := newMux(config.Default(), t.TempDir())
+	mux := newMuxWithModel(t, config.Default(), t.TempDir())
 
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
@@ -680,6 +685,174 @@ func TestServeServesAndReleasesTheLockOnCancel(t *testing.T) {
 		t.Fatalf("a server after the clean stop: %v", err)
 	}
 	release()
+}
+
+// Wiring a server that cannot answer a message is a config mistake, and the
+// person who has to fix it should be told at start, by the name of the key to
+// edit, rather than watch the first message somebody posts fail. Nothing is opened
+// on the way to that answer: no data dir, no lock, no port.
+func TestServeRefusesAConfigThatCannotCallTheRouter(t *testing.T) {
+	clearEnv(t)
+
+	for _, tc := range []struct {
+		name  string
+		tweak func(*config.Config)
+		want  string
+	}{
+		{
+			name:  "no router address",
+			tweak: func(c *config.Config) { c.Router.BaseURL = "" },
+			want:  "router.base_url",
+		},
+		{
+			name:  "no default model",
+			tweak: func(c *config.Config) { c.Model.Default = "" },
+			want:  "model.default",
+		},
+		{
+			name:  "no timeout",
+			tweak: func(c *config.Config) { c.Model.Timeout = 0 },
+			want:  "model.timeout",
+		},
+		{
+			name:  "an address with no host in it",
+			tweak: func(c *config.Config) { c.Router.BaseURL = "/not/a/url" },
+			want:  "router.base_url",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.Server.Listen = freeAddr(t)
+			cfg.Server.DataDir = filepath.Join(t.TempDir(), "data")
+			tc.tweak(&cfg)
+
+			err := serve(context.Background(), cfg)
+			if err == nil {
+				t.Fatal("serve started on a config that cannot call the router")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not name %s", err, tc.want)
+			}
+			if _, err := os.Stat(cfg.Server.DataDir); !os.IsNotExist(err) {
+				t.Errorf("a start that refused still made the data dir: %v", err)
+			}
+		})
+	}
+}
+
+// What the router says about the default model is checked before the server takes
+// a lock or opens a port, because an entry with no context length is a config
+// mistake and the entry's name is what fixes it. What it does not do is refuse to
+// start on silence: a router that has not come up yet is not a mistake in a file,
+// and the same question is asked again of every call.
+func TestServeRefusesARouterWhoseModelHasNoContextLength(t *testing.T) {
+	clearEnv(t)
+
+	for _, tc := range []struct {
+		name  string
+		model string
+		entry string
+		want  []string
+		start bool
+	}{
+		{
+			name:  "an entry with no meta.n_ctx",
+			model: "NoCtxModel-1",
+			entry: `{"id":"NoCtxModel-1","object":"model","meta":{"n_vocab":151643}}`,
+			want:  []string{"NoCtxModel-1", "n_ctx"},
+		},
+		{
+			name:  "an entry whose n_ctx is zero",
+			model: "ZeroCtxModel-1",
+			entry: `{"id":"ZeroCtxModel-1","object":"model","meta":{"n_ctx":0}}`,
+			want:  []string{"ZeroCtxModel-1", "n_ctx"},
+		},
+		{
+			name:  "a router that does not carry the default model",
+			model: "NamedModel-7",
+			entry: `{"id":"SomeOtherModel-1","object":"model","meta":{"n_ctx":4096}}`,
+			want:  []string{"NamedModel-7"},
+		},
+		{
+			name:  "an entry with a length on it",
+			model: "NamedModel-7",
+			entry: `{"id":"NamedModel-7","object":"model","meta":{"n_ctx":4096}}`,
+			start: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := http.NewServeMux()
+			upstream.HandleFunc("GET /v1/models", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, `{"object":"list","data":[`+tc.entry+`]}`)
+			})
+			fake := httptest.NewServer(upstream)
+			defer fake.Close()
+
+			cfg := config.Default()
+			cfg.Server.Listen = freeAddr(t)
+			cfg.Server.DataDir = filepath.Join(t.TempDir(), "data")
+			cfg.Router.BaseURL = fake.URL + "/v1"
+			cfg.Model.Default = tc.model
+
+			if !tc.start {
+				err := serve(context.Background(), cfg)
+				if err == nil {
+					t.Fatal("serve started on a router whose entry gives no context length")
+				}
+				for _, want := range tc.want {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q does not name %s", err, want)
+					}
+				}
+				if _, err := os.Stat(cfg.Server.DataDir); !os.IsNotExist(err) {
+					t.Errorf("a refused start still made the data dir: %v", err)
+				}
+				return
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- serve(ctx, cfg) }()
+			awaitHealth(t, cfg.Server.Listen, done)
+		})
+	}
+}
+
+// A router that is not there when the server starts is a router that is starting
+// too, or one the operator will bring up next. The server comes up and answers for
+// itself; a message posted while the router is down fails as a failed turn, which
+// is a thing that can be retried.
+func TestServeStartsWhileTheRouterIsStillDown(t *testing.T) {
+	clearEnv(t)
+
+	cfg := config.Default()
+	cfg.Server.Listen = freeAddr(t)
+	cfg.Server.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.Router.BaseURL = "http://127.0.0.1:1" // nothing listens there
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, cfg) }()
+
+	if body := awaitHealth(t, cfg.Server.Listen, done); !strings.Contains(body, cfg.Model.Default) {
+		t.Errorf("/health = %s, want it to name the model it will call", body)
+	}
+}
+
+// newMuxWithModel is newMux with the model wiring main builds from the same
+// config. The tests that use it never post a message, so the client is never used;
+// it is here because a mux is now built with the thing that answers, and building
+// one without it is not something main does.
+func newMuxWithModel(t *testing.T, cfg config.Config, dataDir string) *http.ServeMux {
+	t.Helper()
+	mc, err := modelClient(cfg)
+	if err != nil {
+		t.Fatalf("modelClient for %+v: %v", cfg, err)
+	}
+	return newMux(cfg, dataDir, mc)
 }
 
 // A server that could not bind still gives the lock back: the next one must not

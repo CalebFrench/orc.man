@@ -1,0 +1,1036 @@
+// Package model is the way to local-router: one non-streaming OpenAI-compatible
+// chat completion per turn of a conversation, made the way this application needs
+// it made.
+//
+// # Where the values come from
+//
+// The endpoint, the default model, the timeout and the working window are config
+// values (see internal/config) and arrive through Config. Nothing in this package
+// names a host, a port or a model: the router is whatever router.base_url points
+// at, and a conversation that names its own model is called with that one.
+//
+// # The call
+//
+// Complete POSTs {base_url}/chat/completions with model, messages,
+// stream: false, prompt_cache_key set to the conversation id, and a tools array
+// declaring one function, ask_user (see AskUserTool), with tool_choice auto.
+// Messages are the transcript as internal/transcript projected it; the configured
+// system prompt, when it is not empty, is prepended here so every turn of every
+// conversation starts with the same message and the same prefix bytes.
+//
+// prompt_cache_key is what pins a conversation to one router session, which is
+// what keeps a prefix cache warm across turns. A router is free to ignore it, and
+// a router that ignores it is invisible from the request side — the conversation
+// just gets slower and nobody can see why. So the client reads
+// X-Local-Router-Session-Source back and says once per conversation what pinned
+// the session, including the case where nothing did (see noteSession).
+//
+// # Errors
+//
+// A call that did not produce a completion is an *UpstreamError carrying the
+// router's own words in Detail, and it wraps ErrUpstream. A refusal naming a
+// context-length overflow also wraps ErrContextOverflow, which is the one failure
+// a caller can do something about: it is what tells whoever holds the transcript
+// that this conversation needs shortening, not retrying. A model the router's
+// model list does not carry wraps ErrUnknownModel, and one it carries without a
+// usable meta.n_ctx wraps ErrNoContextLength. In every case the error text names
+// the model entry it came from, so the person reading the log can tell a typo in
+// model.default from a router that is down.
+//
+// # The two numbers
+//
+// Budget carries what the router says a model can hold (NCtx, read from
+// meta.n_ctx on the entry GET {base_url}/models gives for the model about to be
+// called) and what a conversation is allowed to grow into (Working, the smaller
+// of that and the configured window). They answer different questions: NCtx is
+// what an overflow refusal reacts to, Working is what decides a conversation is
+// worth compacting, and one is not the other.
+//
+// This package makes neither number act on the transcript. It reports them; no
+// message list is estimated, cut or truncated anywhere here — deciding what to do
+// with a conversation that has outgrown its window is ticket
+// conversation-compaction-e421c72c.
+//
+// # Secrets
+//
+// APIKey is the only secret here. Sent as Authorization: Bearer when set and not
+// sent at all when empty, it is redacted from anything the package reports or
+// logs, because an upstream error body that echoes a request header would
+// otherwise end up in a log line.
+package model
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"orc.man/internal/transcript"
+)
+
+// Headers the router answers with. The source header is what tells the caller
+// whether its prompt_cache_key was honoured; see noteSession.
+const (
+	sessionHeader       = "X-Local-Router-Session"
+	sessionSourceHeader = "X-Local-Router-Session-Source"
+)
+
+// FinishReasonToolCalls is the finish_reason that says the assistant answered
+// with a tool call rather than with text. It is exported because a caller reading
+// a reply has to know the wire's word for that, and a string literal repeated in
+// two packages is how the two stop agreeing.
+const FinishReasonToolCalls = "tool_calls"
+
+// maxResponseBytes caps what one response body may cost in memory. A completion
+// is a turn of text and a handful of tool calls; a router returning 4 MiB of
+// anything is a router with a problem, and the caller wants the failure, not the
+// buffer.
+const maxResponseBytes = 4 << 20
+
+// maxDetailBytes caps the router's message carried in Detail. It is generous
+// enough for any error a chat endpoint writes (they are one-sentence JSON) and
+// keeps a misconfigured proxy's HTML page out of a response body and a log line.
+const maxDetailBytes = 4 << 10
+
+// The sentinels an error from this package wraps. Test them with errors.Is and
+// read the Detail off *UpstreamError for what the router actually said.
+var (
+	// ErrUpstream is every call that did not produce a completion: a 4xx, a 5xx,
+	// a timeout, a body that is not a completion.
+	ErrUpstream = errors.New("router call failed")
+
+	// ErrContextOverflow is a refusal naming a context-length overflow: the
+	// conversation as sent is longer than the model can hold. It is not a
+	// transient failure and it is not worth retrying as it is.
+	ErrContextOverflow = errors.New("conversation is over the model's context length")
+
+	// ErrUnknownModel is a model the router's model list holds no entry for.
+	ErrUnknownModel = errors.New("unknown model")
+
+	// ErrNoContextLength is an entry in the router's model list that reports no
+	// usable meta.n_ctx, so there is nothing to reason a conversation's length
+	// against.
+	ErrNoContextLength = errors.New("model reports no context length")
+)
+
+// Config is the client's wiring, every field of it a config value.
+type Config struct {
+	// BaseURL is router.base_url: the OpenAI-compatible root, path included, as
+	// in http://127.0.0.1:8000/v1. Required.
+	BaseURL string
+
+	// APIKey is router.api_key. Empty means no Authorization header is sent at
+	// all, which is what a router that does not ask for one wants.
+	APIKey string
+
+	// Model is model.default: the model a call with no model of its own gets.
+	// Required.
+	Model string
+
+	// SystemPrompt is model.system_prompt: the first message of every call when
+	// it is not empty, and no message at all when it is.
+	SystemPrompt string
+
+	// Timeout is model.timeout: how long one call may take, from dial to the last
+	// byte of the response. Required to be positive.
+	Timeout time.Duration
+
+	// MaxContextTokens is model.max_context_tokens: the working window. Zero
+	// leaves a conversation the router's whole n_ctx.
+	MaxContextTokens int
+
+	// HTTP is the client to call with. Tests set it for its transport. The bound on
+	// one call is the Timeout above and it goes on the request's own context (see
+	// do), so a supplied client cannot silently widen it — whether it brings no
+	// timeout of its own or one longer than the config asked for.
+	HTTP *http.Client
+
+	// Warn receives the once-per-conversation session line and nothing else. It
+	// never receives the API key. Defaults to log.Printf.
+	Warn func(format string, v ...any)
+}
+
+// Client calls one router. The zero value is not usable; call New.
+//
+// A Client holds no conversation history and is safe for concurrent use. The one
+// state it keeps is which conversations it has already reported a session source
+// for, so that the line is written once per conversation instead of once per
+// turn. That map grows by one bool per conversation id for the life of the
+// process, which is nothing at the scale this server has conversations and is the
+// first thing to bound (a capped set, or a TTL) if conversations ever become
+// many.
+type Client struct {
+	baseURL          string
+	apiKey           string
+	model            string
+	systemPrompt     string
+	timeout          time.Duration
+	maxContextTokens int
+	http             *http.Client
+	warn             func(format string, v ...any)
+
+	mu     sync.Mutex
+	pinned map[string]bool
+}
+
+// New checks the wiring and returns the client. What it refuses is what would
+// otherwise fail on somebody's first message: a router with no address, a model
+// with no name, a call with no deadline. Each error names the config key, because
+// that is what has to be edited.
+func New(cfg Config) (*Client, error) {
+	base := strings.Trim(strings.TrimSpace(cfg.BaseURL), "/")
+	if base == "" {
+		return nil, errors.New("model: router.base_url is not set, so there is no router to call")
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return nil, fmt.Errorf("model: router.base_url %q: %w", cfg.BaseURL, err)
+	}
+	if u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, fmt.Errorf("model: router.base_url %q is not an http(s) endpoint with a host", cfg.BaseURL)
+	}
+	if cfg.Model == "" {
+		return nil, errors.New("model: model.default is not set, so a conversation that names no model has nothing to call")
+	}
+	if cfg.Timeout <= 0 {
+		return nil, errors.New("model: model.timeout is not set: a model call with no deadline can hold a request open forever")
+	}
+
+	hc := cfg.HTTP
+	if hc == nil {
+		hc = &http.Client{}
+	}
+	if hc.Timeout <= 0 {
+		clone := *hc
+		clone.Timeout = cfg.Timeout
+		hc = &clone
+	}
+
+	return &Client{
+		baseURL:          base,
+		apiKey:           cfg.APIKey,
+		model:            cfg.Model,
+		systemPrompt:     cfg.SystemPrompt,
+		timeout:          cfg.Timeout,
+		maxContextTokens: cfg.MaxContextTokens,
+		http:             hc,
+		warn:             cfg.Warn,
+		pinned:           make(map[string]bool),
+	}, nil
+}
+
+// Model is the configured default model: what a Request with no Model of its own
+// is called with.
+func (c *Client) Model() string { return c.model }
+
+// Request is one model call's worth of input.
+type Request struct {
+	// Model is the model to call. Empty means the configured default.
+	Model string
+
+	// Conversation is the conversation id. It goes out as prompt_cache_key and is
+	// what the session line is reported against.
+	Conversation string
+
+	// Messages is the transcript, in order, holding no system message: the
+	// configured system prompt is prepended here, so a caller that put one in
+	// itself would get two.
+	Messages []transcript.Message
+}
+
+// Reply is what one completion said.
+type Reply struct {
+	// Model is the model that answered, which is the one the request asked for.
+	Model string
+
+	// Content is the assistant's text. It is empty for a call that answered with
+	// a tool call, and empty content is not a failure.
+	Content string
+
+	// FinishReason is the router's word for how the turn ended: stop, tool_calls,
+	// length. Informational: what a turn is comes from Content and ToolCalls.
+	FinishReason string
+
+	// ToolCalls is the calls the assistant made, in the order it made them.
+	ToolCalls []transcript.ToolCall
+
+	// PromptTokens is usage.prompt_tokens: what the router says the request
+	// measured. It is the router's count, not an estimate of one, and it is what
+	// gets stored as last_prompt_tokens.
+	PromptTokens int
+
+	// Session and SessionSource are the router's X-Local-Router-Session and
+	// X-Local-Router-Session-Source. An empty SessionSource means the router said
+	// nothing about what pinned the session, which is the case a silently ignored
+	// prompt_cache_key looks exactly like success.
+	Session       string
+	SessionSource string
+
+	// Budget is what the model's context is worth: see Budget.
+	Budget Budget
+}
+
+// Complete makes one non-streaming chat completion.
+//
+// The model's context is read before the completion is attempted, because a
+// conversation can be over the length before a byte of it is sent: that read is
+// the budget, and a model the router cannot give a length for fails here rather
+// than after a call that was never going to answer.
+//
+// The caller's context and the configured timeout both bound the call, and
+// either one ending is an *UpstreamError.
+func (c *Client) Complete(ctx context.Context, req Request) (*Reply, error) {
+	model := req.Model
+	if model == "" {
+		model = c.model
+	}
+
+	budget, err := c.budgetFor(ctx, model)
+	if err != nil {
+		return nil, err
+	}
+
+	messages := req.Messages
+	if c.systemPrompt != "" {
+		messages = append([]transcript.Message{{Role: "system", Content: c.systemPrompt}}, messages...)
+	}
+
+	body := chatRequest{
+		Model:          model,
+		Messages:       messages,
+		Stream:         false,
+		PromptCacheKey: req.Conversation,
+		Tools:          []Tool{askUserTool},
+		ToolChoice:     "auto",
+	}
+
+	resp, err := c.post(ctx, "/chat/completions", model, body)
+	if err != nil {
+		return nil, err
+	}
+
+	var out chatResponse
+	if err := json.Unmarshal(resp.body, &out); err != nil {
+		return nil, &UpstreamError{
+			Op:     "chat completions",
+			Model:  model,
+			Status: http.StatusOK,
+			Detail: "the completion is not readable: " + err.Error(),
+		}
+	}
+	if len(out.Choices) == 0 {
+		return nil, &UpstreamError{
+			Op:     "chat completions",
+			Model:  model,
+			Status: http.StatusOK,
+			Detail: "the completion holds no choices",
+		}
+	}
+
+	choice := out.Choices[0]
+	reply := &Reply{
+		Model:        model,
+		FinishReason: choice.FinishReason,
+		ToolCalls:    choice.Message.ToolCalls,
+		PromptTokens: out.Usage.PromptTokens,
+		Budget:       budget,
+	}
+	if choice.Message.Content != nil {
+		reply.Content = *choice.Message.Content
+	}
+	reply.Session, reply.SessionSource = resp.session, resp.source
+	c.noteSession(req.Conversation, reply.Session, reply.SessionSource)
+	return reply, nil
+}
+
+// Budget is what a model's context is worth for one conversation, read from the
+// router rather than from a guess.
+type Budget struct {
+	// Model is the model these numbers belong to.
+	Model string
+
+	// NCtx is meta.n_ctx on the router's entry for the model: the length a
+	// completion is refused past. It is the router's number and this application
+	// does not get to change it.
+	NCtx int
+
+	// Working is the window a conversation is allowed to grow into: the smaller of
+	// NCtx and the configured model.max_context_tokens (see WorkingWindow). It is
+	// what decides a conversation is worth compacting, which is a different
+	// question from what an overflow refusal reacts to.
+	Working int
+}
+
+// BudgetFor reads the router's model list and returns the budget for a model —
+// the configured default when model is empty. It is Complete's first step; a
+// caller uses it to know the window before the first turn of a conversation.
+func (c *Client) BudgetFor(ctx context.Context, model string) (Budget, error) {
+	if model == "" {
+		model = c.model
+	}
+	return c.budgetFor(ctx, model)
+}
+
+// CheckAtStart is what a server asks of the wiring before it serves anybody: is the
+// default model one the router can give a context length for?
+//
+// It refuses at start the two configs that would otherwise be discovered by a
+// person whose message failed — a model.default the router does not carry, and a
+// model entry that reports no usable meta.n_ctx — and the error names the entry,
+// because the entry is the name whoever fixes it needs.
+//
+// A router that answers nothing at all is not refused. An absent answer at boot
+// says the router is down, restarts after the app, or is not reachable from where
+// the app starts; none of those is a mistake in the config, and refusing to start
+// over one would turn a slow router into a server that never came up. The same
+// read happens again for the model of every call, where the absence of an answer
+// is a failed turn and says so.
+func (c *Client) CheckAtStart(ctx context.Context) error {
+	_, err := c.BudgetFor(ctx, "")
+	var ue *UpstreamError
+	if errors.As(err, &ue) && ue.Status == 0 {
+		// Nothing answered, so there is no entry to read and nothing to refuse.
+		return nil
+	}
+	return err
+}
+
+// budgetFor reads GET {base_url}/models — the call that lists models and nothing
+// else, so no second endpoint appears for the same facts — and returns the budget
+// for one model.
+//
+// The entry is chosen by id. An entry with no meta.n_ctx, or one with a length
+// nobody can reason against (zero or less), fails naming the entry: a config with
+// a model the router does not carry, and a router carrying a model with no
+// declared length, are both mistakes in a name or in a file, and a call that
+// cannot be budgeted is not worth making.
+func (c *Client) budgetFor(ctx context.Context, model string) (Budget, error) {
+	resp, err := c.get(ctx, "/models", model)
+	if err != nil {
+		return Budget{}, err
+	}
+
+	var list modelsResponse
+	if err := json.Unmarshal(resp.body, &list); err != nil {
+		return Budget{}, &UpstreamError{
+			Op:     "models",
+			Model:  model,
+			Status: http.StatusOK,
+			Detail: "the model list is not readable: " + err.Error(),
+		}
+	}
+
+	var entry *modelEntry
+	for i := range list.Data {
+		if list.Data[i].ID == model {
+			entry = &list.Data[i]
+			break
+		}
+	}
+	if entry == nil {
+		return Budget{}, &UpstreamError{
+			Op:     "models",
+			Model:  model,
+			Status: http.StatusOK,
+			Detail: fmt.Sprintf("the router holds no model %q", model),
+			Kind:   ErrUnknownModel,
+		}
+	}
+	if entry.Meta.NCtx <= 0 {
+		return Budget{}, &UpstreamError{
+			Op:     "models",
+			Model:  model,
+			Status: http.StatusOK,
+			Detail: fmt.Sprintf("model %q reports no meta.n_ctx, so there is no context length to reason against", model),
+			Kind:   ErrNoContextLength,
+		}
+	}
+
+	return Budget{
+		Model:   model,
+		NCtx:    entry.Meta.NCtx,
+		Working: WorkingWindow(entry.Meta.NCtx, c.maxContextTokens),
+	}, nil
+}
+
+// WorkingWindow is the prompt-token count a conversation gets to grow into: the
+// smaller of the length the router reports for the model and the configured
+// working window, with 0 for a window that was never set.
+//
+// The configured window can only ask for less than the model holds, never for
+// more: asking a model for 200k tokens because a config said so does not make the
+// router accept them, so a window wider than n_ctx is a number that would be
+// wrong in exactly the way n_ctx is right.
+//
+// It is a function of two integers and nothing else, so the rule outlives the
+// client that reads them: whoever compacts a conversation asks the same question.
+// Deciding what to do about a conversation past the line is ticket
+// conversation-compaction-e421c72c; nothing here cuts anything.
+func WorkingWindow(nCtx, maxTokens int) int {
+	if maxTokens > 0 && maxTokens < nCtx {
+		return maxTokens
+	}
+	return nCtx
+}
+
+// noteSession reports what pinned this conversation's router session, once per
+// conversation.
+//
+// Once, because the answer does not change between turns and a line per turn
+// would be noise nobody reads; once per conversation, because the conversation is
+// the thing the cache key names. The case the line exists for is the empty
+// source: the router accepted the request, ignored prompt_cache_key, and said
+// nothing about it, which from the outside is a conversation that works and gets
+// slowly more expensive.
+//
+// It also returns the pair it read, so a caller that wants them (a test, a future
+// diagnostic) does not have to parse its own log.
+func (c *Client) noteSession(conversation, session, source string) {
+	c.mu.Lock()
+	first := !c.pinned[conversation]
+	if conversation != "" {
+		c.pinned[conversation] = true
+	}
+	c.mu.Unlock()
+
+	if conversation == "" || !first {
+		// No cache key went out, so there is no conversation to report against; or
+		// this conversation has been called before and the answer has not changed.
+		return
+	}
+
+	if source == "" {
+		c.warnf("conversation %s: router session pinned by nothing: the reply carried no %s header, "+
+			"so prompt_cache_key %q is not keeping this conversation on one cache", conversation, sessionSourceHeader, conversation)
+		return
+	}
+	c.warnf("conversation %s: router session %s pinned by %s", conversation, session, source)
+}
+
+func (c *Client) warnf(format string, v ...any) {
+	if c.warn != nil {
+		c.warn(format, v...)
+		return
+	}
+	log.Printf(format, v...)
+}
+
+// redact takes the secret out of text coming back from the router. An upstream
+// that echoes a request header into its error body would otherwise put an API key
+// into a response body and into a log line, which is the one way this key escapes.
+func (c *Client) redact(s string) string {
+	if c.apiKey == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, c.apiKey, "[redacted]")
+}
+
+// post sends one request with a JSON body and returns the 2xx response. model is
+// the model the call is for, carried down to the error so a failure names the
+// entry that was called rather than the one the config defaults to.
+func (c *Client) post(ctx context.Context, path, model string, body any) (response, error) {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return response{}, fmt.Errorf("model: encoding the request: %w", err)
+	}
+	return c.do(ctx, http.MethodPost, path, model, raw)
+}
+
+// get sends one bodiless request and returns the 2xx response.
+func (c *Client) get(ctx context.Context, path, model string) (response, error) {
+	return c.do(ctx, http.MethodGet, path, model, nil)
+}
+
+// do is the one place a request is written and a response read, so the header
+// rules (the key, the content type, the body cap), the deadline and the error
+// shape cannot differ between the two calls.
+//
+// The deadline is put on the request's context here rather than left to
+// http.Client.Timeout, so it is the config's model.timeout that ends the call
+// whatever client arrived: New also gives a client with no timeout of its own the
+// configured one, but that is a convenience, and a client carrying a longer one
+// must not be able to un-bound a turn nobody is waiting on.
+//
+// The key goes with every call to the router's API root, the model list included.
+// It is the same router and the same credential, and a router that protects its
+// model list is a router that answers the list with a 401 — which, read at start,
+// would look like a config with no context length anywhere rather than what it
+// is. What the rule forbids is a key where the router was not asked: the header is
+// written to the router's own base URL and nowhere else, and the key never reaches
+// a log line or a response body.
+func (c *Client) do(ctx context.Context, method, path, model string, body []byte) (response, error) {
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(callCtx, method, c.baseURL+path, r)
+	if err != nil {
+		return response{}, fmt.Errorf("model: %s %s: %w", method, c.baseURL+path, err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+	}
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return response{}, c.transportError(path, model, err, ctx)
+	}
+	defer resp.Body.Close()
+
+	out := response{
+		status: resp.StatusCode,
+		// The session headers an error status still carries are read too: a
+		// refusal is still a session, and a caller looking at a failed turn wants
+		// to know whether the cache key pinned anything all the same.
+		session: resp.Header.Get(sessionHeader),
+		source:  resp.Header.Get(sessionSourceHeader),
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return response{}, c.transportError(path, model, err, ctx)
+	}
+	if len(data) > maxResponseBytes {
+		return out, &UpstreamError{
+			Op:     path,
+			Model:  model,
+			Status: resp.StatusCode,
+			Detail: fmt.Sprintf("the response is over %d bytes", maxResponseBytes),
+		}
+	}
+	out.body = data
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		ue := &UpstreamError{
+			Op:     path,
+			Model:  model,
+			Status: resp.StatusCode,
+			Detail: c.detailOf(data),
+		}
+		if isContextOverflow(data) {
+			ue.Kind = ErrContextOverflow
+		}
+		return out, ue
+	}
+	return out, nil
+}
+
+// response is a router answer with the two headers that matter kept aside: they
+// travel with the answer rather than with the client, because a Client serves
+// conversations concurrently and headers belong to one exchange.
+type response struct {
+	status int
+	body   []byte
+
+	session string
+	source  string
+}
+
+// transportError is the error for a call that got no answer at all: a refused
+// connection, a DNS failure, a timeout, a cancelled caller.
+//
+// caller is the context the caller handed over, read after the failure. A deadline
+// that expired with that context still live is this package's own window running
+// out, and the error says how long it was, because model.timeout is the number a
+// person set and should see named. A caller that had already gone away is a
+// different event: reporting "no answer in 60s" about a request whose client hung
+// up would describe a timeout that did not happen.
+func (c *Client) transportError(path, model string, err error, caller context.Context) error {
+	ue := &UpstreamError{
+		Op:     path,
+		Model:  model,
+		Detail: c.redact(err.Error()),
+		Err:    err,
+	}
+	if caller.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		ue.Detail = fmt.Sprintf("no answer in %s: %s", c.timeout, c.redact(err.Error()))
+	}
+	return ue
+}
+
+// detailOf is the router's own words for a refusal: the message of an
+// OpenAI-shaped error body when it wrote one, else the body itself. It is passed
+// through to whoever asked, because "the router said no" tells a person nothing
+// about whether to retry, shorten the message, or fix a model name.
+func (c *Client) detailOf(body []byte) string {
+	var e struct {
+		Error struct {
+			Message string `json:"message"`
+			Code    any    `json:"code"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &e); err == nil && strings.TrimSpace(e.Error.Message) != "" {
+		return c.truncate(e.Error.Message)
+	}
+	text := strings.TrimSpace(string(body))
+	if text == "" {
+		return "the router gave no reason"
+	}
+	return c.truncate(text)
+}
+
+// truncate caps the text carried out of the router. The cap is generous enough
+// that no real error message is cut; what it stops is an error page.
+func (c *Client) truncate(s string) string {
+	s = c.redact(s)
+	if len(s) <= maxDetailBytes {
+		return s
+	}
+	return s[:maxDetailBytes] + "… (truncated)"
+}
+
+// isContextOverflow recognises a refusal that says the prompt is longer than the
+// model can hold. The router is llama.cpp's OpenAI server and it writes the
+// upstream's own wording rather than an error code, so the recognition is of the
+// wordings that mean it — each one a phrase an overflow is described by, and
+// none of them a phrase any other refusal uses.
+//
+// A refusal this does not recognise is an ordinary upstream failure, which is the
+// safe direction: a conversation gets an error it can retry rather than being
+// rewritten by a compaction it did not need.
+// A refusal can arrive with any status: llama.cpp's server answers 400 for a
+// prompt it will not take and 500 for a context it filled, so the wording is what
+// is read and not the number.
+//
+// The safe direction is worth stating twice, because ticket
+// conversation-compaction-e421c72c reacts to the mark this sets: a refusal read as
+// an overflow that was not one makes that ticket shorten a conversation that fitted,
+// which is a rewrite nobody asked for and the one mistake here that costs a person
+// their history. A refusal read as an ordinary failure costs a retry. So a marker
+// is a whole phrase about the context, never a word that a sentence about something
+// else might contain. "n_ctx", "context_length" and "too many tokens" were here and
+// are not: a rate limit says "too many tokens per minute", a parameter complaint or
+// a debug dump can name the other two about anything but length, and any one of them
+// arriving on a 429 would set off a compaction caused by load.
+func isContextOverflow(body []byte) bool {
+	lower := strings.ToLower(string(body))
+	for _, marker := range contextOverflowMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// contextOverflowMarkers are the phrasings a context-length refusal arrives in:
+// llama.cpp's server_context_full notification and its exceed_context error type,
+// the "the request exceeds the available context size" refusal that server has been
+// writing for years, the OpenAI-style context_length_exceeded code and its
+// "maximum context length" sentence, and the ways a proxy in front of a router
+// repeats them. They are matched on the lower-cased body, so a marker is written
+// lower-case and is a phrase an overflow is described by and nothing else: every
+// entry names the context or says a prompt is too long, and no entry is a word a
+// rate limit, an auth failure or a parameter complaint could say about something
+// else.
+var contextOverflowMarkers = []string{
+	"server_context_full",
+	"context_length_exceeded",
+	"exceed_context",
+	"context overflow",
+	"exceeds the available context",
+	"exceed context length",
+	"context length exceeded",
+	"longer than the model's context",
+	"context size has been exceeded",
+	"is over the context",
+	"prompt is too long",
+	"maximum context length",
+	"reduce the length",
+}
+
+// Tool is one entry of the tools array: a function the model may call.
+type Tool struct {
+	Type     string       `json:"type"`
+	Function ToolFunction `json:"function"`
+}
+
+// ToolFunction is the function a Tool declares.
+type ToolFunction struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	// Parameters is a JSON schema in the subset a chat endpoint reads.
+	Parameters schema `json:"parameters"`
+}
+
+// schema is the subset of JSON Schema a tool declaration needs: an object with
+// typed properties, an array of them, and the names that are required. Field
+// order is fixed by the struct, so the bytes of the tools array are the same on
+// every call — which is what keeps the prompt prefix cacheable.
+type schema struct {
+	Type        string            `json:"type"`
+	Description string            `json:"description,omitempty"`
+	Properties  map[string]schema `json:"properties,omitempty"`
+	Items       *schema           `json:"items,omitempty"`
+	Required    []string          `json:"required,omitempty"`
+}
+
+// AskUserOptions is the arguments of an ask_user call: the question and the
+// buttons, which is the whole of what AskUserTool declares. No reply, no ids, no
+// source: those are the application's to know, not the model's to choose.
+type AskUserOptions struct {
+	Prompt  string      `json:"prompt"`
+	Options []AskOption `json:"options"`
+}
+
+// AskOption is one button: a label and an optional longer line.
+type AskOption struct {
+	Name   string `json:"name"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// askUserTool is the one function every call declares, built once.
+//
+// The name is internal/transcript's, because a call the model makes has to be the
+// call the projection of an answered offer reproduces; a schema that named a
+// different function would describe an offer the transcript never shows.
+//
+// The schema deliberately offers less than the log can hold. An option's id is
+// minted by whoever stores the offer, so the model names buttons and does not
+// number them. And there is no reply knob: whether a person's answer starts a
+// model turn is decided by who created the offer, which is stored on the entry
+// and is not something a model gets to ask for.
+var askUserTool = Tool{
+	Type: "function",
+	Function: ToolFunction{
+		Name: transcript.AskUser,
+		Description: "Ask the person one question with a set of buttons to answer it with. " +
+			"Use it when the conversation cannot go on without them choosing; " +
+			"ask one question at a time, and put anything they need in order to choose in the question.",
+		Parameters: schema{
+			Type:        "object",
+			Description: "the question and the buttons",
+			Properties: map[string]schema{
+				"prompt": {
+					Type:        "string",
+					Description: "the question, in the conversation's own words",
+				},
+				"options": {
+					Type:        "array",
+					Description: "the buttons, in the order to show them",
+					Items: &schema{
+						Type: "object",
+						Properties: map[string]schema{
+							"name": {
+								Type:        "string",
+								Description: "the button label: a few words, and what an answer of it says",
+							},
+							"detail": {
+								Type:        "string",
+								Description: "the longer line under the label, for what a person needs to know to choose it",
+							},
+						},
+						Required: []string{"name"},
+					},
+				},
+			},
+			Required: []string{"prompt", "options"},
+		},
+	},
+}
+
+// AskUserTool is the tools array every call declares: one entry, ask_user.
+func AskUserTool() Tool { return askUserTool }
+
+// AskUserCall returns the first of a reply's calls that names ask_user, and
+// whether there was one. A call naming anything else is not this application's
+// to interpret: there is one function in the tools array, and a model that
+// invented another needs its text kept rather than its call acted on.
+func AskUserCall(calls []transcript.ToolCall) (transcript.ToolCall, bool) {
+	for _, c := range calls {
+		if c.Function.Name == transcript.AskUser {
+			return c, true
+		}
+	}
+	return transcript.ToolCall{}, false
+}
+
+// ParseAskUser reads the arguments of an ask_user call.
+//
+// Text that is not JSON, JSON that is not an object of that shape, an object with
+// no prompt text and an object with no usable option are all refused, because a
+// question with no buttons is not an offer: there is nothing to answer, so there
+// is nothing to store. An
+// option with an empty label is dropped for the same reason — the label is what
+// an answer consists of — and a call whose every label is empty is the empty
+// options case by another route.
+//
+// A model that adds fields it was not told about (an id per option, a source) is
+// read past them: the wire is the model's, the log is ours.
+func ParseAskUser(call transcript.ToolCall) (AskUserOptions, error) {
+	if strings.TrimSpace(call.Function.Arguments) == "" {
+		return AskUserOptions{}, errors.New("ask_user carried no arguments")
+	}
+
+	// The options are decoded as raw values first so a field of the wrong type
+	// (a string where an array belongs) is refused here rather than becoming an
+	// empty offer further on.
+	var raw struct {
+		Prompt  *string          `json:"prompt"`
+		Options []map[string]any `json:"options"`
+	}
+	dec := json.NewDecoder(strings.NewReader(call.Function.Arguments))
+	dec.UseNumber()
+	if err := dec.Decode(&raw); err != nil {
+		return AskUserOptions{}, fmt.Errorf("ask_user arguments are not the shape declared: %w", err)
+	}
+	if raw.Prompt == nil {
+		return AskUserOptions{}, errors.New("ask_user arguments carry no prompt")
+	}
+
+	out := AskUserOptions{Prompt: strings.TrimSpace(*raw.Prompt)}
+	if out.Prompt == "" {
+		// An offer is a question with buttons. Buttons with no question are a
+		// dialog nobody can answer, so this is refused with the empty options
+		// rather than stored as an entry a front end has to render blank.
+		return AskUserOptions{}, errors.New("ask_user carried no prompt text")
+	}
+	for _, o := range raw.Options {
+		if o == nil {
+			continue
+		}
+		opt := AskOption{}
+		if name, ok := o["name"].(string); ok {
+			opt.Name = strings.TrimSpace(name)
+		}
+		if detail, ok := o["detail"].(string); ok {
+			opt.Detail = strings.TrimSpace(detail)
+		}
+		if opt.Name == "" {
+			continue
+		}
+		out.Options = append(out.Options, opt)
+	}
+	if len(raw.Options) == 0 {
+		return AskUserOptions{}, errors.New("ask_user offered no options")
+	}
+	if len(out.Options) == 0 {
+		return AskUserOptions{}, fmt.Errorf("ask_user offered %d options, none of them labelled", len(raw.Options))
+	}
+	return out, nil
+}
+
+// chatRequest is the POST body. A typed struct rather than a map, so
+// prompt_cache_key is a field a typo cannot produce and Stream is present at false
+// rather than absent — the router chooses its reading mode on that key.
+type chatRequest struct {
+	Model          string               `json:"model"`
+	Messages       []transcript.Message `json:"messages"`
+	Stream         bool                 `json:"stream"`
+	PromptCacheKey string               `json:"prompt_cache_key"`
+	Tools          []Tool               `json:"tools"`
+	ToolChoice     string               `json:"tool_choice"`
+}
+
+// chatResponse is what a completion arrives as. Content is a pointer because a
+// completion distinguishes "no text" (null, the usual for a tool call) from text
+// that is the empty string, and a caller reading one as the other would report a
+// turn that was not said.
+type chatResponse struct {
+	Choices []struct {
+		Index   int `json:"index"`
+		Message struct {
+			Role      string                `json:"role"`
+			Content   *string               `json:"content"`
+			ToolCalls []transcript.ToolCall `json:"tool_calls"`
+		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Usage struct {
+		PromptTokens int `json:"prompt_tokens"`
+	} `json:"usage"`
+}
+
+// modelsResponse is the body of GET {base_url}/models. Only the fields the budget
+// needs are read; an entry carries a great deal else about a model that a
+// conversation has no use for.
+type modelsResponse struct {
+	Data []modelEntry `json:"data"`
+}
+
+type modelEntry struct {
+	ID   string `json:"id"`
+	Meta struct {
+		NCtx int `json:"n_ctx"`
+	} `json:"meta"`
+}
+
+// UpstreamError is a call that did not produce a completion: a refusal, a
+// timeout, a body that is not a completion, a model the router cannot give a
+// length for. It is exported because a caller has to tell these apart from its own
+// mistakes — a 502 for the router and a 500 for itself are different pages.
+//
+// It wraps ErrUpstream, plus one of ErrContextOverflow, ErrUnknownModel or
+// ErrNoContextLength when the failure is one of those. Detail is what the router
+// said, with the API key taken out of it; it is meant to be shown.
+type UpstreamError struct {
+	// Op is the call that failed, as the path it went to.
+	Op string
+	// Model is the model the call was for, when the call named one.
+	Model string
+	// Status is the HTTP status the router answered with, 0 when it answered
+	// nothing at all.
+	Status int
+	// Detail is the router's own reason.
+	Detail string
+	// Kind is the specific failure this is beyond being an upstream failure:
+	// ErrContextOverflow, ErrUnknownModel, ErrNoContextLength, or nil for a plain
+	// refusal. Unwrap carries it, so errors.Is finds it either way.
+	Kind error
+	// Err is the transport failure, when there was one.
+	Err error
+}
+
+// IsContextOverflow reports the one refusal a caller can act on. It is a method
+// so that reading a reply does not have to know which field of the error carries
+// the sentinel.
+func (e *UpstreamError) IsContextOverflow() bool { return errors.Is(e.Kind, ErrContextOverflow) }
+
+func (e *UpstreamError) Error() string {
+	what := "model: " + e.Op
+	if e.Model != "" {
+		what += " for model " + e.Model
+	}
+	switch {
+	case e.Status == 0:
+		what += ": no answer from the router"
+	case e.Status >= 400:
+		what += fmt.Sprintf(": router answered %d", e.Status)
+	}
+	if e.Detail != "" {
+		what += ": " + e.Detail
+	}
+	return what
+}
+
+// Unwrap gives errors.Is the sentinels this failure counts as, so a caller asks
+// the question it cares about — errors.Is(err, model.ErrContextOverflow) — and
+// does not have to know which of the three the type carries.
+func (e *UpstreamError) Unwrap() []error {
+	out := make([]error, 0, 2)
+	if e.Err != nil {
+		out = append(out, e.Err)
+	}
+	if e.Kind != nil {
+		out = append(out, e.Kind)
+	}
+	if len(out) == 0 {
+		return []error{ErrUpstream}
+	}
+	return append(out, ErrUpstream)
+}

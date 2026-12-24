@@ -89,12 +89,58 @@ every turn and show up as unexplained slowness rather than as a bug.
 
 ## Models
 
-Default model comes from config; a conversation can override it. Today that is
-Qwen3.8-Flash-Next through local-router, which is a config value, not a dependency.
+`internal/model` is the whole of the router wiring: one OpenAI-compatible
+`POST {router.base_url}/chat/completions` per turn, non-streaming, preceded by one
+`GET {router.base_url}/models`. Base URL, default model, timeout and API key arrive from
+config and nowhere else — the address of the router a deployment talks to is not a fact the
+source gets to know. Default model comes from config; a conversation can override it with
+`meta.model`, which changes which model is called and whose `n_ctx` the turn is measured
+against. A failed turn names the model it was actually made for, in the log line and in the
+error, so a conversation on its own model is never reported against the deployment's default.
 
-Model calls go to local-router with the conversation id as the cache key, the same way agents
-already pin to a slot. These conversations keep their slot between turns and appear in the
-router's session and in-flight counts.
+- The request carries the conversation id as `prompt_cache_key`, the way agents already pin to a
+  slot: a conversation keeps its place in the router between turns and shows up in its session and
+  in-flight counts. The router answers with `X-Local-Router-Session-Source` saying what pinned the
+  session, and the first reply of each conversation has that logged — once per conversation, since
+  a key that pinned nothing means the whole prompt is repaid every turn and the second identical
+  line says so at twice the volume. A reply carrying no such header is logged too: the case that
+  needs saying is the one where the cache key did something the router ignored.
+- The context length is the router's, read from `meta.n_ctx` on the entry for the model about to be
+  called. An entry with no usable `n_ctx`, and a router that does not carry the model at all, are
+  refused at start naming the entry, and again on the call. `model.max_context_tokens` is a working
+  window and not an override: the smaller of the two decides, and a window wider than the model
+  holds is a mistake that is never reached. Doing anything with the window — compacting a
+  conversation that has outgrown it — is ticket `conversation-compaction-e421c72c`. Nothing here
+  estimates tokens or cuts a prompt; `transcript.Fit` is not in this ticket.
+- Every request declares one function tool, `ask_user` — `{prompt, options: [{name, detail?}]}` —
+  with `tool_choice: "auto"`, and declares no `reply` knob: a model able to answer a question has
+  no reason to ask one. A reply with `finish_reason: "tool_calls"` naming `ask_user` becomes a
+  `choice` entry with a minted `offer_id` and minted option ids, and the endpoint answers
+  `{"offer": ...}` instead of `{"entry": ...}`. The upstream call id is not stored:
+  `transcript.Project` pairs a call as `call_<offer_id>`, and a second id for one pair is a fact
+  that can only fall out of agreement with the first. Arguments that do not parse, `options` with
+  nothing in them, no prompt text, or a call naming some other function append an ordinary
+  `assistant` entry holding the raw content and arguments and log the conversation id: a model that
+  misfires is worth finding afterwards, not worth losing the turn over.
+- `usage.prompt_tokens` is stored on the conversation meta as `last_prompt_tokens`, replacing the
+  previous value, and returned with the turn. It is the only token count kept and it is the
+  router's number rather than an estimate of one.
+- A refusal whose wording can only mean a context length is `model.ErrContextOverflow`, and the
+  endpoint answers 502 with `context_overflow: true`. The recognition reads whole phrases —
+  llama.cpp's `server_context_full`, its "exceeds the available context size" sentence, the OpenAI
+  `context_length_exceeded` code — and never a bare `n_ctx`, `context_length` or "too many tokens":
+  a rate limit says the last of those, a parameter complaint can say the other two, and a false mark
+  would make `conversation-compaction-e421c72c` shorten a conversation that fitted. An unrecognised
+  refusal is an ordinary failure, which costs a retry and no history.
+  Any other 4xx, 5xx, timeout or cancelled caller is `model.ErrUpstream`, and the endpoint answers
+  502 naming the conversation and passing the router's own sentence through as `detail`. A failed
+  turn appends nothing: what the router did is a fact about the router, and the log is the
+  conversation's.
+- `router.api_key` is optional. Empty sends no `Authorization` header at all; set sends
+  `Bearer <key>` with every call to the router's API root, the model list included, since a router
+  that protects its completions often protects its list too. The key is cut out of anything the
+  router says back — including a router that quotes the key inside its own error message — before
+  that text reaches a response body or a log line.
 
 ## Storage, notifications, auth
 
@@ -111,8 +157,8 @@ search, retention, offline use.
 
 ## Status
 
-Hello-world HTTP server: `GET /`, `GET /health` — `ok` plus the data dir it opened and the
-default model — graceful shutdown on SIGINT and SIGTERM.
+HTTP server: `GET /` and `GET /health` — `ok` plus the data dir it opened and the default model —
+graceful shutdown on SIGINT and SIGTERM, and the conversation API under `/v1` described below.
 
 Config file: `-config <path>`, or `ORCMAN_CONFIG`, default `~/.config/orc.man/config.yaml`
 (`$XDG_CONFIG_HOME` respected). A file that does not exist is not an error, so the server starts
@@ -124,15 +170,35 @@ server:
   listen: 127.0.0.1:8090            # -listen, or ORCMAN_LISTEN
   data_dir: ./data                  # created 0700 on start
 router:
-  base_url: http://127.0.0.1:8000   # local-router
+  base_url: http://127.0.0.1:8000/v1  # local-router's OpenAI root, path included: the calls
+                                      # go to {base_url}/chat/completions and {base_url}/models
+  api_key: ""                         # sent as a bearer token when set; a router that does not ask wants it empty
 model:
   default: Qwen3.8-Flash-Next
-  system_prompt: ""
+  system_prompt: ""                 # the first message of every call when non-empty, no message at all when empty
+  timeout: 60s                      # one call, dial to last byte; written 90, 90s or 1m30s, and 0 means the default
+  max_context_tokens: 0             # working window; 0 leaves a conversation the router's whole n_ctx
 ```
 
 Precedence is flag, then environment, then file, then built-in default. One YAML document per
 file, and unknown keys are an error naming the key, so a typo cannot sit unnoticed in a model
-name. An empty value for a key leaves that key's default in place.
+name. An empty value for a key leaves that key's default in place — `timeout: 0` included, which is
+a duration that means nothing rather than one that means wait forever.
+
+`router.base_url`, `model.default` and `model.timeout` are what every call needs, so a wiring
+missing one is refused at start with an error naming the key to edit, before the data dir is made.
+What can be missing is worth stating plainly: no config file clears a built-in default, since an
+empty value leaves the default standing. A server started with no config at all therefore calls
+`DefaultRouterBaseURL` with `DefaultModel`, and the start-time refusal fires on an empty value that
+arrives some other way — a `config.Config` assembled in code, or a default changed to empty.
+Letting a file say "there is no router" means dropping those defaults, which changes what
+`devenv shell run` does, and is a decision about this loader rather than about the model wiring.
+
+A router that answers while carrying no usable `meta.n_ctx` for the default model is
+refused too, naming the model entry, because a typo in a model name otherwise surfaces as the first
+message somebody posts failing. A router that answers nothing at boot is not refused: that is a
+router still starting, or one not reachable from where the app started, and the same read happens
+again on every call, where the absence of an answer is a failed turn.
 
 `listen` defaults to loopback because there is no login yet; binding anywhere else starts anyway
 but logs one warning naming the missing auth and the ticket that fixes it,
@@ -158,21 +224,34 @@ taken as text: bytes that are not valid UTF-8 are refused, never rewritten into 
 `internal/server` is the JSON API over it, mounted at `/v1` on the mux `main.go` builds: `POST
 /v1/conversations` opens one (`title` defaults to `general`, owner `app`), `GET /v1/conversations`
 lists rows `{id, title, updated, last}` newest-touched first, `GET /v1/conversations/{id}` returns
-`{meta, entries}` in `seq` order, and `POST /v1/conversations/{id}/messages` appends a message —
-`author` set by the server to `app`, never taken from the body. Content is trimmed, non-empty, at
-most 32 KiB (413 names the limit) and stored raw: the front end escapes at render time, so an
-`<img src=x onerror=alert(1)>` round-trips byte-identical. Non-JSON, an oversized envelope and
-unknown fields are 400, unknown ids 404, and every `/v1` answer is `application/json` with errors
-all written by one `replyError` as `{"error": "..."}`. No model call yet: a posted message is
-stored and comes back; the assistant's turn is ticket `model-wiring-and-budget-c97e3b18`.
+`{meta, entries}` in `seq` order, and `POST /v1/conversations/{id}/messages` appends a message and
+replies to it — `author` set by the server to `app`, never taken from the body. Content is trimmed,
+non-empty, at most 32 KiB (413 names the limit) and stored raw: the front end escapes at render
+time, so an `<img src=x onerror=alert(1)>` round-trips byte-identical. The message and the reply
+arrive together — the projection of the log, one model call, then both entries appended, the user's
+first — so a conversation's log never holds a message the model was asked about without the answer
+that came back, and a failed call leaves the log exactly as it was. The reply is
+`{"entry": {...}, "last_prompt_tokens": n}` for an assistant turn and `{"offer": {...}, ...}` when
+the model called `ask_user`; the offer becomes the conversation's live offer.
+
+Non-JSON, an oversized envelope and unknown fields are 400, unknown ids 404, a router that refused
+is 502 naming the conversation and carrying the router's words as `detail` (plus
+`context_overflow: true` when that is what the refusal was), and every `/v1` answer is
+`application/json` with errors all written by one `replyError`. A request whose context is
+cancelled stops waiting and appends nothing.
 
 `internal/transcript` holds the projection half: `Project` over a `[]store.Entry` into the OpenAI
 message shape (`transcript.Message`, `transcript.ToolCall`) and the two tool-name constants,
 described under "Projection for the model". No I/O, no clock, no config, no package state. The
 shape was checked against the engine rather than assumed: a two-offer transcript built by `Project`
-went to `fwd1:8192/v1` as one real call and `Qwen3.8-Flash-Next` answered from what the tool
-results said, so `assistant.tool_calls` and `role: tool` on input need no second projection path.
-`Fit`, the budget cut over these messages, lands in this same package and must never split a pair.
+went to a running local-router as one real call and `Qwen3.8-Flash-Next` answered from what the
+tool results said, so `assistant.tool_calls` and `role: tool` on input need no second projection
+path. The address of the router that answered is nowhere in this file, and `./check.sh` is how that
+class of claim gets renewed.
+`Fit`, the budget cut over these messages, is not here: it is ticket `conversation-compaction-e421c72c`,
+it lands in this same package, and it must never split a pair. What this ticket did is put the
+numbers a cut would need where they can be read — the router's `n_ctx` and the router's
+`usage.prompt_tokens`.
 
 Open questions:
 
@@ -185,3 +264,5 @@ Open questions:
 
     devenv shell run      # start the server
     devenv shell check    # build, vet, gofmt, race tests
+    go test ./...         # offline: every model test runs against a fake upstream in the process
+    ./check.sh            # the real-router check; needs ORCMAN_CHECK_BASE_URL, header of the script explains it

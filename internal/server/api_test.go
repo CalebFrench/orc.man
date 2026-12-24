@@ -77,7 +77,10 @@ func TestListRowsAreNewestTouchedFirstAndCarryTheLastText(t *testing.T) {
 	second := ts.mustCreate(map[string]any{"title": "second"})
 
 	// Touching the older one moves it to the top: the list is ordered by
-	// updated, not by created.
+	// updated, not by created. What a row shows as last is the newest entry of the
+	// log, which after one turn is the assistant's reply and not the message that
+	// asked for it.
+	ts.Upstream.CannedReply = "still here, said the model"
 	ts.mustPost(first.ID, "still here")
 
 	rows := listRows(t, ts)
@@ -88,8 +91,8 @@ func TestListRowsAreNewestTouchedFirstAndCarryTheLastText(t *testing.T) {
 		t.Errorf("order = [%s %s], want [%s %s] — the touched conversation goes first",
 			rows[0].ID, rows[1].ID, first.ID, second.ID)
 	}
-	if rows[0].Last != "still here" {
-		t.Errorf("last = %q, want the newest entry's text", rows[0].Last)
+	if rows[0].Last != "still here, said the model" {
+		t.Errorf("last = %q, want the newest entry's text, which is the reply", rows[0].Last)
 	}
 	if rows[1].Last != "" {
 		t.Errorf("a conversation with no entries has last %q, want empty", rows[1].Last)
@@ -115,7 +118,10 @@ func TestGetConversationReturnsMetaAndEveryEntry(t *testing.T) {
 	ts := newTestServer(t)
 	conv := open(t, ts)
 	want := []string{"one", "two", "three"}
-	for _, c := range want {
+	for i, c := range want {
+		// Every turn is the person's entry and the model's, so the log grows by two
+		// per post and the odd entries are the replies.
+		ts.Upstream.CannedReply = fmt.Sprintf("reply %d", i)
 		ts.mustPost(conv.ID, c)
 	}
 
@@ -123,20 +129,26 @@ func TestGetConversationReturnsMetaAndEveryEntry(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET = %d %s, want 200", rec.Code, rec.Body)
 	}
-	var tr transcript
+	var tr transcriptBody
 	mustDecode(t, rec, &tr)
 	if tr.Meta.ID != conv.ID || tr.Meta.Title != DefaultTitle {
 		t.Errorf("meta = %+v, want the conversation's own", tr.Meta)
 	}
-	if len(tr.Entries) != len(want) {
-		t.Fatalf("entries = %d, want %d", len(tr.Entries), len(want))
+	if len(tr.Entries) != 2*len(want) {
+		t.Fatalf("entries = %d, want %d: a turn is the message and the reply", len(tr.Entries), 2*len(want))
 	}
 	for i, e := range tr.Entries {
 		if e.Seq != int64(i) {
 			t.Errorf("entry %d has seq %d: entries come back in seq order", i, e.Seq)
 		}
-		if e.Content != want[i] {
-			t.Errorf("entry %d content = %q, want %q", i, e.Content, want[i])
+		if want[i/2] != "" && i%2 == 0 {
+			if e.Role != store.RoleUser || e.Content != want[i/2] {
+				t.Errorf("entry %d = %s %q, want the user turn %q", i, e.Role, e.Content, want[i/2])
+			}
+			continue
+		}
+		if e.Role != store.RoleAssistant || e.Content != fmt.Sprintf("reply %d", i/2) {
+			t.Errorf("entry %d = %s %q, want the assistant's reply", i, e.Role, e.Content)
 		}
 	}
 
@@ -164,31 +176,58 @@ func TestGetFreshConversationHasEmptyEntries(t *testing.T) {
 	}
 }
 
-func TestPostMessageStoresAndReturnsTheEntry(t *testing.T) {
+// A posted message is a turn: the person's entry and the model's land in the log,
+// in that order, and what the endpoint answers with is the entry it added on the
+// model's side — with what the call measured beside it. The trimming, the author
+// and the envelope belong to the stored message all the same, so they are asserted
+// on the log rather than on a response that no longer carries it.
+func TestPostMessageStoresBothTurnsAndReturnsTheReply(t *testing.T) {
 	ts := newTestServer(t)
 	conv := open(t, ts)
+	ts.Upstream.CannedReply = "hello to you"
 
-	e := ts.mustPost(conv.ID, "  hello there \n")
-	if e.Seq != 0 {
-		t.Errorf("first entry has seq %d, want 0", e.Seq)
+	out := ts.mustPost(conv.ID, "  hello there \n")
+	if out.Entry == nil {
+		t.Fatalf("reply %v has no entry", out)
 	}
-	if e.Role != store.RoleUser {
-		t.Errorf("role = %q, want %q", e.Role, store.RoleUser)
+	if out.Offer != nil {
+		t.Fatalf("reply %v answers with an offer, want an entry", out)
+	}
+	e := *out.Entry
+	if e.Seq != 1 {
+		t.Errorf("the reply has seq %d, want 1: the message it answers went in first", e.Seq)
+	}
+	if e.Role != store.RoleAssistant {
+		t.Errorf("role = %q, want %q", e.Role, store.RoleAssistant)
 	}
 	if e.Author != store.AuthorApp {
 		t.Errorf("author = %q, want %q set by the server", e.Author, store.AuthorApp)
 	}
-	// Trimmed of leading and trailing whitespace, nothing else touched.
-	if e.Content != "hello there" {
-		t.Errorf("content = %q, want the trimmed text", e.Content)
+	if e.Content != "hello to you" {
+		t.Errorf("content = %q, want what the model said", e.Content)
 	}
 	if e.ID == "" || e.TS.IsZero() {
 		t.Errorf("entry %v has no id or timestamp", e)
 	}
+	if out.LastPromptTokens != testPromptTokens {
+		t.Errorf("last_prompt_tokens = %d, want the %d the router reported", out.LastPromptTokens, testPromptTokens)
+	}
 
-	again := ts.mustPost(conv.ID, "second")
-	if again.Seq != 1 {
-		t.Errorf("second entry has seq %d, want 1", again.Seq)
+	entries := ts.entries(conv.ID)
+	if len(entries) != 2 {
+		t.Fatalf("the log holds %d entries, want the message and the reply", len(entries))
+	}
+	// Trimmed of leading and trailing whitespace, nothing else touched.
+	if entries[0].Role != store.RoleUser || entries[0].Content != "hello there" {
+		t.Errorf("entry 0 = %s %q, want the trimmed message", entries[0].Role, entries[0].Content)
+	}
+	if entries[0].Author != store.AuthorApp {
+		t.Errorf("the message's author = %q, want %q", entries[0].Author, store.AuthorApp)
+	}
+
+	again := ts.mustPostEntry(conv.ID, "second")
+	if again.Seq != 3 {
+		t.Errorf("the second reply has seq %d, want 3", again.Seq)
 	}
 }
 
@@ -265,33 +304,39 @@ func TestContentSizeLimit(t *testing.T) {
 	assertError(t, rec, http.StatusRequestEntityTooLarge, "32 KiB content limit")
 }
 
-// Content is stored raw. The server escapes nothing; the front end escapes at
-// render time. The round trip comes back byte-identical — in the decoded value
-// and, because the encoder is told not to escape HTML, in the response bytes.
+// Content is stored raw and answered raw. The server escapes nothing on the way
+// in, and the reply it hands back is the upstream's text carried through the same
+// way; the front end escapes at render time. Both halves of the round trip are
+// checked byte-identically, in the decoded value and in the response bytes,
+// because the encoder is told not to escape HTML and a change to that default
+// would otherwise pass every decoded assertion.
 func TestHTMLContentRoundTripsByteIdentical(t *testing.T) {
 	ts := newTestServer(t)
 	conv := open(t, ts)
 	dirty := `<img src=x onerror=alert(1)>`
+	// The fake answers with the same text, so the reply the endpoint writes is
+	// dirty text on its way out as well as the message on its way in.
+	ts.Upstream.CannedReply = dirty
 
 	rec := ts.request(http.MethodPost, "/v1/conversations/"+conv.ID+"/messages",
 		map[string]string{"content": dirty})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("POST = %d %s, want 201", rec.Code, rec.Body)
 	}
-	var posted store.Entry
-	mustDecode(t, rec, &posted)
-	if posted.Content != dirty {
-		t.Errorf("content = %q, want it back byte-identical", posted.Content)
+	var out messageReply
+	mustDecode(t, rec, &out)
+	if out.Entry == nil || out.Entry.Content != dirty {
+		t.Errorf("reply = %+v, want the dirty text back byte-identical", out.Entry)
 	}
 	if body := rec.Body.String(); !strings.Contains(body, dirty) {
 		t.Errorf("response %s re-escaped the content instead of carrying it raw", body)
 	}
 
 	rec = ts.request(http.MethodGet, "/v1/conversations/"+conv.ID, nil)
-	var tr transcript
+	var tr transcriptBody
 	mustDecode(t, rec, &tr)
-	if len(tr.Entries) != 1 || tr.Entries[0].Content != dirty {
-		t.Fatalf("transcript = %+v, want the one raw entry", tr.Entries)
+	if len(tr.Entries) != 2 || tr.Entries[0].Content != dirty || tr.Entries[1].Content != dirty {
+		t.Fatalf("transcript = %+v, want both turns holding the raw entry", tr.Entries)
 	}
 	if body := rec.Body.String(); !strings.Contains(body, dirty) {
 		t.Errorf("transcript %s re-escaped the content", body)
@@ -375,16 +420,19 @@ func TestConcurrentPostsEachGetADistinctSeq(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
+			contents[i] = fmt.Sprintf("m-%02d", i)
 			rec := ts.request(http.MethodPost, "/v1/conversations/"+conv.ID+"/messages",
 				map[string]string{"content": fmt.Sprintf("m-%02d", i)})
 			codes[i] = rec.Code
-			var e store.Entry
 			if rec.Code == http.StatusCreated {
-				if err := json.Unmarshal(rec.Body.Bytes(), &e); err != nil {
-					codes[i] = -1 // body was not the entry it promised
+				var out messageReply
+				if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+					codes[i] = -1 // body was not the reply it promised
 					return
 				}
-				contents[i] = e.Content
+				if out.Entry == nil {
+					codes[i] = -2 // a turn with no entry in it
+				}
 			}
 		}(i)
 	}
@@ -397,10 +445,10 @@ func TestConcurrentPostsEachGetADistinctSeq(t *testing.T) {
 	}
 
 	rec := ts.request(http.MethodGet, "/v1/conversations/"+conv.ID, nil)
-	var tr transcript
+	var tr transcriptBody
 	mustDecode(t, rec, &tr)
-	if len(tr.Entries) != n {
-		t.Fatalf("re-read has %d entries, want all %d", len(tr.Entries), n)
+	if len(tr.Entries) != 2*n {
+		t.Fatalf("re-read has %d entries, want %d: every post is a message and a reply", len(tr.Entries), 2*n)
 	}
 	seen := map[int64]bool{}
 	texts := map[string]bool{}
