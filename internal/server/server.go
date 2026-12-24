@@ -14,12 +14,21 @@
 // Warn — a log — and never into a response; the response names the conversation
 // id, which is what a person can act on.
 //
-// One posted message is one turn: the person's words, the model's answer, and
+// One posted message is one turn: the sender's words, the model's answer, and
 // what the call measured. handlePostMessage is the whole of it, and it is the one
 // place in this package that calls a model — see the note on turn there.
+//
+// The /v1/conversations/* surface is the person's and stays unauthenticated
+// until single-user-login-e5a40d7f lands. The /v1/sources/* surface belongs to
+// sources and demands Authorization: Bearer <token> — an internal/authz token —
+// on every request; missing, unknown and revoked tokens all get the same 401,
+// byte for byte, so the API never says which one it was. A source create owns
+// what it creates (meta.owner is token:<name>) and may append only to its own
+// conversations: another token's, or app's, are 403.
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +39,7 @@ import (
 	"strings"
 	"time"
 
+	"orc.man/internal/authz"
 	"orc.man/internal/model"
 	"orc.man/internal/store"
 	"orc.man/internal/transcript"
@@ -75,6 +85,12 @@ type Server struct {
 	// with — see handlePostMessage.
 	Model *model.Client
 
+	// Tokens is the table that authenticates /v1/sources/*. nil means no data
+	// dir was wired to a token table, which is indistinguishable from a table
+	// with no tokens: every source request gets the same 401 the table itself
+	// would hand out. Set it after New and before use, the way Warn is set.
+	Tokens *authz.Tokens
+
 	// Warn receives one line per failure a person is told about in general
 	// terms only — the store's detail, which may quote a path, is for the log.
 	// Defaults to log.Printf; set it (tests, or a caller with its own logger)
@@ -114,6 +130,10 @@ func (s *Server) Register(mux *http.ServeMux) {
 		{http.MethodGet, "/v1/conversations", s.handleList},
 		{http.MethodGet, "/v1/conversations/{id}", s.handleGet},
 		{http.MethodPost, "/v1/conversations/{id}/messages", s.handlePostMessage},
+		// The source half: the same two writes a person can make, behind a
+		// bearer token, with the token's subject as owner and author.
+		{http.MethodPost, "/v1/sources/conversations", s.requireToken(s.handleSourceCreate)},
+		{http.MethodPost, "/v1/sources/conversations/{id}/messages", s.requireToken(s.handleSourceMessage)},
 	}
 	for _, rt := range routes {
 		mux.HandleFunc(rt.method+" "+rt.path, rt.handler)
@@ -211,11 +231,93 @@ func matchShape(pattern, got []string) bool {
 	return true
 }
 
-// handleCreate opens a conversation. The owner is app and the body cannot say
-// otherwise: DisallowUnknownFields refuses an "owner" field rather than ignore
-// it, which is the same rule that keeps a message POST from accepting an
-// author.
+// unauthorizedMessage is every 401 this API gives, and the only wording any
+// of them can have: missing, unknown and revoked tokens get byte-identical
+// bodies, so the API never says which one it was. What a client may be told —
+// that a bearer token is wanted — is the same in all three cases anyway.
+const unauthorizedMessage = "unauthorized: a bearer token is required"
+
+// requireToken wraps a source handler with bearer authentication. A request
+// that does not carry a token internal/authz recognises gets the 401 and its
+// handler never runs; one that does carries its subject — "token:<name>" — on
+// the context for the handler to set as owner and author.
+//
+// The failure is not warned about: an unauthenticated poke is client noise,
+// not a server problem, and a request flooded with wrong tokens must not
+// become a flooded log. What is warned about is a token store that cannot be
+// read, and that line names the file, never the token.
+func (s *Server) requireToken(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		subject, ok := s.authenticate(r)
+		if !ok {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			s.replyError(w, http.StatusUnauthorized, unauthorizedMessage)
+			return
+		}
+		next(w, r.WithContext(context.WithValue(r.Context(), subjectKey{}, subject)))
+	}
+}
+
+// authenticate extracts the bearer token from Authorization and returns the
+// subject it authenticates as. Anything that is not a Bearer scheme with a
+// token after it, any token the table does not accept, and a table that is
+// missing or unreadable all answer ("", false) — the caller's single 401.
+func (s *Server) authenticate(r *http.Request) (string, bool) {
+	scheme, presented, found := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " ")
+	if !found || !strings.EqualFold(scheme, "Bearer") {
+		return "", false
+	}
+	presented = strings.TrimSpace(presented)
+	if presented == "" || s.Tokens == nil {
+		return "", false
+	}
+	subject, err := s.Tokens.Verify(presented)
+	if err != nil {
+		// The presenter is not the one at fault, but nobody else can answer
+		// for what the file says either: no subject, and the file in the log.
+		s.warnf("verify source token: %v", err)
+		return "", false
+	}
+	if subject == "" {
+		return "", false
+	}
+	return subject, true
+}
+
+// subjectKey is the context key for the authenticated source's subject. A
+// dedicated empty struct so no other package's value can collide with it.
+type subjectKey struct{}
+
+// sourceSubject is the subject requireToken put on the request. It returns ""
+// for a request that never went through the middleware, and authz.MayWrite
+// refuses an empty subject, so a handler wired without authentication fails
+// closed rather than writing as everybody.
+func sourceSubject(r *http.Request) string {
+	subject, _ := r.Context().Value(subjectKey{}).(string)
+	return subject
+}
+
+// handleCreate opens a conversation for the person. The owner is app and the
+// body cannot say otherwise: DisallowUnknownFields refuses an "owner" field
+// rather than ignore it, which is the same rule that keeps a message POST from
+// accepting an author.
 func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
+	s.createConversation(w, r, store.AuthorApp)
+}
+
+// handleSourceCreate opens a conversation owned by the authenticated source:
+// meta.owner is its subject, token:<name>, which is what gates its later
+// appends and no other token's. The body is the same envelope as the person's
+// create, and the same rule holds — owner and author are the server's to set.
+func (s *Server) handleSourceCreate(w http.ResponseWriter, r *http.Request) {
+	s.createConversation(w, r, sourceSubject(r))
+}
+
+// createConversation is POST /v1/conversations and POST
+// /v1/sources/conversations as one code path: the owner is passed in, never
+// parsed, so neither body can put an owner on the record the server did not
+// set.
+func (s *Server) createConversation(w http.ResponseWriter, r *http.Request, owner string) {
 	var body struct {
 		Title string `json:"title"`
 		Model string `json:"model"`
@@ -232,7 +334,7 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	m, err := s.Store.Create(store.NewConversation{
 		Title: title,
 		Model: strings.TrimSpace(body.Model),
-		Owner: store.AuthorApp,
+		Owner: owner,
 	})
 	if err != nil {
 		s.replyStoreError(w, "create conversation", "", err)
@@ -342,11 +444,13 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	s.replyJSON(w, http.StatusOK, transcriptBody{Meta: meta, Entries: entries})
 }
 
-// handlePostMessage takes one message and answers it: the person's turn and the
-// model's turn land together, and the response is what was added.
+// handlePostMessage takes the person's message and answers it: the person's turn
+// and the model's turn land together, and the response is what was added. It is
+// one line: the work is postMessage, shared with the source endpoint so both
+// surfaces answer a turn the same way and differ only in who authored it.
 //
-// Author is app and role is user, both set here; the body carries content and
-// nothing else, because DisallowUnknownFields refuses an author the server would
+// Author is app and role is user, both set by the server; the body carries content
+// and nothing else, because DisallowUnknownFields refuses an author the server would
 // then be lying about. The content is stored raw and comes back raw — no HTML
 // escaping here, escaping is what the front end does at render time.
 //
@@ -382,6 +486,38 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 // call_<offer_id> for the round-trip an answered offer becomes, and that is the
 // only id a transcript of it needs. See appendTurn.
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
+	s.postMessage(w, r, store.AuthorApp)
+}
+
+// handleSourceMessage appends a source's message, and ownership is decided
+// before the body is read: a conversation the presented token does not own —
+// another token's, or the person's — is 403 whatever the body claims, and a
+// conversation that does not exist is 404 whatever the token. What lands is
+// the shape the person's posts get, with author set to the token's subject and
+// never to anything the body brought.
+func (s *Server) handleSourceMessage(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	meta, err := s.Store.GetMeta(id)
+	if err != nil {
+		s.replyStoreError(w, "read conversation", id, err)
+		return
+	}
+	subject := sourceSubject(r)
+	if !authz.MayWrite(subject, meta.Owner) {
+		// One message for another token's conversation and for app's: which
+		// kind it is tells a source nothing it may act on, and naming the
+		// owner would name another source's token to it.
+		s.replyError(w, http.StatusForbidden,
+			fmt.Sprintf("conversation %s belongs to another owner", id))
+		return
+	}
+	s.postMessage(w, r, subject)
+}
+
+// postMessage is the shared append behind both message endpoints: the author
+// comes from the handler that authenticated the request, and the body
+// contributes content and nothing else.
+func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, author string) {
 	id := r.PathValue("id")
 
 	var body struct {
@@ -410,7 +546,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.Model == nil {
-		// Not the person's problem and not the router's: this server was built without
+		// Not the poster's problem and not the router's: this server was built without
 		// the thing that answers, which is a wiring mistake someone made.
 		s.warnf("post message to conversation %s: no model client is configured, so nothing can answer", id)
 		s.replyError(w, http.StatusInternalServerError, "post message: this server has no model configured")
@@ -456,7 +592,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := s.Store.Append(id, store.Entry{
 		Role:    store.RoleUser,
-		Author:  store.AuthorApp,
+		Author:  author,
 		Content: content,
 	}); err != nil {
 		s.replyStoreError(w, "post message to conversation", id, err)

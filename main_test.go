@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"orc.man/internal/authz"
 	"orc.man/internal/config"
 )
 
@@ -852,7 +853,7 @@ func newMuxWithModel(t *testing.T, cfg config.Config, dataDir string) *http.Serv
 	if err != nil {
 		t.Fatalf("modelClient for %+v: %v", cfg, err)
 	}
-	return newMux(cfg, dataDir, mc)
+	return newMux(cfg, dataDir, mc, authz.NewTokens(dataDir))
 }
 
 // A server that could not bind still gives the lock back: the next one must not
