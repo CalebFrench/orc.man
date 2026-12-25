@@ -3,9 +3,11 @@ package server
 // Tests for /v1/sources/*: the bearer-token boundary, and the ownership rule
 // behind it. The promise under test is the ticket's — a missing, unknown or
 // revoked token gets byte-identical 401s so the API never says which, a token
-// create owns what it made, appending crosses no other owner, and the person's
-// own /v1/conversations/* stays unauthenticated because login is
-// single-user-login-e5a40d7f's job, not this one's.
+// create owns what it made, appending crosses no other owner — and the two
+// surfaces stay each to itself: /v1/conversations/* takes no source token, and
+// /v1/sources/* never consults a login session (single-user-login-e5a40d7f).
+// The test servers here run without a password, the loopback-and-no-login
+// state the server allows on its own.
 
 import (
 	"crypto/sha256"
@@ -189,8 +191,9 @@ func TestSourceBodiesRefuseFieldsTheServerOwns(t *testing.T) {
 	}
 }
 
-// Ownership gates sources, not the person: until single-user-login-e5a40d7f
-// lands, /v1/conversations/* answers with no Authorization header at all, and
+// Ownership gates sources, not the person: with no password configured — the
+// state this server is in, and the one the login leaves loopback open for —
+// /v1/conversations/* answers with no Authorization header and no cookie, and
 // a conversation made there stays owned by app.
 func TestPersonEndpointsStayUnauthenticated(t *testing.T) {
 	ts := newTestServer(t)

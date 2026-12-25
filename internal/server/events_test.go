@@ -61,8 +61,9 @@ func (ts *testServer) mustSourceEvent(token string, body any) eventReply {
 }
 
 // answer presses a button on one of the conversation's offers. The person's own
-// surface takes no token (single-user-login-e5a40d7f), so this is the call a front end
-// makes.
+// surface takes no source token — its identity is the login session cookie when
+// a password is configured (single-user-login-e5a40d7f), so this is the call a
+// front end makes.
 func (ts *testServer) answer(convID string, body any) *httptest.ResponseRecorder {
 	ts.t.Helper()
 	return ts.request(http.MethodPost, "/v1/conversations/"+convID+"/answers", body)
@@ -108,8 +109,9 @@ func TestSourceEventRequiresASourceToken(t *testing.T) {
 	// The body is a good event throughout: the boundary is decided before any of it is
 	// read, so a caller who is not a source cannot probe the protocol's shape, or which
 	// session keys are in use. Every token here is a source's — the person's own surface
-	// is /v1/conversations/*, which takes no token until single-user-login-e5a40d7f — and
-	// every rejection is the same 401 the rest of /v1/sources/* gives.
+	// is /v1/conversations/*, which takes no source token, cookie or not
+	// (single-user-login-e5a40d7f) — and every rejection is the same 401 the rest of
+	// /v1/sources/* gives.
 	for _, header := range []string{
 		"",
 		bearer("orcsk_" + strings.Repeat("A", 32)),

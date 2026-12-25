@@ -30,8 +30,10 @@ notification needs; the model gets an ordinary transcript.
   and `POST /v1/sources/conversations/{id}/messages`. Missing, unknown and revoked tokens get one
   byte-identical 401, so the API never says which; the comparison is constant-time over the
   SHA-256 of the presented token, and a token's last-used stamp is rewritten at most once a
-  minute. The person's own `/v1/conversations/*` stays unauthenticated until
-  `single-user-login-e5a40d7f`.
+  minute. The person's own surface — `/v1/conversations/*`, `/v1/offers/*`, and the page —
+  belongs to the login (see "Storage, notifications, auth"); `/v1/sources/*` stays token-only
+  and never consults a session, because a source has no browser and no cookie, and the login
+  must not be able to lock one out.
 - The token owns the conversations it creates: a source create sets `meta.owner` to
   `token:<name>`, entries it writes carry that same author, and appending requires owning the
   conversation — another token's, or the person's, is 403. An `author` in a request body is an
@@ -369,6 +371,31 @@ handoff, and the cut-over that writes what comes after it. `internal/server` dec
 - Web Push delivers offers. It needs VAPID keys and a secure context: HTTPS, or localhost during
   development.
 - One user. The app has its own login; sources use bearer tokens.
+- **The login.** `orc.man passwd` reads a password and prints its bcrypt hash, and the config
+  takes that hash as `auth.password_hash` — or as `auth.password_hash_file`, naming a file that
+  holds it, for a deployment keeping secrets out of the config file itself. A clear
+  `auth.password` key is refused whatever follows the colon, including nothing at all: a hash is
+  the only value that loads, and the refusal names the keys and the tool. `GET /login` serves
+  the form from the same embed as the app; `POST /login` checks the typed password against the
+  hash with bcrypt's constant-time comparison and, for the right one, sets the
+  `orcman_session` cookie — `HttpOnly`, `SameSite=Strict`, `Path=/`, `Max-Age` thirty days, and
+  `Secure` whenever the request arrived over TLS: directly, or according to the proxy when
+  `server.trust_proxy_headers` is true. The session itself lands in `data_dir/sessions.json`
+  (mode 0600): one entry per browser holding only the SHA-256 hash of that browser's session id
+  beside its expiry, so a restart signs nobody out, `POST /logout` clears the asking browser's
+  cookie and drops only its entry, and the other devices never hear about it.
+- A wrong password is a 403 that creates no session and says one sentence — the same whether a
+  user "exists" or not, since there is one user and login is off without a hash; five failures a
+  minute from one address and the endpoint answers a plain 429 before looking at the password
+  again. The window is in memory only: a restart clears it, which is the right way round.
+  Behind a trusted proxy the address counted is the first `X-Forwarded-For` (or `Forwarded`
+  `for`), because RemoteAddr is then the proxy; untrusted, it is RemoteAddr and forged headers
+  change nothing.
+- State-changing `/v1` calls additionally require `X-Requested-With: fetch`, which `web/app.js`
+  sends on every request. A cross-site page can do neither half: an HTML form cannot set that
+  header — no browser will send it as a CORS safelist value — and will not carry a
+  SameSite=Strict cookie there either. The two guards are deliberately redundant: a refusal that
+  needs both the browser and the header to be lying is worth the one extra header.
 
 ## Not in this version
 
@@ -380,7 +407,9 @@ carried on to — see "Compaction".
 
 HTTP server: `GET /` — the chat app, embedded from `web/` at build, its manifest and its service
 worker beside it (see "Chatting in a browser") — and `GET /health` — `ok` plus the data dir it
-opened and the default model — graceful
+opened, the default model, the scheme the request arrived on and whether proxy trust is on
+(`ok data_dir=./data model=… scheme=http proxy_trust=false`, and it answers without a login,
+beside `/login`, so the line is readable before anyone has a session) — graceful
 shutdown on SIGINT and SIGTERM, and the conversation API under `/v1` described below. A request
 path carrying `.` or `..` segments is 404 before routing rather than cleaned into another path and
 redirected there: the static handler serves what the build embedded, under exactly the names the
@@ -395,6 +424,10 @@ read by this app.
 server:
   listen: 127.0.0.1:8090            # -listen, or ORCMAN_LISTEN
   data_dir: ./data                  # created 0700 on start
+  trust_proxy_headers: false        # read Forwarded / X-Forwarded-Proto only behind a reverse proxy
+auth:                               # one login, as a bcrypt hash — `orc.man passwd` prints it;
+  password_hash: ""                 # a value here, or the file named below, or no login at all —
+  password_hash_file: ""            # and no login is a loopback-only state (see below)
 router:
   base_url: http://127.0.0.1:8000/v1  # local-router's OpenAI root, path included: the calls
                                       # go to {base_url}/chat/completions and {base_url}/models
@@ -434,9 +467,17 @@ message somebody posts failing. A router that answers nothing at boot is not ref
 router still starting, or one not reachable from where the app started, and the same read happens
 again on every call, where the absence of an answer is a failed turn.
 
-`listen` defaults to loopback because there is no login yet; binding anywhere else starts anyway
-but logs one warning naming the missing auth and the ticket that fixes it,
-`single-user-login-e5a40d7f`.
+`listen` defaults to loopback. A server others can reach does not start without a password:
+binding beyond loopback — or setting `server.trust_proxy_headers: true`, which means a reverse
+proxy forwards the public to it, so the bind address is no longer the test — is refused at start,
+and the refusal names `auth.password_hash`, `auth.password_hash_file` and `orc.man passwd`. This
+replaces the no-login warning this ticket used to log on such a start; a loopback start with no
+password still just starts, because that is one user at their own machine.
+
+`server.trust_proxy_headers` decides whether `Forwarded` and `X-Forwarded-Proto` are read at all:
+for the cookie's `Secure` flag, for the scheme `/health` reports, and for which address the login
+throttle counts. False is the safe answer and the default: a client cannot claim `https` to a
+plain-http listener and be handed a cookie it would then only send to a real one.
 
 `data_dir` is created 0700 and holds `orc.man.lock`, removed on clean exit, so a second server on
 the same data dir refuses to start and reports the pid in the lock instead of working on the same
@@ -521,7 +562,8 @@ Open questions:
     devenv shell run        # or go run . — listens on 127.0.0.1:8090 by default
 
 and open **http://localhost:8090/**. The app — `web/index.html`, `web/app.css`, `web/app.js` (a
-plain ES module), `web/manifest.webmanifest`, `web/sw.js`, `web/icon.svg` — is embedded into the
+plain ES module), `web/login.html`, `web/manifest.webmanifest`, `web/sw.js`, `web/icon.svg` — is
+embedded into the
 binary with `go:embed` and served by `internal/server`: vanilla HTML, CSS and JavaScript, no
 framework, no build step, no npm, no CDN, and no files or network the binary needs beside itself
 (a test runs the shipped binary from a directory holding nothing at all to keep that true). `GET /`
@@ -560,11 +602,15 @@ non-localhost secure origin, which is `deploy-on-vps-e7121242`; localhost is alr
 context, so the manifest, the worker and the install prompt are all checkable today at
 `http://localhost:8090`.
 
-The app talks to the plain `/v1` endpoints and holds no secret, which is sound while the default
-listen address is loopback and is `single-user-login-e5a40d7f`'s to front with an identity when it
-stops being. To try it from a phone, bind past loopback — `-listen 0.0.0.0:8090` or the machine's
-address — and browse to that address; until the login ticket lands, whoever can reach it can post
-as you, which is the warning the server logs on such a start. (Plain http to a LAN address is not
+The app talks to the plain `/v1` endpoints and holds no secret; the person's identity rides the
+`orcman_session` cookie a login set (see "Storage, notifications, auth"), and every call the
+page makes carries `X-Requested-With: fetch`, which is what a cross-site page cannot forge along
+with a SameSite=Strict cookie it will not send there either. With a password configured the whole
+site sits behind the session check: `/` without one is a redirect to `/login` — the form, served
+from the same embed — `/v1` without one is a JSON 401, and only `/health` and `/login` answer
+open. To try it from a phone, bind past loopback — `-listen 0.0.0.0:8090` or the machine's
+address — and browse to that address; such a start now requires the password, which is the
+point. (Plain http to a LAN address is not
 a secure context: the page works there, but its worker registration fails, and installing wants
 the HTTPS that `deploy-on-vps-e7121242` brings.)
 
@@ -601,10 +647,10 @@ image; then it links the binary with `CGO_ENABLED=0 -trimpath -buildvcs=false -l
 The second is `FROM scratch` and holds four paths: `/orc.man`, the CA bundle (outbound calls may
 be https, and a certificate the image cannot verify is a failed delivery), `/etc/orc.man/config.yaml`
 and an empty `/data`. Nothing else: no shell, no package manager, no toolchain. Measured on
-linux/amd64 with the Go version `go.mod` pins: the stripped static binary is 8,286,368 bytes — a
+linux/amd64 with the Go version `go.mod` pins: the stripped static binary is 8,470,688 bytes — a
 test rebuilds it with the Dockerfile's own build line and holds this sentence near the result — and
 the builder's CA bundle and the shipped config add a little under 0.2 MiB between them, so the
-final stage is about 8.0 MiB uncompressed and nearer 3.3 MiB once gzipped. docker is not installed
+final stage is about 8.1 MiB uncompressed and nearer 3.4 MiB once gzipped. docker is not installed
 where the gate runs, so those are measured files rather than a `docker image ls` line: the first
 number is the files plus their tar headers, the second an idea of what a registry reports for a
 layer. Replace both with the docker line the first time you have one.
@@ -628,8 +674,11 @@ way it overrides everything below it. A run with no config file anywhere still s
 still writes to the volume: the built-in defaults are `./data`, which with `/` as the working
 directory is `/data` again, and `127.0.0.1:8090`, which the published port then cannot reach —
 so a container with no config of its own answers its health check and nothing else. Name a
-config, or set `ORCMAN_LISTEN=0.0.0.0:8090`. `0.0.0.0` is why the server logs its no-login warning on every
-start: publish to loopback, as above, and put the reverse proxy in front. `router.base_url` stays
+config, or set `ORCMAN_LISTEN=0.0.0.0:8090`. `0.0.0.0` wants a password rather than a warning — a
+reachable server with no hash is refused at start — so either publish to loopback, as above, and
+put the reverse proxy in front (then set `server.trust_proxy_headers: true`, so cookies and
+`/health` believe the proxy about https), or publish `0.0.0.0:8090` with `auth.password_hash`
+configured. `router.base_url` stays
 at `http://127.0.0.1:8000`, and inside a container that is the container itself — point it at
 wherever local-router actually lives before a model call is expected to work.
 
@@ -660,6 +709,8 @@ merge check runs in. The two share nothing, which is why they are two files.
 ## Commands
 
     devenv shell run      # start the server — then point a browser at http://127.0.0.1:8090/
+    orc.man passwd        # reads a password, prints its bcrypt hash for auth.password_hash; do it
+                          # as `read -rs pw | orc.man passwd`, since a typed line is echoed
     devenv shell check    # build, vet, gofmt, race tests (./scripts/check, which the image builds with too)
     go test ./...         # offline: every model test runs against a fake upstream in the process
     ./check.sh            # the real-router check; needs ORCMAN_CHECK_BASE_URL, header of the script explains it

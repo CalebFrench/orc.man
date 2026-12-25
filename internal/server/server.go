@@ -25,13 +25,24 @@
 // handler, and both append the same two entries — streamed framing, commit points
 // and terminal lines are stream.go's.
 //
-// The /v1/conversations/* surface is the person's and stays unauthenticated
-// until single-user-login-e5a40d7f lands. The /v1/sources/* surface belongs to
-// sources and demands Authorization: Bearer <token> — an internal/authz token —
-// on every request; missing, unknown and revoked tokens all get the same 401,
-// byte for byte, so the API never says which one it was. A source create owns
-// what it creates (meta.owner is token:<name>) and may append only to its own
-// conversations: another token's, or app's, are 403.
+// The /v1/conversations/* and /v1/offers/* surface is the person's: when a
+// login is configured (auth.password_hash, or the file auth.password_hash_file
+// names — see login.go) every request there carries the orcman_session cookie
+// an earlier POST /login set, and one without gets the JSON 401. State-changing
+// /v1 calls additionally demand `X-Requested-With: fetch`, the header the
+// embedded page sends, so no cross-site form can answer an offer; the cookie is
+// SameSite=Strict as well, and the two guards are belt and braces precisely
+// because a form can carry neither. With no login configured the surface is as
+// open as it has ever been, which is a loopback-and-no-proxy thing only —
+// serve refuses to start a reachable server without a password.
+//
+// The /v1/sources/* surface belongs to sources and demands Authorization:
+// Bearer <token> — an internal/authz token — on every request; missing, unknown
+// and revoked tokens all get the same 401, byte for byte, so the API never says
+// which one it was. It is token-only and never consults a session: a source has
+// no browser and no cookie, and the session check must not be able to lock it
+// out. A source create owns what it creates (meta.owner is token:<name>) and
+// may append only to its own conversations: another token's, or app's, are 403.
 package server
 
 import (
@@ -47,6 +58,7 @@ import (
 	"strings"
 	"time"
 
+	"orc.man/internal/auth"
 	"orc.man/internal/authz"
 	"orc.man/internal/compact"
 	"orc.man/internal/delivery"
@@ -135,13 +147,39 @@ type Server struct {
 	// Defaults to log.Printf; set it (tests, or a caller with its own logger)
 	// after New and before use, the way store.Store does it.
 	Warn func(format string, v ...any)
+
+	// PasswordHash is the bcrypt hash of the one user's password, resolved by
+	// serve from auth.password_hash or the file auth.password_hash_file names.
+	// Empty means no login is configured: Register serves the /v1 surface and
+	// the site exactly as they ran before a login existed — sound while only
+	// loopback can reach the listener, which is what serve also checks.
+	PasswordHash string
+
+	// Sessions is the login session table of the data dir (internal/auth).
+	// A Server with a PasswordHash and no Sessions has login disabled: the
+	// pair arrives together or not at all, and the half of it alone is a
+	// wiring mistake, not a second mode. Set it after New and before use.
+	Sessions *auth.Sessions
+
+	// TrustProxyHeaders is server.trust_proxy_headers: whether Forwarded and
+	// X-Forwarded-Proto are read at all, for the cookie's Secure flag, for the
+	// scheme /health reports and for which address the login throttle counts.
+	// Off by default, and off is the safe answer: a client must not be able to
+	// claim `https` to a plain-http listener.
+	TrustProxyHeaders bool
+
+	// loginLimit is the in-memory five-failures-a-minute window on POST /login.
+	// Made by New; no caller wires it.
+	loginLimit *auth.LoginLimit
 }
 
 // New returns the API over st, answered by mc. mc is required in everything but
 // the compiler: a Server with no client stores what a person says and cannot
 // answer it, which is what handlePostMessage says when it happens rather than
 // something quieter.
-func New(st *store.Store, mc *model.Client) *Server { return &Server{Store: st, Model: mc} }
+func New(st *store.Store, mc *model.Client) *Server {
+	return &Server{Store: st, Model: mc, loginLimit: auth.NewLoginLimit()}
+}
 
 func (s *Server) warnf(format string, v ...any) {
 	if s.Warn != nil {
@@ -165,16 +203,16 @@ type route struct {
 // registered once.
 func (s *Server) Register(mux *http.ServeMux) {
 	routes := []route{
-		{http.MethodPost, "/v1/conversations", s.handleCreate},
-		{http.MethodGet, "/v1/conversations", s.handleList},
-		{http.MethodGet, "/v1/conversations/{id}", s.handleGet},
-		{http.MethodPost, "/v1/conversations/{id}/messages", s.handlePostMessage},
-		{http.MethodPost, "/v1/conversations/{id}/answers", s.handleAnswer},
+		{http.MethodPost, "/v1/conversations", s.guard(s.handleCreate, true)},
+		{http.MethodGet, "/v1/conversations", s.guard(s.handleList, false)},
+		{http.MethodGet, "/v1/conversations/{id}", s.guard(s.handleGet, false)},
+		{http.MethodPost, "/v1/conversations/{id}/messages", s.guard(s.handlePostMessage, true)},
+		{http.MethodPost, "/v1/conversations/{id}/answers", s.guard(s.handleAnswer, true)},
 		// One offer's delivery, forced from `held`. Keyed by offer rather than
 		// conversation because the offer id is what a held record is found by and
 		// what a source's error message would quote; the conversation is looked up
 		// from the record (see internal/delivery's Redeliver).
-		{http.MethodPost, "/v1/offers/{id}/redeliver", s.handleRedeliver},
+		{http.MethodPost, "/v1/offers/{id}/redeliver", s.guard(s.handleRedeliver, true)},
 		// The source half: the same two writes a person can make, behind a
 		// bearer token, with the token's subject as owner and author.
 		{http.MethodPost, "/v1/sources/conversations", s.requireToken(s.handleSourceCreate)},
@@ -195,8 +233,23 @@ func (s *Server) Register(mux *http.ServeMux) {
 	// beside it are registered on more specific patterns, so they keep their
 	// paths. See handleSite for what the file server can and cannot reach,
 	// and RejectDotSegments for the request paths that never get to it.
+	//
+	// With a login configured the whole site sits behind the session check and
+	// sends an unauthenticated visitor to /login — the shell is the person's,
+	// not a poster for it. /login and /logout are registered on more specific
+	// patterns beside it, and both stay reachable without a session: that is
+	// what they are for.
 	if s.Web != nil {
-		mux.Handle("GET /", s.handleSite())
+		var site http.Handler = s.handleSite()
+		if s.loginEnabled() {
+			site = auth.RequireUser(s.Sessions, requireLoginRedirect)(site)
+		}
+		mux.Handle("GET /", site)
+	}
+	if s.loginEnabled() {
+		mux.HandleFunc("GET "+LoginPage, s.handleLoginPage)
+		mux.HandleFunc("POST "+LoginPage, s.handleLogin)
+		mux.HandleFunc("POST "+LogoutPage, s.handleLogout)
 	}
 
 	// A request that matched no route still answers in JSON: ServeMux's own

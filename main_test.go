@@ -186,36 +186,10 @@ func TestResolveConfigReportsUnknownKey(t *testing.T) {
 	}
 }
 
-func TestListenWarningOnlyForNonLoopback(t *testing.T) {
-	tests := map[string]bool{
-		"127.0.0.1:8090":  false,
-		"127.0.0.53:8090": false,
-		"[::1]:8090":      false,
-		"localhost:8090":  false,
-		":8090":           true,
-		"0.0.0.0:8090":    true,
-		"[::]:8090":       true,
-		"10.1.2.3:8090":   true,
-		"man.example":     true,
-	}
-	for addr, wantWarning := range tests {
-		warning := listenWarning(addr)
-		if got := warning != ""; got != wantWarning {
-			t.Errorf("listenWarning(%q) = %q, want warning: %v", addr, warning, wantWarning)
-		}
-		if warning != "" {
-			if !strings.Contains(warning, addr) {
-				t.Errorf("warning for %q does not name the address: %q", addr, warning)
-			}
-			if !strings.Contains(warning, ticketLogin) {
-				t.Errorf("warning for %q does not name ticket %s: %q", addr, ticketLogin, warning)
-			}
-			if !strings.Contains(warning, "login") || !strings.Contains(warning, "auth") {
-				t.Errorf("warning for %q does not name the absence of auth: %q", addr, warning)
-			}
-		}
-	}
-}
+// What used to be the non-loopback warning — "no login yet, whoever can reach
+// this is the one user" — is a refusal to start now, and its tests live beside
+// the login itself in auth_login_test.go: the same table of bind addresses, plus
+// the proxy-trust case the bind address cannot see.
 
 // The flags land where the ticket says they land: -config names the file the
 // other values come from, -listen overrides everything below it.
@@ -358,7 +332,9 @@ func TestV1APIIsWiredToTheDataDir(t *testing.T) {
 	mux := newMuxWithModel(t, config.Default(), dataDir)
 
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/conversations", strings.NewReader(`{}`)))
+	newConv := httptest.NewRequest("POST", "/v1/conversations", strings.NewReader(`{}`))
+	newConv.Header.Set("X-Requested-With", "fetch") // the page's header; see login.go
+	mux.ServeHTTP(rec, newConv)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("POST /v1/conversations = %d %s, want 201", rec.Code, rec.Body)
 	}
@@ -1088,7 +1064,7 @@ func newMuxWithModel(t *testing.T, cfg config.Config, dataDir string) http.Handl
 	// The notifier newMux wires is left unstarted: these tests ask the surface
 	// questions and never run the delivery loop. The tests that do drive deliveries
 	// start it themselves and say so.
-	h, _ := newMux(cfg, dataDir, mc, authz.NewTokens(dataDir), strategy)
+	h, _ := newMux(cfg, dataDir, mc, authz.NewTokens(dataDir), strategy, "")
 	return h
 }
 

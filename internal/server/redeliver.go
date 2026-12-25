@@ -6,8 +6,9 @@
 // waits for it, and reports the outcome, because the whole point of a manual
 // retry is that a human knows whether the endpoint is back.
 //
-// It is a person-side route like the answers: no token, the same unauthenticated
-// surface until single-user-login-e5a40d7f. An offer id is the only address it
+// It is a person-side route like the answers: no token; the session cookie and
+// the `X-Requested-With: fetch` header guard it, as they guard every
+// person-side /v1 route (see login.go). An offer id is the only address it
 // takes — held records are keyed by offer, and an operator staring at a source's
 // error has the offer id and nothing else; the conversation is found from the
 // record.

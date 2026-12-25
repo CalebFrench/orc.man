@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"embed"
 	"errors"
@@ -19,6 +20,9 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
+	"orc.man/internal/auth"
 	"orc.man/internal/authz"
 	"orc.man/internal/compact"
 	"orc.man/internal/config"
@@ -32,9 +36,13 @@ import (
 // refusal that could have been avoided by reading it.
 const tokenUsage = "orc.man token mint <name> [-callback URL] | orc.man token list | orc.man token revoke <name>"
 
-// ticketLogin adds the login this server does not have yet, and which is the
-// reason it listens on loopback by default.
-const ticketLogin = "single-user-login-e5a40d7f"
+// passwdUsage is the login side of the command line: the one way a password
+// becomes the bcrypt hash the config takes, so the clear text never has to be
+// written into a file. The prompt note is in there because stdlib reads a
+// terminal with echo on, and a person typing at a shell deserves to know
+// before the password is on screen, not after.
+const passwdUsage = "read -rs PASSWORD | orc.man passwd  (prints the bcrypt hash for auth.password_hash; " +
+	"piping from `read -rs` keeps the terminal from echoing)"
 
 // webFS is the chat app: index.html, app.css, app.js, the manifest, the
 // service worker and the icon, packed into the binary at build, so serving it
@@ -64,11 +72,11 @@ func run(args []string) error {
 }
 
 // runWithOutput is run with stdout handed in, because one command's whole
-// product is a line it prints exactly once — a minted token — and a test of
-// "exactly once" has to see the printing. A bare orc.man still serves, so
-// `devenv shell run` is unchanged; a first argument that is not a flag is the
-// start of the `token` subcommand, and any other such word is refused rather
-// than quietly served past.
+// product is a line it prints exactly once — a minted token, a hashed
+// password — and a test of "exactly once" has to see the printing. A bare
+// orc.man still serves, so `devenv shell run` is unchanged; a first argument
+// that is not a flag is the start of the `token` or `passwd` subcommand, and
+// any other such word is refused rather than quietly served past.
 func runWithOutput(out io.Writer, args []string) error {
 	cfg, rest, healthcheck, err := configAndArgs(args)
 	if err != nil {
@@ -80,15 +88,22 @@ func runWithOutput(out io.Writer, args []string) error {
 		return healthCheck(cfg.Server.Listen)
 	}
 	if len(rest) > 0 {
-		if rest[0] != "token" {
-			return fmt.Errorf("unknown command %q: orc.man serves with no arguments, or runs %s",
-				rest[0], tokenUsage)
+		switch rest[0] {
+		case "token":
+			return tokenCommand(out, cfg, rest[1:])
+		case "passwd":
+			return passwdCommand(out, os.Stdin, rest[1:])
+		default:
+			return fmt.Errorf("unknown command %q: orc.man serves with no arguments, runs %s, or runs %s",
+				rest[0], tokenUsage, passwdUsage)
 		}
-		return tokenCommand(out, cfg, rest[1:])
 	}
 
-	if warning := listenWarning(cfg.Server.Listen); warning != "" {
-		log.Print(warning)
+	// What used to be a warning. A server others can reach — by its bind
+	// address or through a proxy that trusts the address it forwards — is not
+	// a server without a password, whatever it listens on.
+	if err := refuseReachableWithoutAuth(cfg); err != nil {
+		return err
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -321,6 +336,15 @@ func serve(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("start with model.default %q: %w", cfg.Model.Default, err)
 	}
 
+	// The login, resolved before anything is opened or bound: a hash file that
+	// cannot be read, or a hash that is not a hash, is a mistake in files, and
+	// files get fixed from the line the server refuses to start with — not
+	// from a login form that never accepts the password somebody typed.
+	passwordHash, err := resolvePasswordHash(cfg)
+	if err != nil {
+		return err
+	}
+
 	dataDir, release, err := openDataDir(cfg.Server.DataDir)
 	if err != nil {
 		return err
@@ -344,7 +368,7 @@ func serve(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("listen %s: %w", cfg.Server.Listen, err)
 	}
 
-	handler, notifier := newMux(cfg, dataDir, mc, tokens, strategy)
+	handler, notifier := newMux(cfg, dataDir, mc, tokens, strategy, passwordHash)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -412,17 +436,125 @@ func resolveConfig(configPath, listenFlag string) (config.Config, error) {
 	return cfg, nil
 }
 
-// listenWarning is the warning for an address beyond loopback, and "" for an
-// address on loopback. There is no login yet, so anything reachable from another
-// machine is open to whoever can reach it.
-func listenWarning(addr string) string {
-	if isLoopback(addr) {
-		return ""
+// refuseReachableWithoutAuth is the check that replaces the old no-login
+// warning: a server that others can reach cannot start without a password.
+//
+// "Reachable" is two answers, because the VPS deployment is one of them:
+// server.listen outside loopback is the obvious one, and server.trust_proxy_
+// headers true is the one the bind address hides — behind a reverse proxy the
+// app listens on 127.0.0.1 and is on the public internet, so the address it
+// binds cannot be the test and the trust setting stands in for it.
+//
+// The error names the keys involved and the tool that fixes it, because the
+// person editing the config is the reader this message exists for. A loopback
+// start with no password is still allowed: that is `devenv shell run` with no
+// config anywhere, one user sitting at the machine, and refusing it would
+// trade the ticket's stated default for friction nobody asked for.
+func refuseReachableWithoutAuth(cfg config.Config) error {
+	if cfg.Auth.PasswordHash != "" || cfg.Auth.PasswordHashFile != "" {
+		return nil
 	}
-	return fmt.Sprintf(
-		"listening on %s, which is not loopback: orc.man has no auth and no login yet, "+
-			"so whoever can reach that address is the one user. Ticket %s adds the login.",
-		addr, ticketLogin)
+	if cfg.Server.TrustProxyHeaders {
+		return fmt.Errorf(
+			"server.trust_proxy_headers is true, so this server answers to whoever the proxy forwards — "+
+				"that is the public internet wearing the proxy's address, whatever server.listen (%s) binds.\n"+
+				"A reachable orc.man needs a password: put a bcrypt hash in auth.password_hash, or in the file "+
+				"auth.password_hash_file names (`%s`)",
+			cfg.Server.Listen, passwdUsage)
+	}
+	if !isLoopback(cfg.Server.Listen) {
+		return fmt.Errorf(
+			"server.listen %s is not loopback, so whoever can reach that address is the one user.\n"+
+				"A reachable orc.man needs a password: put a bcrypt hash in auth.password_hash, or in the file "+
+				"auth.password_hash_file names (`%s`)",
+			cfg.Server.Listen, passwdUsage)
+	}
+	return nil
+}
+
+// resolvePasswordHash reads the configured password hash into the form the
+// server checks against: auth.password_hash as written, or the contents of
+// the file auth.password_hash_file names, trimmed of the newline whatever
+// wrote it left behind. A hash that is not bcrypt-shaped is refused here, at
+// start and naming the key, rather than at the first login — a truncated paste
+// into a config file is a mistake in a file, and files get fixed from start
+// lines. Both keys set is refused too: two answers to "what is the password"
+// is a question about the config, not a tie-break this server should make.
+func resolvePasswordHash(cfg config.Config) (string, error) {
+	if cfg.Auth.PasswordHash != "" && cfg.Auth.PasswordHashFile != "" {
+		return "", errors.New("auth.password_hash and auth.password_hash_file are both set; " +
+			"name the hash once — the value, or the file that holds it")
+	}
+	hash := cfg.Auth.PasswordHash
+	source := "auth.password_hash"
+	if cfg.Auth.PasswordHashFile != "" {
+		body, err := os.ReadFile(cfg.Auth.PasswordHashFile)
+		if err != nil {
+			return "", fmt.Errorf("read auth.password_hash_file: %w", err)
+		}
+		hash = strings.TrimSpace(string(body))
+		source = "auth.password_hash_file (" + cfg.Auth.PasswordHashFile + ")"
+		if hash == "" {
+			return "", fmt.Errorf("auth.password_hash_file %s holds no hash", cfg.Auth.PasswordHashFile)
+		}
+	}
+	if hash == "" {
+		return "", nil
+	}
+	if !auth.ValidHash(hash) {
+		return "", fmt.Errorf("%s is not a bcrypt hash; `orc.man passwd` prints the hash to paste there", source)
+	}
+	return hash, nil
+}
+
+// passwdCommand is `orc.man passwd`: it reads a password and prints its bcrypt
+// hash, which is the one value auth.password_hash takes. Nothing else is
+// printed on the success path — the output line is for pasting, and for
+// `orc.man passwd < pw` in a script — and the clear text passes through this
+// process and nowhere else: not the config, not a log line, not a hash file.
+//
+// The password arrives on stdin. A terminal echoes, and stdlib offers no way
+// around it; `read -rs pw | orc.man passwd` is the spelling that does not,
+// which is why it is the usage line rather than a discovered affordance.
+func passwdCommand(out io.Writer, in io.Reader, args []string) error {
+	if len(args) != 0 {
+		return fmt.Errorf("passwd takes no arguments: %s", passwdUsage)
+	}
+	if tf, ok := in.(*os.File); ok {
+		if fi, err := tf.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+			fmt.Fprintln(out, "Type the password, then Enter.")
+			fmt.Fprintln(out, "This terminal echoes it; to keep it off the screen: "+passwdUsage)
+		}
+	}
+
+	pw, err := readLine(in)
+	if err != nil {
+		return fmt.Errorf("read password: %w", err)
+	}
+	if pw == "" {
+		return errors.New("passwd: no password was given (" + passwdUsage + ")")
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("hash password: %w", err)
+	}
+	fmt.Fprintln(out, string(hash))
+	return nil
+}
+
+// readLine reads one line and drops its line ending, whatever shape that
+// ending had. Nothing else is trimmed: a password whose first or last
+// character is a space is a password, and "trim" is what a config file's
+// newline is, not what a person's boundary whitespace is.
+func readLine(in io.Reader) (string, error) {
+	scanner := bufio.NewScanner(in)
+	if !scanner.Scan() {
+		if err := scanner.Err(); err != nil {
+			return "", err
+		}
+		return "", nil // an empty stdin is an empty password, refused by the caller
+	}
+	return strings.TrimRight(scanner.Text(), "\r"), nil
 }
 
 // isLoopback reports whether addr can only be reached from this host. An empty
@@ -467,6 +599,11 @@ func modelClient(cfg config.Config) (*model.Client, error) {
 // store is built for both the endpoints and the cut-overs: two Store values over one
 // directory would be two sets of in-memory locks over one set of logs.
 //
+// passwordHash is the resolved login hash — resolvePasswordHash's answer, empty
+// when the config names none — and it is resolved by serve for the same reason
+// strategy is: a config that cannot be trusted is refused before anything is
+// opened.
+//
 // The notifier the endpoints hand answers to comes back alongside the handler, over
 // that same store — serve starts it and stops it with the process. It is returned
 // rather than started here because newMux assembles a surface and starts nothing:
@@ -477,7 +614,8 @@ func modelClient(cfg config.Config) (*model.Client, error) {
 // here rather than inside Register because that is where the whole surface is
 // assembled: a path carrying "." or ".." is refused before ServeMux can clean
 // it into the path of something else and redirect — see static.go.
-func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.Tokens, strategy compact.Strategy) (http.Handler, *delivery.Notifier) {
+func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.Tokens,
+	strategy compact.Strategy, passwordHash string) (http.Handler, *delivery.Notifier) {
 	mux := http.NewServeMux()
 	st := store.New(dataDir)
 	notifier := delivery.New(st)
@@ -486,15 +624,28 @@ func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.T
 	srv.Tokens = tokens
 	srv.Web = webFS
 	srv.Deliver = notifier
+	// The person's login beside the sources' tokens. passwordHash is what
+	// resolvePasswordHash checked; empty is no login. The session table is
+	// built either way — sessions.json lives beside tokens.json in the data
+	// dir, and an empty one costs nothing until someone logs in.
+	srv.PasswordHash = passwordHash
+	srv.Sessions = auth.NewSessions(dataDir)
+	srv.TrustProxyHeaders = cfg.Server.TrustProxyHeaders
 	// A nil strategy is a caller that asked for no compaction, and the server then lets a
 	// conversation grow, which is what it did before compaction existed.
 	if strategy != nil {
 		srv.Compact = compact.NewCompactor(st, strategy)
 	}
 	srv.Register(mux)
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+	// The scheme and the proxy-trust flag are on this line because the way to
+	// notice a misconfigured start is one curl, before a hostname points at
+	// the box: `scheme=http proxy_trust=false` answering a deployment meant to
+	// sit behind a proxy says the config that loaded was not the one intended.
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprintf(w, "ok data_dir=%s model=%s\n", dataDir, cfg.Model.Default)
+		fmt.Fprintf(w, "ok data_dir=%s model=%s scheme=%s proxy_trust=%t\n",
+			dataDir, cfg.Model.Default,
+			server.RequestScheme(r, cfg.Server.TrustProxyHeaders), cfg.Server.TrustProxyHeaders)
 	})
 	return server.RejectDotSegments(mux), notifier
 }

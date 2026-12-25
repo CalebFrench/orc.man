@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>orc.man — log in</title>
+<style>
+/* The login page's own stylesheet, inline on purpose: the shared app.css is
+   behind the session check like the rest of the site, and a page that answers
+   an unauthenticated visitor must not wait on a file it cannot load. */
+body {
+  font-family: system-ui, sans-serif;
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  background: #101014;
+  color: #e8e8ec;
+}
+main {
+  width: min(22rem, calc(100vw - 2rem));
+}
+h1 {
+  font-size: 1.25rem;
+  margin: 0 0 1rem;
+}
+label {
+  display: block;
+  margin-bottom: 0.35rem;
+}
+input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0.5rem 0.6rem;
+  border-radius: 0.4rem;
+  border: 1px solid #3a3a44;
+  background: #1a1a20;
+  color: inherit;
+}
+button {
+  margin-top: 0.9rem;
+  width: 100%;
+  padding: 0.55rem;
+  border-radius: 0.4rem;
+  border: 0;
+  background: #4c60e0;
+  color: #fff;
+  font: inherit;
+  cursor: pointer;
+}
+</style>
+</head>
+<body>
+<main>
+  <h1>orc.man</h1>
+  <form method="post" action="/login">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+    <button type="submit">Log in</button>
+  </form>
+</main>
+</body>
+</html>

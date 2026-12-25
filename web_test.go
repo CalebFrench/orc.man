@@ -839,6 +839,7 @@ func TestEmbeddedSiteIsPlainFiles(t *testing.T) {
 		"web/index.html":           true,
 		"web/app.css":              true,
 		"web/app.js":               true,
+		"web/login.html":           true,
 		"web/manifest.webmanifest": true,
 		"web/sw.js":                true,
 		"web/icon.svg":             true,
