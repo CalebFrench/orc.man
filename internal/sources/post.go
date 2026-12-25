@@ -12,8 +12,8 @@ import (
 	"orc.man/internal/store"
 )
 
-// mu serialises the read-decide-write of one event against every other one in this
-// process, across conversations.
+// mu serialises the read-decide-write of one event — and of one session re-point, see
+// Repoint — against every other one in this process, across conversations.
 //
 // Two things need it and neither is the store's problem to solve. The first is a
 // replayed event_id: recognising one means reading the log and appending only if the
@@ -115,11 +115,12 @@ func (e *ConflictError) Error() string {
 const StatusSuperseded = "superseded"
 
 // resolve answers the pair a source is identified by: the authenticated subject and
-// the session key it calls this conversation. It is a scan of the metas'
-// source_session field, which is the whole index — the number of conversations one
+// the session key it calls this conversation. It is a scan of the metas' source_session
+// and source_aliases fields, which are the whole index — the number of conversations one
 // source has is small and so is the number of conversations, and a scan of local files
-// beats an index nobody has measured the need for. If it ever measurably hurts, put the
-// index here rather than in the store, which knows nothing about sessions.
+// beats an index nobody has measured the need for; the aliases ride the same scan, being
+// a handful of strings on a meta that is being read anyway. If it ever measurably hurts,
+// put the index here rather than in the store, which knows nothing about sessions.
 //
 // This and open run with the package lock held, by Post, which spans a whole event:
 // which conversation it belongs to, what is already in it, what follows from that, and
@@ -128,8 +129,19 @@ const StatusSuperseded = "superseded"
 //
 // It returns store.ErrNotFound when no conversation of this source carries the session,
 // and the first match in List's order when more than one does. Post cannot produce two
-// for one subject — it creates under the lock and nothing else in the code writes a
-// session key — so the tie-break only has to be deterministic, not clever.
+// live keys for one subject — it creates under the lock, and Repoint refuses a target a
+// conversation of that subject already answers to — so the tie-break only has to be
+// deterministic, not clever.
+//
+// A conversation answers by its live key first and by an alias second. Live wins because
+// a live key is a claim made the ordinary way, by an event or by a re-point that was
+// refused if anyone else in the namespace answered to that string, while an alias is only
+// the trace a conversation left of where it used to be. For a string any re-point
+// produced the two cannot both answer, since a re-point refuses a target another
+// conversation of that token answers to — live or retired — so within one token's
+// namespace a string addresses at most one conversation however it is held, and the
+// ordering is what keeps a meta edited by hand from making an event's destination
+// ambiguous.
 func resolve(st *store.Store, subject, session string) (*store.Meta, error) {
 	res, err := st.List()
 	if err != nil {
@@ -141,7 +153,24 @@ func resolve(st *store.Store, subject, session string) (*store.Meta, error) {
 			return &found, nil
 		}
 	}
+	for _, m := range res.Metas {
+		if m.Owner == subject && aliasedTo(m, session) {
+			found := m
+			return &found, nil
+		}
+	}
 	return nil, fmt.Errorf("%w: session %s of %s", store.ErrNotFound, session, subject)
+}
+
+// aliasedTo reports whether this conversation answers to a session string it no longer
+// holds live: an alias left by a re-point, and one that still names the key this
+// conversation holds now. An entry whose value has fallen behind the live key is a
+// leftover of a move that went somewhere else and resolves nothing — which is what
+// keeps a run of re-points a flat record instead of a trail of stale strings that
+// resolve half-way.
+func aliasedTo(m store.Meta, session string) bool {
+	live, ok := m.SourceAliases[session]
+	return ok && live == m.SourceSession
 }
 
 // open resolves the pair and opens a conversation under that session key when there is

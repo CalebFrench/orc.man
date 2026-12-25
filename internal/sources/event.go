@@ -16,6 +16,12 @@
 // on an `outcome`. Two tokens posting the same session string get two conversations:
 // the pair is the key, not the string.
 //
+// What a source calls that conversation is its own business, and it can change: Repoint
+// moves a session key from one string to another when the source's id for the run
+// changes under it, which rewrites one meta field, leaves the conversation the same
+// conversation with the same log, and lets the retired string go on resolving to it.
+// What a re-point refuses, and what it leaves behind, is under Repoint.
+
 // An event's `event_id` is its idempotency key within that conversation, and it is
 // stored twice over: as the appended entry's id, which is how a replay is recognised,
 // and — for a `choice` — as the offer's id, which is how the source, the person's
@@ -23,9 +29,10 @@
 //
 // Nothing here speaks HTTP. Post takes a store and the subject the bearer token
 // authenticated as, and the server turns what comes back into a status: a
-// *FieldError is a 400 and already names the field, ErrNoOffer is a 404, a
-// *ConflictError is a 409. Errors of storage's own may quote a path under the store
-// root, so they are for a log; these four are safe to answer with.
+// *FieldError is a 400 and already names the field, ErrNoOffer and ErrNoSession are
+// 404s, a *ConflictError and a *SessionTakenError are 409s — each of them says its own
+// reason in terms of ids, so each is safe to answer with. Errors of storage's own may
+// quote a path under the store root, so they are for a log instead.
 package sources
 
 import (
@@ -241,14 +248,19 @@ func (e *Event) validateOutcome() error {
 // second conversation, or one that was quietly dropped and re-pointed the source at
 // somebody else's, are both worse answers than one that says so at the time it was
 // typed.
-func checkSession(s string) error {
+func checkSession(s string) error { return checkSessionKey("session", s) }
+
+// checkSessionKey is checkSession under the field name the request carries the string
+// as: an event's is `session`, a re-point's are `from` and `to`. One rule, naming
+// whichever half of the body broke it.
+func checkSessionKey(field, s string) error {
 	switch {
 	case s == "":
-		return fieldError("session", "is required")
+		return fieldError(field, "is required")
 	case len(s) > MaxSessionBytes:
-		return fieldError("session", "is %d bytes, over the %d-byte limit", len(s), MaxSessionBytes)
+		return fieldError(field, "is %d bytes, over the %d-byte limit", len(s), MaxSessionBytes)
 	case !plainKey(s):
-		return fieldError("session", "must be %d bytes of printable text with no whitespace", MaxSessionBytes)
+		return fieldError(field, "must be %d bytes of printable text with no whitespace", MaxSessionBytes)
 	}
 	return nil
 }

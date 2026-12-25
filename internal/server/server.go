@@ -165,6 +165,9 @@ func (s *Server) Register(mux *http.ServeMux) {
 		// And the event protocol: a choice offer or an outcome, into a
 		// conversation the source names with its own session key.
 		{http.MethodPost, "/v1/sources/events", s.requireToken(s.handleSourceEvent)},
+		// The same conversation under a different key of the source's own, for when
+		// its id for it changes.
+		{http.MethodPost, "/v1/sources/sessions/repoint", s.requireToken(s.handleSourceRepoint)},
 	}
 	for _, rt := range routes {
 		mux.HandleFunc(rt.method+" "+rt.path, rt.handler)

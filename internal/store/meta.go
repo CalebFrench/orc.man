@@ -21,6 +21,13 @@ type Meta struct {
 	// ids are separate from it so a re-key can re-point without moving history.
 	SourceSession string `json:"source_session,omitempty"`
 
+	// SourceAliases holds the session keys this conversation used to answer to, each
+	// mapped to the key that replaced it: re-pointing (internal/sources.Repoint) leaves
+	// the old string resolving rather than dropping off the map. Storage keeps the
+	// value and interprets nothing; the re-point keeps every entry pointing at the key
+	// that is live now, so this is a flat record and never a chain to walk.
+	SourceAliases map[string]string `json:"source_aliases,omitempty"`
+
 	// Model overrides the configured default model for this conversation.
 	Model string `json:"model,omitempty"`
 
