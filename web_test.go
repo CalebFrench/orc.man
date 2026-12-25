@@ -1391,3 +1391,325 @@ func TestTheDeleteDialogIsNotAPageElementTheDrawerCouldCover(t *testing.T) {
 		t.Error("the row's delete lost its aria-label in the move: a screen reader cannot tell which chat it names")
 	}
 }
+
+// TestTheConversationListBeatsWhileVisible pins the poll the ticket asked for
+// onto the shape that makes its promises true. Read from the shipped source as
+// every page rule here is. Two harnesses do run web/ under Node —
+// push_smoke_test.go and sw_push_test.go — and each stands in for one browser
+// object the push path leans on; the beat needs a document, a visibility state
+// and a timer on top of those, which is why its rules are shape-checked here
+// and run for real in a throwaway DOM harness outside the repo, one that fails
+// loudly on the shapes these assertions describe as broken: a hidden tab
+// sending nothing, ten hide/show cycles leaving one live timer, a shown tab
+// beating on the spot, one refused request neither stopping the polling nor
+// clearing the screen, one notification per new thing.
+//
+// The timer is the file's only setInterval, owned by the startBeat/stopBeat
+// pair through one variable, and both sides of the pair are guarded: a guard
+// tested against the one variable is what "exactly once each" means when a
+// listener fires for the tenth hide and the tenth show. The listener itself is
+// registered exactly once, because a re-registering listener is a
+// double-refresh per event.
+func TestTheConversationListBeatsWhileVisible(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+
+	if !strings.Contains(app, "const beatMillis = ") {
+		t.Error("app.js has no named beat interval constant: the period is an inline number with no stated reason")
+	}
+	if n := strings.Count(app, "setInterval("); n != 1 {
+		t.Errorf("app.js calls setInterval %d times, want one, inside startBeat", n)
+	}
+	if n := strings.Count(app, "clearInterval("); n != 1 {
+		t.Errorf("app.js calls clearInterval %d times, want one, inside stopBeat", n)
+	}
+	if n := strings.Count(app, "beatTimer = "); n != 3 {
+		// declaration, startBeat's setInterval assignment, stopBeat's release;
+		// the guard reads with === and never with a trailing space.
+		t.Errorf("app.js writes beatTimer %d times, want three: the declaration, startBeat's assignment and "+
+			"stopBeat's release — a third writer is a timer the pair cannot clear", n)
+	}
+
+	start := jsFunctionBody(t, app, "startBeat")
+	wantIn(t, "startBeat", start,
+		"if (beatTimer !== null) return;", // the exactly-once guard: a second start adds no second timer
+		"beatTimer = setInterval(beat, beatMillis)",
+	)
+	stop := jsFunctionBody(t, app, "stopBeat")
+	wantIn(t, "stopBeat", stop,
+		"if (beatTimer === null) return;", // and stopping what is already stopped changes nothing
+		"clearInterval(beatTimer)",
+		"beatTimer = null", // the guard's variable is released, or a show after a hide could never re-arm
+	)
+
+	if n := strings.Count(app, `"visibilitychange"`); n != 1 {
+		t.Errorf(`app.js registers a "visibilitychange" listener %d times, want once: a second listener is a second start and stop per event`, n)
+	}
+	at := strings.Index(app, `document.addEventListener("visibilitychange"`)
+	if at < 0 {
+		t.Fatal("nothing drives the beat off visibility: a backgrounded tab would keep polling, or a returning one would wait a beat")
+	}
+	handler, ok := jsBlock(app, at)
+	if !ok {
+		t.Fatal("the visibilitychange handler is not a balanced block")
+	}
+	wantIn(t, "the visibilitychange handler", handler,
+		`document.visibilityState === "hidden"`,
+		"stopBeat()",
+		"startBeat()",
+		"beat();", // returning refreshes on the spot rather than waiting a beat
+	)
+	// The hidden branch answers first and returns: "hidden" must not fall
+	// through into the start, or a backgrounded tab arms a timer and sends.
+	if hiddenAt := strings.Index(handler, `"hidden"`); hiddenAt >= 0 {
+		branch, ok := jsBlock(handler, hiddenAt)
+		if !ok {
+			t.Fatal("the hidden branch is not a balanced block")
+		}
+		wantIn(t, "the hidden branch", branch, "stopBeat()", "return")
+	}
+
+	// A page that loads visible starts beating; one that loads in a
+	// background tab starts on its first show, through the same listener —
+	// and neither start is followed by an immediate request pair, because
+	// boot has just read both of these things.
+	wantIn(t, "app.js", app, `if (document.visibilityState !== "hidden") startBeat();`)
+}
+
+// TestTheBeatIsTwoRequestsAndNeverOverlaps counts the two requests a beat
+// makes — the list, and the open conversation's meta — and pins the guard that
+// keeps one pair off the heels of another: taken at the top of the beat, held
+// across both awaits, released in a finally so a failure hands it back and the
+// next beat runs anyway. A beat due while its predecessor is in flight returns
+// at the guard, which is the "abandoned, never overlapped" of the ticket; the
+// interval itself keeps its rhythm either way.
+func TestTheBeatIsTwoRequestsAndNeverOverlaps(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+
+	beat := jsFunctionBody(t, app, "beat")
+	wantIn(t, "beat", beat, "if (beating) return;", "beating = true;")
+	guard := strings.Index(beat, "if (beating) return;")
+	first := strings.Index(beat, "await ")
+	if guard >= 0 && first >= 0 && guard > first {
+		t.Error("beat takes its guard after the first request: two beats can put two lists on the wire at once")
+	}
+	if n := strings.Count(beat, "await "); n != 2 {
+		t.Errorf("beat awaits %d requests, want exactly two: the list and the open conversation's meta", n)
+	}
+	if strings.Contains(beat, "api(") {
+		t.Error("beat builds a request of its own; the two it makes are the api() calls the page already has")
+	}
+	wantIn(t, "beat", beat, "await loadConversations();", "await refreshConversation();")
+
+	if n := strings.Count(jsFunctionBody(t, app, "loadConversations"), "api("); n != 1 {
+		t.Errorf("loadConversations makes %d requests, want the one the beat counts", n)
+	}
+	if n := strings.Count(jsFunctionBody(t, app, "refreshConversation"), "api("); n != 1 {
+		t.Errorf("refreshConversation makes %d requests, want the one the beat counts", n)
+	}
+
+	// No conversation open — the first-run page, or one whose every chat was
+	// deleted — asks for the list and stops: one cheap request, no second
+	// one aimed at an empty id.
+	open := strings.Index(beat, "if (!state.id) return;")
+	meta := strings.Index(beat, "await refreshConversation();")
+	if open < 0 || meta < 0 || !(open < meta) {
+		t.Error("the beat asks for a conversation's meta before checking that a conversation is open")
+	}
+
+	fin := strings.Index(beat, "finally {")
+	if fin < 0 {
+		t.Fatal("beat has no finally: a failed beat would hold the guard and every later beat would return at it")
+	}
+	block, ok := jsBlock(beat, fin)
+	if !ok {
+		t.Fatal("beat's finally is not a balanced block")
+	}
+	wantIn(t, "beat's finally", block, "beating = false;")
+
+	// A hung request is awaited to its end, never raced: the guard is the
+	// whole overlap story, so the pair of awaits must be sequential rather
+	// than two promises started together and joined.
+	if strings.Contains(beat, "Promise.all") {
+		t.Error("beat overlaps its two requests with Promise.all: the pair is one at a time, list first")
+	}
+}
+
+// TestTheBeatSurvivesAFailure pins what one refused request is allowed to do:
+// say a line in the console — the same place a failed list refresh says its
+// own, and for the same reason — and nothing else. It does not clear the
+// screen, because loadConversations keeps the stale rows standing on a failure
+// of its own; it does not stop the interval; and it does not leave a rejection
+// unhandled, which is what an awaited refreshConversation without a catch
+// would do to a timer callback.
+func TestTheBeatSurvivesAFailure(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+	beat := jsFunctionBody(t, app, "beat")
+
+	for _, banned := range []string{"clearInterval(", "stopBeat", "state.conversations = []", "state.entries = []"} {
+		if strings.Contains(beat, banned) {
+			t.Errorf("beat contains %q: a refused request is one dropped beat, not a stopped poll or a blanked screen", banned)
+		}
+	}
+	if !strings.Contains(beat, "console.warn(") {
+		t.Error("beat says nothing about a failure anywhere: the console is where bookkeeping failures belong")
+	}
+	// The meta refresh is the one awaited call that can throw through the
+	// beat (loadConversations catches its own), so it is the one the beat
+	// must wrap: a throw escaping a timer callback is an unhandled rejection
+	// and a screen that stops being read.
+	refresh := strings.Index(beat, "await refreshConversation();")
+	if refresh < 0 {
+		t.Fatal("beat does not refresh the open conversation at all")
+	}
+	asked, guarded := beat[:refresh], beat[refresh:]
+	if !strings.Contains(asked, "try {") || !strings.Contains(guarded, "catch") {
+		t.Error("the meta refresh is awaited outside a try/catch: one 502 becomes an unhandled rejection in the timer")
+	}
+}
+
+// TestNewConversationAndNewOfferNotifyOnce pins the diff that makes "new" a
+// fact about the response rather than about a timer: the previous set of
+// conversation ids and the last-seen live offer are captured before either
+// request rewrites state, and the notice only ever fires for what the response
+// added. The same conversation appearing a second time is in the set, says the
+// diff, and is silent; the conversation already on screen is excluded by name,
+// because the person is looking at it; and a live offer that has not moved
+// since the last beat is the offer the stream itself wrote, which is no news.
+func TestNewConversationAndNewOfferNotifyOnce(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+	beat := jsFunctionBody(t, app, "beat")
+	wantIn(t, "beat", beat,
+		"const seen = new Set(state.conversations.map((row) => row.id));",
+		"const wasLive = state.liveOffer;",
+	)
+	if before := strings.Index(beat, "new Set(state.conversations.map"); before < 0 || before > strings.Index(beat, "await loadConversations();") {
+		t.Error("the beat compares the list against a set captured after the request: every row would read as new, or none would")
+	}
+
+	notifyRow := jsBranch(t, "the new-row notice", beat, "for (const row of state.conversations)")
+	wantIn(t, "the new-row notice", notifyRow,
+		"if (seen.has(row.id) || row.id === state.id) continue;", // seen again is silence; on screen is silence
+		"notifyConversation(row.id,",
+	)
+
+	// The offer notice requires the pointer to have moved to something live:
+	// unchanged, empty, or answered-since are all silence, and a conversation
+	// that changed under the beat owns its own news.
+	offer := strings.Index(beat, "if (state.id === open && state.liveOffer && state.liveOffer !== wasLive)")
+	if offer < 0 {
+		t.Fatal("the beat does not condition the offer notice on the live pointer having moved to something live")
+	}
+	notice, ok := jsBlock(beat, offer)
+	if !ok {
+		t.Fatal("the offer notice branch is not a balanced block")
+	}
+	wantIn(t, "the offer notice", notice, "notifyConversation(state.id,")
+}
+
+// TestNotificationsRideTheWorkerRegistrationAndAskPermissionOnce pins the
+// notice itself: produced through the service worker's registration rather
+// than the page's own constructor — so the same call works installed and in a
+// tab — carrying the conversation id in the notification's data for the click
+// handler to resolve. Permission is asked the first time a notification is
+// actually wanted, never on load, and never twice: the denied path returns
+// before the ask, so a refused page shows nothing, asks nothing further and
+// carries no rejection — the beat keeps running either way.
+func TestNotificationsRideTheWorkerRegistrationAndAskPermissionOnce(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+
+	if strings.Contains(stripJSComments(app), "new Notification(") {
+		t.Error("app.js constructs a Notification on the page: notifications go through registration.showNotification")
+	}
+	notify := jsFunctionBody(t, app, "notifyConversation")
+	wantIn(t, "notifyConversation", notify,
+		`workerRegistration.showNotification(`,
+		"data: {id}",
+		`if (Notification.permission !== "granted") {`,
+		`if (Notification.permission === "denied" || notificationAsked) return;`,
+		"notificationAsked = true;",
+		"Notification.requestPermission()",
+		`answer !== "granted"`,
+	)
+
+	// Two call sites in the file, each answering for itself: this one, on the
+	// first notice actually wanted, and enablePush's, which sits behind the
+	// push button's click — the boot's enablePush(false) only re-news a
+	// permission a person already granted, so it never prompts. A load-time ask
+	// is a dialog in front of a page nobody has read yet, and neither of these
+	// is one: the gesture is the only door to the prompt on either path.
+	if n := strings.Count(stripJSComments(app), "Notification.requestPermission("); n != 2 {
+		t.Errorf("app.js calls Notification.requestPermission %d times, want two: notifyConversation's on first "+
+			"need and enablePush's behind the push button — a third is a prompt nobody asked for", n)
+	}
+	if n := strings.Count(notify, "Notification.requestPermission("); n != 1 {
+		t.Errorf("notifyConversation calls Notification.requestPermission %d times, want the one guarded ask", n)
+	}
+	if boot := strings.Index(stripJSComments(app), "enablePush(false);"); boot < 0 {
+		t.Error("app.js lost the silent boot re-news: every load would prompt for push")
+	}
+
+	// Nothing a refused notification can do reaches the screen: the worker
+	// call is wrapped, and so is the ask a browser may reject outright.
+	if asks := strings.Count(notify, "try {"); asks < 2 {
+		t.Errorf("notifyConversation wraps %d calls in try, want the ask and the show: a rejection from either would surface unhandled", asks)
+	}
+	if !strings.Contains(notify, "if (!workerRegistration) return;") {
+		t.Error("notifyConversation does not step aside without a registration: plain http on a LAN address would throw on every notice")
+	}
+}
+
+// TestTheWorkerOpensTheConversationANotificationNamed closes the loop on the
+// other side: the worker's notificationclick handler resolves the id out of
+// the notification's own data and gets it to the page's existing select-the-
+// row path — a message to a window that exists, since only the page can open
+// a conversation the way the drawer does — and to a fresh /?c=<id> tab where
+// none does. The pass-through stays the pass-through: this handler touches no
+// fetch and no cache, which TestServiceWorkerPassesFetchThrough holds.
+func TestTheWorkerOpensTheConversationANotificationNamed(t *testing.T) {
+	sw := readSiteFile(t, "web/sw.js")
+	at := strings.Index(sw, `addEventListener("notificationclick"`)
+	if at < 0 {
+		t.Fatal("sw.js has no notificationclick handler: a tapped notification would open nothing")
+	}
+	handler, ok := jsBlock(sw, at)
+	if !ok {
+		t.Fatal("the notificationclick handler is not a balanced block")
+	}
+	wantIn(t, "the notificationclick handler", handler,
+		"event.notification.close()",
+		"event.notification.data",
+		`self.clients.matchAll({type: "window"`,
+		"client.postMessage({conversation: id})",
+		"client.focus()",
+		`"/?c=" + encodeURIComponent(id)`,
+	)
+	// One handler answers both kinds of tap, and the id it reads has two names:
+	// the push payload's conversationID (internal/push's own field, what the
+	// push listener above puts on the notification) and the page's own id. A
+	// second notificationclick listener would be two windows for one tap, so
+	// there is one, and TestServiceWorkerShowsTheOfferAndOpensIt runs it under
+	// Node against the payload the Go side marshals.
+	if n := strings.Count(sw, `addEventListener("notificationclick"`); n != 1 {
+		t.Errorf("sw.js registers notificationclick %d times, want once: two listeners answer one tap twice", n)
+	}
+	wantIn(t, "the notificationclick handler", handler, "data.conversationID")
+
+	// The page answers that message with the row's own path, and opens the
+	// drawer to show the row it just chose.
+	app := readSiteFile(t, "web/app.js")
+	wantIn(t, "app.js", app, `navigator.serviceWorker.addEventListener("message"`)
+	messAt := strings.Index(app, `navigator.serviceWorker.addEventListener("message"`)
+	message, ok := jsBlock(app, messAt)
+	if !ok {
+		t.Fatal("the worker message handler is not a balanced block")
+	}
+	wantIn(t, "the worker message handler", message,
+		"event.data && event.data.conversation",
+		"selectConversation(id)",
+		"openDrawer",
+	)
+
+	// The id is one the worker can only have received from the page, and the
+	// registration is the boot's own: the same pair both halves depend on.
+	wantIn(t, "app.js", app, "workerRegistration = registration;")
+}

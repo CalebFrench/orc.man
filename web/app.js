@@ -4,9 +4,11 @@
 // the deferral to the parsed document for free and needs nothing else from a
 // loader. What lives here beyond the first waiting-state page: the conversation
 // list and its switching, the streamed turn (the assistant's text arriving as
-// the ndjson lines do, over the "answering…" wait), and the service worker
-// registration that makes the page an installed shell (sw.js passes every
-// fetch through; offline caching stays out of scope).
+// the ndjson lines do, over the "answering…" wait), the poll that keeps the
+// list and the open conversation's meta true while the tab is visible (the
+// beat, below the registration), and the service worker registration that
+// makes the page an installed shell (sw.js passes every fetch through; offline
+// caching stays out of scope).
 //
 // Two rules hold this file together, unchanged from the page this grew out of:
 //
@@ -38,6 +40,17 @@ const storageKey = "orc.man.conversation";
 // id, so reopening the page restores both halves of where it was left; the one
 // exception is a direct link to a conversation, which opens closed (see boot).
 const drawerStorageKey = "orc.man.drawer";
+
+// beatMillis is the poll's period: while the document is visible the page
+// re-reads the conversation list and the open conversation's meta this often,
+// and while it is hidden it re-reads nothing at all. Thirty seconds is the
+// compromise the poll exists for — an answer given in another tab, or a
+// thread a source just started, stops being news within half a minute, while
+// two small GETs per half minute stay cheap enough to run on a phone on
+// cellular without rudeness. It is a named constant because it is the whole
+// tuning knob: the next person changes this number, or reads why it is this
+// number, and nothing else.
+const beatMillis = 30000;
 
 const state = {
   id: "", // the conversation's id: localStorage's, or one just created
@@ -1036,15 +1049,40 @@ newChatBtn.addEventListener("click", newConversation);
 // idempotent way to have one: the browser keeps the already-installed worker
 // and checks it for updates on its own. It passes every fetch through (see
 // sw.js), so nothing about the chat changes by its being there; what it buys
-// is an app that can be installed, a worker that controls its clients, and
-// the push listeners that wake a shut page when an offer arrives. A worker
-// wants a secure context: localhost and https both are one, plain http to a
-// LAN address is not — there the registration fails, push is out, and the
-// page runs fully as the page it already was, with the reason in the console
-// and the transcript left alone.
+// is an app that can be installed, a worker that controls its clients, the
+// push listeners that wake a shut page when an offer arrives, and the
+// registration the beat shows its own notifications through. A worker wants a
+// secure context: localhost and https both are one, plain http to a LAN
+// address is not — there the registration fails, push and the beat's notices
+// are out, and the page runs fully as the page it already was, with the reason
+// in the console and the transcript left alone.
+//
+// workerRegistration is that same registration once it lands, and it is what
+// notifyConversation shows its notification through: the worker's call is the
+// one that behaves the same installed and in a tab. The registration itself
+// is exactly what it was — root scope, pass-through, one warn if the context
+// refuses it.
+let workerRegistration = null;
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("/sw.js", {scope: "/"}).catch((err) => {
-    console.warn("service worker did not register: " + err.message);
+  navigator.serviceWorker
+    .register("/sw.js", {scope: "/"})
+    .then((registration) => {
+      workerRegistration = registration;
+    })
+    .catch((err) => {
+      console.warn("service worker did not register: " + err.message);
+    });
+
+  // The worker's one message to this page: a tapped notification named a
+  // conversation, and this window took the focus. Opening it is the row
+  // tap's own path — selectConversation, refusal-to-switch mid-turn and all —
+  // and the drawer opens behind it, because the notification said "look at
+  // this one", and the row standing in its list beside the transcript is the
+  // screen that says where.
+  navigator.serviceWorker.addEventListener("message", (event) => {
+    const id = event.data && event.data.conversation;
+    if (typeof id !== "string" || id === "") return;
+    selectConversation(id).then(openDrawer);
   });
 }
 
@@ -1145,6 +1183,163 @@ pushBtn.addEventListener("click", () => enablePush(true));
 // until its person presses the button, and one that said no never hears
 // from this page again.
 enablePush(false);
+
+// notificationAsked records that the ask happened: permission is requested
+// the first time a notification is actually wanted and never on load, because
+// a page that greets a stranger with a dialog earns a "no" it did not
+// deserve. Once asked it is not asked again this load — refused means the beat
+// goes on beating and nothing but the notification is skipped, and a page
+// that prompts a second time after a refusal is a page browsers stop
+// honouring anyway.
+//
+// It is the same permission the push button asks for above, and the two do not
+// queue behind each other: a person who pressed "turn on notifications" is
+// already granted, so the beat's first notice needs no ask of its own, and a
+// beat that wanted a notice while permission is still "default" asks once on
+// the beat's own account. Nothing here subscribes anything — the beat's notice
+// is the worker's local showNotification, no push service and no VAPID key in
+// sight, which is the half push cannot cover while the page is standing open.
+let notificationAsked = false;
+
+// notifyConversation shows one local notification through the service worker's
+// registration — never the page's own Notification constructor, which is the
+// call that differs between an installed shell and a tab. Nothing here needs
+// a push service, VAPID keys or a subscription: the app is open, the worker is
+// right there, and the conversation id rides in the notification's own data
+// to the click handler in sw.js. Every failure is swallowed on purpose — a
+// notification that cannot be shown must not reject on the beat, and the
+// screen the beat already drew is the part a person actually reads.
+async function notifyConversation(id, title, body) {
+  if (!("Notification" in window)) return; // no notifications, and no opinion about it either
+  if (Notification.permission !== "granted") {
+    if (Notification.permission === "denied" || notificationAsked) return;
+    notificationAsked = true;
+    let answer = "";
+    try {
+      answer = await Notification.requestPermission();
+    } catch (_) {
+      return; // a browser that will not take the ask at all is answered with silence, not a rejection
+    }
+    if (answer !== "granted") return;
+  }
+  if (!workerRegistration) return; // no worker (plain http on a LAN address): the beat's own work is already on screen
+  try {
+    await workerRegistration.showNotification(title, {
+      body,
+      tag: "orc.man." + id, // one notification per conversation, replaced rather than stacked
+      data: {id},
+    });
+  } catch (_) {
+    // A notification this worker could not draw changes nothing on the page.
+  }
+}
+
+// The beat: while this document is visible, the page re-reads the two things
+// nothing tells it about — the conversation list, so a thread a source posted
+// (or another tab started) appears in the drawer without a reload, in the
+// newest-first order the list already keeps; and the open conversation's meta,
+// so an offer answered elsewhere stops rendering as answerable here and a
+// delivery that has moved to held shows the state it now has. A poll and not
+// a stream: a chat opened twice a day does not warrant a held-open connection
+// through the proxy, and two small GETs per half minute stay cheap on cellular.
+//
+// beating is the no-overlap rule, the same shape the composer holds a turn
+// with: a beat still in flight when the next is due is abandoned at the guard,
+// never overlapped — one request pair on the wire at a time — and the interval
+// keeps its rhythm through it. One refused request drops one beat and nothing
+// else: the list keeps its stale rows (loadConversations' own rule), the
+// transcript keeps its words, the console keeps the reason, and the finally
+// hands the guard back so the next beat runs anyway.
+let beating = false;
+
+async function beat() {
+  if (beating) return;
+  beating = true;
+  try {
+    // "New" is a fact about the response, not about a timer: the diff runs
+    // against the previous set, captured before either request rewrites it.
+    // The conversation already on screen is never news — the person is
+    // looking at it.
+    const seen = new Set(state.conversations.map((row) => row.id));
+    const open = state.id;
+    const wasLive = state.liveOffer;
+
+    // Two requests per beat and no more: the list, and the open
+    // conversation's meta travelling with its transcript. Both callers keep
+    // their own rules about stale answers and stale screens; the beat asks
+    // for nothing of its own.
+    await loadConversations();
+    for (const row of state.conversations) {
+      if (seen.has(row.id) || row.id === state.id) continue;
+      // Fire-and-forget, on purpose: a permission dialog left unanswered
+      // must not hold the guard, or the beat would stop for the dialog
+      // instead of for the network alone.
+      notifyConversation(row.id, row.title || "a new conversation", "a conversation you had not seen opened here");
+    }
+
+    // No conversation open — a first-run page, or one whose every chat was
+    // deleted — is one cheap request and no second one.
+    if (!state.id) return;
+    try {
+      await refreshConversation();
+    } catch (err) {
+      console.warn("the open conversation did not refresh: " + describe(err));
+      return; // the screen keeps what it showed; the next beat tries again
+    }
+    // meta.live_offer moved and the screen did not: still the same
+    // conversation open (a switch in flight owns the pointer now), and it
+    // holds a question that was not live a beat ago. A turn this page asked
+    // through its own composer is already silent — the stream tail sets the
+    // live pointer as it writes the offer, so the beat finds it where the
+    // stream left it. The open conversation's meta is the only place a poll
+    // can see an offer at all, which is why the stay-silent-about-what-is-on-
+    // screen rule is not applied here: the question is on the screen, but
+    // nothing on it says HERE, and that is exactly what the notice is for.
+    if (state.id === open && state.liveOffer && state.liveOffer !== wasLive) {
+      notifyConversation(state.id, "a question is waiting", (state.title || "This conversation") + " has a question to answer");
+    }
+  } finally {
+    beating = false;
+  }
+}
+
+// startBeat and stopBeat are the only writers of beatTimer, and both are
+// idempotent: starting a page that already beats, or stopping one whose timer
+// is gone, changes nothing. Ten hide/show cycles therefore leave exactly one
+// timer, not ten — there is one variable, one guard on each side of the pair,
+// and one caller of the pair, the listener below.
+let beatTimer = null;
+
+function startBeat() {
+  if (beatTimer !== null) return;
+  beatTimer = setInterval(beat, beatMillis);
+}
+
+function stopBeat() {
+  if (beatTimer === null) return;
+  clearInterval(beatTimer);
+  beatTimer = null;
+}
+
+// visibilitychange drives start and stop, registered exactly once, here: a
+// listener that re-registers is a double refresh waiting to happen. Hidden
+// stops the timer outright — a backgrounded tab on a phone sends nothing at
+// all. Shown starts it again and beats once on the spot, so coming back to
+// the tab refreshes it now instead of holding a stale screen for another beat.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    stopBeat();
+    return;
+  }
+  startBeat();
+  beat();
+});
+
+// A page that loads visible starts beating from here on; one that loads in a
+// background tab starts on its first show, through the listener above. The
+// load itself needs no immediate beat — boot reads both of the things the
+// beat re-reads, seconds ago.
+if (document.visibilityState !== "hidden") startBeat();
 
 // A boot that cannot reach the server is a line in the transcript, not a
 // silent page. A link that names a conversation (/?c=<id>) is opened directly
