@@ -135,6 +135,24 @@ type Notifier struct {
 	// quotes the URL it failed on in every transport failure, so the sender
 	// takes it out (redactEndpoint) before handing one up. Defaults to
 	// log.Printf, like every other Warn hook here.
+	//
+	// The contract for an injected hook. Warn is called synchronously, on
+	// whichever goroutine has the log line: Run's delivery worker calls it
+	// for every delivery, pruning and receipt line, and a goroutine calling
+	// NotifyOffer calls it itself for a dropped-full-queue line — so the
+	// hook can be entered from two goroutines at the same moment, though
+	// the worker itself never calls it from more than one. It must not
+	// block: it sits on the delivery path, where a Warn that waits is a
+	// worker that delivers nothing, and on the request path through
+	// NotifyOffer, whose whole promise is never to wait for anything.
+	//
+	// A caller that wants the messages must record them under its own
+	// synchronisation — a mutex, or a send to a buffered channel that drops
+	// rather than blocks when full — and must establish a happens-before
+	// edge before reading them: stop the notifier, wait for Run to return,
+	// then collect what was recorded. An unsynchronised slice behind this
+	// hook is a data race with the worker, which is why "pass a function
+	// that appends to a slice" is not a usable hook despite looking like one.
 	Warn func(format string, v ...any)
 
 	queue chan offer
