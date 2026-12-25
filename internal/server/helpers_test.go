@@ -15,6 +15,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -28,6 +29,7 @@ import (
 
 	"orc.man/internal/authz"
 	"orc.man/internal/compact"
+	"orc.man/internal/delivery"
 	"orc.man/internal/fakeupstream"
 	"orc.man/internal/model"
 	"orc.man/internal/store"
@@ -69,14 +71,24 @@ type testServer struct {
 
 	// Dir is the data directory the store and the token table live in, for the
 	// tests that read what is actually on disk — a re-point, which must not touch
-	// a log, can only be proved that way by reading the file.
+	// a log, can only be proved that way by reading the file — and for the one
+	// test that models a restart: a second Store over the same path shares no
+	// lock, no cache and no memory with this one, which is what a new process
+	// is here.
 	Dir      string
 	Tokens   *authz.Tokens
 	Warns    *warnings
 	Logs     *warnings
 	Upstream *fakeUpstream
 	Model    *model.Client
-	handler  http.Handler
+
+	// Deliver is the answer notifier wired to the server the way main wires it.
+	// It is not running unless a test starts it (startDelivery): answering an
+	// offer still records the delivery, and a test can walk the ladder itself
+	// through Tick, or set its clock and window first.
+	Deliver *delivery.Notifier
+
+	handler http.Handler
 }
 
 func newTestServer(t *testing.T) *testServer {
@@ -118,6 +130,15 @@ func newServed(t *testing.T, tune func(*model.Config)) *testServer {
 	srv.Warn = w.logf
 	tokens.Warn = w.logf
 
+	// The notifier over the same store, warnings into the same buffer: a delivery
+	// line a test did not arrange for is worth failing on exactly the way a
+	// server line is. It runs on the client delivery.New builds — the 10-second
+	// one the request is specified with — and that is all a deliver_to naming an
+	// httptest URL needs: loopback HTTP, no special transport.
+	nd := delivery.New(st)
+	nd.Warn = w.logf
+	srv.Deliver = nd
+
 	mux := http.NewServeMux()
 	srv.Register(mux)
 	// The same wrap main.go puts on the mux: an escaping path is refused
@@ -125,7 +146,40 @@ func newServed(t *testing.T, tune func(*model.Config)) *testServer {
 	// this only ever stands between a static test and a served surprise.
 	return &testServer{
 		t: t, Server: srv, Store: st, Dir: dir, Tokens: tokens, Warns: w, Logs: logs, Upstream: fake, Model: mc,
-		handler: RejectDotSegments(mux),
+		Deliver: nd, handler: RejectDotSegments(mux),
+	}
+}
+
+// startDelivery runs the notifier's loop on the real clock until the test ends.
+// Tests that assert "the answer returned and the delivery landed later" take
+// this one; tests that walk the ladder step by step drive Tick with their own
+// clock instead and never call this.
+func (ts *testServer) startDelivery() {
+	ts.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	ts.t.Cleanup(cancel)
+	go ts.Deliver.Run(ctx)
+}
+
+// holdDelivery rests one offer's delivery record in `held` directly, the way the
+// ladder would have left it: a test about forcing one attempt should not have to
+// run a ladder to get to the state an attempt starts from.
+func (ts *testServer) holdDelivery(convID, offerID string, attempts int, lastError string) {
+	ts.t.Helper()
+	err := ts.Store.UpdateMeta(convID, func(m *store.Meta) error {
+		if m.Deliveries == nil {
+			m.Deliveries = map[string]store.Delivery{}
+		}
+		m.Deliveries[offerID] = store.Delivery{
+			Status:    delivery.StatusHeld,
+			Attempts:  attempts,
+			UpdatedAt: time.Now().UTC(),
+			LastError: lastError,
+		}
+		return nil
+	})
+	if err != nil {
+		ts.t.Fatalf("hold delivery %s in %s: %v", offerID, convID, err)
 	}
 }
 

@@ -84,8 +84,8 @@ notification needs; the model gets an ordinary transcript.
   and no empty conversation left in a person's list wondering what it was for.
 - Both kinds answer `200 {conversation_id, offer_id, entry_seq}`: where it landed, which offer it
   made or closed, and the `seq` of the log line it became. `deliver_to` on a `choice` says where
-  the answer will go back to once delivery is someone's job (deliver-choice-answers-0099577f), and
-  is checked as a shape — http or https, a host, no credentials in the URL, no whitespace anywhere
+  the answer goes back to (see "Choices") and is checked as a shape — http or https, a host, no
+  credentials in the URL, no whitespace anywhere
   in it — because a typo
   in a callback fails at delivery time, far from the event that carried it and with only a delivery
   log to explain the missing answer. What is *not* filtered is where the host is: private, VPN and
@@ -126,9 +126,23 @@ notification needs; the model gets an ordinary transcript.
   conversation is the 404 rather than a peek at somebody else's run. It appends as an `assistant`
   entry authored by the source, which is what the projection hands back as the second
   round-trip's result.
-- Answering sends the choice to the source with retries and backoff, then holds it with a manual
-  retry button. The source is not holding a connection open, so answering does not wait for it to
-  be reachable.
+- An answered offer is sent back to its `deliver_to`: one POST with `{offer_id, conversation_id,
+  option_id, option_name, answered_at}` — the name as the offer had it, never as the request said —
+  and `Idempotency-Key` set to the offer id on every attempt, so a source that has seen the answer
+  once can tell a retry from a change of mind. The answer's POST does not wait for it: 201 lands
+  as soon as the entry is in the log, and the source is not holding a connection open. A loop
+  (internal/delivery) does the sending, 10 s per attempt; a non-2xx or a failed connection retries
+  at 1s, 2s, 4s, 8s, 16s and then every 60s until `delivery.window` (15m by default) has run out,
+  and then the delivery is `held`. Where an answer got to lives in `meta.deliveries[offer_id]` —
+  `pending`, `delivered` with its attempt count and time, or `held` with the last failure — and
+  because that is meta written through the store's atomic write, a restart resumes what was
+  pending and the conversation's log never mentions the delivery at all: a source nobody can reach
+  is invisible to the transcript and the model.
+- `POST /v1/offers/{id}/redeliver` is the held answer's manual retry: one forced attempt, its
+  outcome reported — delivered, or still held with the fresh reason, the attempt counted — without
+  restarting the ladder. 409 while an attempt for that offer is already running, so two clicks
+  cannot send twice; 404 for an offer with no delivery to force; and a record that is not held —
+  a pending one, which the ladder already owns — is reported without a second attempt.
 - The offer id is also the answer id. It links the answer to its question and dedups delivery,
   since a retry after a lost response can reach the source twice. For an offer a source made, that
   id is the `event_id` the source chose; for one the application asked for, it is minted here.
@@ -392,6 +406,9 @@ model:
   max_context_tokens: 0             # working window; 0 leaves a conversation the router's whole n_ctx
 compaction:
   method: tool                    # tool | text: how a handoff is asked for, see "Compaction"
+delivery:
+  window: 15m                     # how long an answered offer keeps being retried back to its
+                                  # source before the delivery holds for a manual retry, see "Choices"
 ```
 
 Precedence is flag, then environment, then file, then built-in default. One YAML document per
@@ -443,7 +460,8 @@ taken as text: bytes that are not valid UTF-8 are refused, never rewritten into 
 lists rows `{id, title, updated, last}` newest-touched first, `GET /v1/conversations/{id}` returns
 `{meta, entries}` in `seq` order, and `POST /v1/conversations/{id}/messages` appends a message and
 replies to it — `author` set by the server to `app`, never taken from the body. `POST
-/v1/conversations/{id}/answers` is the person's other write and carries the two ids of a choice.
+/v1/conversations/{id}/answers` is the person's other write and carries the two ids of a choice;
+`POST /v1/offers/{id}/redeliver` is the held delivery's manual retry, named by its offer id alone.
 `POST /v1/sources/events` is a source's, and carries the event protocol of `choice` and `outcome`.
 `POST /v1/sources/sessions/repoint` is a source renaming its own key for one of its conversations
 (see "Sources"). `POST /v1/sources/conversations` and
@@ -566,9 +584,9 @@ buttons disabled rather than absent: an offer can be ignored but not dismissed. 
 announced once to a screen reader through a visually hidden `aria-live` region, and the choice branch
 puts its text through `textContent` like everything else, so the rule `scripts/check` enforces still
 holds. What an answer's delivery did — pending, delivered, or held, with a *send to \<source\> again*
-button for a held one — is `deliver-choice-answers-0099577f`'s to render, and shows nothing until
-that ticket names the endpoint a retry would post to: `redeliverPath` in `web/app.js` is the one
-constant that turns the state on.
+button for a held one — is drawn under the answer from the conversation's own `meta.deliveries`, and
+the button posts to `/v1/offers/{id}/redeliver` and re-reads the conversation afterwards: the state
+on screen is the store's, never the page's guess about a POST.
 
 ## Container
 

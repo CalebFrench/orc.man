@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"strings"
 
+	"orc.man/internal/delivery"
 	"orc.man/internal/store"
 )
 
@@ -144,6 +145,35 @@ func (s *Server) handleAnswer(w http.ResponseWriter, r *http.Request) {
 		}
 		s.replyStoreError(w, "answer in conversation", id, err)
 		return
+	}
+
+	// Handing the answer to the notifier, which is one record in meta.deliveries:
+	// pending, stamped with the answer. This write is the whole of the handoff —
+	// the sending happens on internal/delivery's ticker, so an endpoint that hangs
+	// for ten seconds makes the source wait and never the person clicking the
+	// button. An offer with no deliver_to was asked by the model's own tool, and
+	// there is nowhere to send its answer: no record, nothing pending.
+	if offer.DeliverTo != "" {
+		if err := s.Store.UpdateMeta(id, func(m *store.Meta) error {
+			if m.Deliveries == nil {
+				m.Deliveries = make(map[string]store.Delivery)
+			}
+			// Set, not set-if-absent: one offer is answered once, so a record for
+			// this id can only be a stale one, and the answer that stands is the
+			// answer to deliver.
+			m.Deliveries[offerID] = store.Delivery{
+				Status:    delivery.StatusPending,
+				UpdatedAt: entry.TS,
+			}
+			return nil
+		}); err != nil {
+			// The answer stands in the log and the person got their 201; what
+			// failed is the record that would carry it out, which never became a
+			// delivery anyone could retry. It is a line for the log and nothing
+			// for the conversation: a source that never hears back is an
+			// operator's incident, not a line of the person's history.
+			s.warnf("record the delivery of offer %s in conversation %s: %v", offerID, id, err)
+		}
 	}
 
 	s.replyJSON(w, http.StatusCreated, answerReply{Entry: entry})

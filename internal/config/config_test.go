@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"orc.man/internal/compact"
+	"orc.man/internal/delivery"
 )
 
 // clearEnv leaves the environment with nothing that could supply a value, so
@@ -71,6 +72,8 @@ model:
   max_context_tokens: 8000
 compaction:
   method: text
+delivery:
+  window: 30m
 `)
 
 	got, err := Load(path)
@@ -87,6 +90,7 @@ compaction:
 			MaxContextTokens: 8000,
 		},
 		Compaction: Compaction{Method: "text"},
+		Delivery:   Delivery{Window: Duration(30 * time.Minute)},
 	}
 	if got != want {
 		t.Errorf("Load gave %+v, want %+v", got, want)
@@ -381,6 +385,9 @@ func TestTheDefaultsAreWhatTheApplicationStartsWith(t *testing.T) {
 		// A conversation that outgrows its window is carried on, and by default the
 		// handoff is asked for as one forced tool call rather than as prose.
 		{"compaction.method", got.Compaction.Method, DefaultCompactionMethod},
+		// An answered offer keeps trying its way back to the source for a quarter
+		// of an hour's ladder before the delivery holds for a manual retry.
+		{"delivery.window", got.Delivery.Window.Std(), DefaultDeliveryWindow.Std()},
 		// The key is the one value that is a secret, so the default is that
 		// there is none: no header, no credential in a file nobody wrote.
 		{"router.api_key", got.Router.APIKey, ""},
@@ -548,5 +555,39 @@ func TestCompactionMethodHasAKeyAndADefault(t *testing.T) {
 	if got.Compaction.Method != DefaultCompactionMethod {
 		t.Errorf("compaction.method = %q, want the built-in %q to stand: an empty value is no value",
 			got.Compaction.Method, DefaultCompactionMethod)
+	}
+}
+
+// delivery.window is spelled the same way the compaction default is: a key, a
+// default written in this package, and the package that acts on the value holding
+// its own copy of the same number — internal/delivery is the one that runs the
+// ladder, and this test is what keeps "about fifteen minutes" meaning one thing
+// in both. A file can lengthen the window or shorten it; an empty value leaves
+// the default standing, like every other key.
+func TestDeliveryWindowHasAKeyAndADefault(t *testing.T) {
+	if Default().Delivery.Window.Std() != delivery.DefaultWindow {
+		t.Errorf("delivery.window default = %v, want the notifier's own %v",
+			Default().Delivery.Window.Std(), delivery.DefaultWindow)
+	}
+
+	clearEnv(t)
+	got, err := Load(writeConfig(t, "delivery:\n  window: 1h\n"))
+	if err != nil {
+		t.Fatalf("Load delivery.window: %v", err)
+	}
+	if got.Delivery.Window.Std() != time.Hour {
+		t.Errorf("delivery.window = %v, want 1h", got.Delivery.Window.Std())
+	}
+
+	// Zero, not the empty string: a Duration writes "unset" as 0 (duration.go),
+	// and a written-out empty string is a value no timeout parses.
+	clearEnv(t)
+	got, err = Load(writeConfig(t, "delivery:\n  window: 0\n"))
+	if err != nil {
+		t.Fatalf("Load delivery.window 0: %v", err)
+	}
+	if got.Delivery.Window != DefaultDeliveryWindow {
+		t.Errorf("delivery.window = %v, want the built-in %v to stand: a zero duration is no duration",
+			got.Delivery.Window, DefaultDeliveryWindow)
 	}
 }

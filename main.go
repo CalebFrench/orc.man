@@ -22,6 +22,7 @@ import (
 	"orc.man/internal/authz"
 	"orc.man/internal/compact"
 	"orc.man/internal/config"
+	"orc.man/internal/delivery"
 	"orc.man/internal/model"
 	"orc.man/internal/server"
 	"orc.man/internal/store"
@@ -343,10 +344,21 @@ func serve(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("listen %s: %w", cfg.Server.Listen, err)
 	}
 
+	handler, notifier := newMux(cfg, dataDir, mc, tokens, strategy)
 	srv := &http.Server{
-		Handler:           newMux(cfg, dataDir, mc, tokens, strategy),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
+
+	// The delivery loop starts with the server and stops with it: answers answered
+	// while it was down are attempted on its first walk, and answers answered
+	// after its last are attempted by the next process, because the pending
+	// records are meta state and not goroutines. Bounded by the per-request
+	// timeout, like everything else about it: `docker stop`'s ten seconds still
+	// close the listener first.
+	runCtx, stopDelivering := context.WithCancel(ctx)
+	defer stopDelivering()
+	go notifier.Run(runCtx)
 
 	errs := make(chan error, 1)
 	go func() {
@@ -455,16 +467,25 @@ func modelClient(cfg config.Config) (*model.Client, error) {
 // store is built for both the endpoints and the cut-overs: two Store values over one
 // directory would be two sets of in-memory locks over one set of logs.
 //
+// The notifier the endpoints hand answers to comes back alongside the handler, over
+// that same store — serve starts it and stops it with the process. It is returned
+// rather than started here because newMux assembles a surface and starts nothing:
+// a test of the endpoints gets the loop wired but idle, and attempts only what a
+// test walks it through.
+//
 // The mux comes back wrapped in server.RejectDotSegments, and the wrap belongs
 // here rather than inside Register because that is where the whole surface is
 // assembled: a path carrying "." or ".." is refused before ServeMux can clean
 // it into the path of something else and redirect — see static.go.
-func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.Tokens, strategy compact.Strategy) http.Handler {
+func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.Tokens, strategy compact.Strategy) (http.Handler, *delivery.Notifier) {
 	mux := http.NewServeMux()
 	st := store.New(dataDir)
+	notifier := delivery.New(st)
+	notifier.Window = cfg.Delivery.Window.Std()
 	srv := server.New(st, mc)
 	srv.Tokens = tokens
 	srv.Web = webFS
+	srv.Deliver = notifier
 	// A nil strategy is a caller that asked for no compaction, and the server then lets a
 	// conversation grow, which is what it did before compaction existed.
 	if strategy != nil {
@@ -475,5 +496,5 @@ func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.T
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprintf(w, "ok data_dir=%s model=%s\n", dataDir, cfg.Model.Default)
 	})
-	return server.RejectDotSegments(mux)
+	return server.RejectDotSegments(mux), notifier
 }

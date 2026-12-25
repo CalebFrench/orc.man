@@ -56,6 +56,15 @@ const (
 	DefaultTimeout = Duration(60 * time.Second)
 )
 
+// DefaultDeliveryWindow is delivery.window: how long an answer keeps trying its
+// way back to the source before the delivery rests in `held`. The ladder's own
+// shape — 1s, 2s, 4s, 8s, 16s, then 60s — is not a config value; the window is
+// the knob. The number mirrors delivery.DefaultWindow on purpose and a test keeps
+// the two from drifting (config_test.go), the way the compaction default is kept
+// against compact's own list: this package names defaults and does not reach into
+// the packages that act on them.
+const DefaultDeliveryWindow = Duration(15 * time.Minute)
+
 // DefaultMaxContextTokens is 0, which says there is no working window: a
 // conversation gets the whole context the router reports for its model until
 // somebody asks for less of it.
@@ -78,6 +87,7 @@ type Config struct {
 	Router     Router     `yaml:"router"`
 	Model      Model      `yaml:"model"`
 	Compaction Compaction `yaml:"compaction"`
+	Delivery   Delivery   `yaml:"delivery"`
 }
 
 // Server is how the process faces its host.
@@ -124,6 +134,16 @@ type Compaction struct {
 	Method string `yaml:"method"`
 }
 
+// Delivery is how long an answered offer's answer keeps being retried back at the
+// source's deliver_to. The retry loop itself is internal/delivery; this is the one
+// number a deployment might want to change.
+type Delivery struct {
+	// Window is the total retry window: the ladder runs until the wait scheduled
+	// for the next attempt reaches it, and then the delivery holds for a manual
+	// retry. 0 leaves the default standing, the way every other key does.
+	Window Duration `yaml:"window"`
+}
+
 // Default is the built-in configuration: what Load returns when no source
 // supplies a value.
 func Default() Config {
@@ -136,6 +156,7 @@ func Default() Config {
 			MaxContextTokens: DefaultMaxContextTokens,
 		},
 		Compaction: Compaction{Method: DefaultCompactionMethod},
+		Delivery:   Delivery{Window: DefaultDeliveryWindow},
 	}
 }
 
@@ -259,5 +280,8 @@ func (c *Config) merge(f Config) {
 	}
 	if f.Compaction.Method != "" {
 		c.Compaction.Method = f.Compaction.Method
+	}
+	if f.Delivery.Window != 0 {
+		c.Delivery.Window = f.Delivery.Window
 	}
 }
