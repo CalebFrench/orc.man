@@ -242,7 +242,15 @@ func (s *Server) Register(mux *http.ServeMux) {
 	if s.Web != nil {
 		var site http.Handler = s.handleSite()
 		if s.loginEnabled() {
-			site = auth.RequireUser(s.Sessions, requireLoginRedirect)(site)
+			gated := auth.RequireUser(s.Sessions, requireLoginRedirect)(site)
+			shell := site
+			site = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if PublicShell[r.URL.Path] {
+					shell.ServeHTTP(w, r)
+					return
+				}
+				gated.ServeHTTP(w, r)
+			})
 		}
 		mux.Handle("GET /", site)
 	}

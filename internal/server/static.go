@@ -48,6 +48,32 @@ const ManifestName = "manifest.webmanifest"
 // which is the type of the extension the build packed.
 const ManifestContentType = "application/manifest+json"
 
+// ServiceWorkerName and IconName are the other two site files a browser asks for
+// on its own initiative rather than because the person navigated to them: the
+// registration in app.js names the first, the manifest names the second.
+const (
+	ServiceWorkerName = "sw.js"
+	IconName          = "icon.svg"
+)
+
+// PublicShell are the site paths served without a session when a login is
+// configured, because the browser asks for them before one exists: the manifest
+// loader and the service worker registration run on the unauthenticated
+// document, and a 302 to the login form is what Chrome reports back as
+// "Manifest: Line: 1, column: 1, Syntax error" - and a worker script that
+// redirects is a registration that fails, so nothing installs.
+//
+// What is here is chosen by who fetches it, not by how innocent it looks: the
+// page itself, /, stays behind the session, because that one is a document a
+// person reads and nothing loads before the login that needs it. None of these
+// three carries a secret - a name, two colours, an icon and static script - and
+// every path that reads or writes state is under /v1, gated separately.
+var PublicShell = map[string]bool{
+	"/" + ManifestName:      true,
+	"/" + ServiceWorkerName: true,
+	"/" + IconName:          true,
+}
+
 // handleSite is the static route: an http.FileServer over the site directory
 // with one name answered by hand. "/" finds index.html the way FileServer
 // serves a directory index, and the content type comes from the extension of
