@@ -1,5 +1,6 @@
-// The service worker of the installed shell: pass-through on fetch, and the
-// two push listeners the offer notifications need.
+// The service worker of the installed shell: pass-through on fetch, the two
+// push listeners the offer notifications need, and the click that turns any
+// notification — push's or the page's own — back into an open conversation.
 //
 // The fetch half is unchanged from the version that had nothing else to do:
 // respondWith is never called and no stored copy of the site is ever read,
@@ -9,10 +10,18 @@
 //
 // What the worker is for is the events a page cannot hear while it is shut:
 // the push service waking it when an offer arrives, and the tap of the
-// notification that wake-up shows. That is all this file adds; the payload
-// arrives already shaped by internal/push — title, prompt, conversation_id,
-// offer_id — and the worker turns it into exactly one notification and, on
-// a click, one window showing the conversation that asked.
+// notification that wake-up shows. The payload arrives already shaped by
+// internal/push — title, prompt, conversation_id, offer_id — and the worker
+// turns it into exactly one notification and, on a click, one window showing
+// the conversation that asked.
+//
+// The same click handler answers the notification the page raises for itself
+// while it is open (see notifyConversation in app.js): the page shows it
+// through this registration, which is the call that behaves the same installed
+// and in a tab, and the worker is what turns that tap back into "open that
+// conversation" on a screen. The local half needs no push service, no VAPID
+// keys and no subscription — it is the watchable half; reaching a device that
+// is not looking stays the push listeners' work.
 "use strict";
 
 // Take effect without waiting for the old tabs to close, and take control of
@@ -31,8 +40,8 @@ self.addEventListener("activate", (event) => {
 // The pass-through itself: a fetch listener that never calls respondWith.
 // Registering the listener is the point (it is the worker's handshake with
 // the page's future); doing nothing with the event is the promise — no read
-// of a stored copy, no mirrored site, nothing the transcript could quietly
-// be rendered from while the server is away.
+// of a stored copy, no mirrored site, nothing the transcript could quietly be
+// rendered from while the server is away.
 self.addEventListener("fetch", () => {});
 
 // A wake-up from the push service. The payload is what internal/push
@@ -62,22 +71,46 @@ self.addEventListener("push", (event) => {
   );
 });
 
-// The tap. A window already on that conversation is only focused; a window
-// on another one is focused and taken there, because a click on "this is
-// waiting for you" is a request to look at it, and a focus that left the old
-// transcript up would be a click that did half its job. No window at all
-// gets one, with the id as a query the page honours at boot — see app.js:
-// an opened-from-a-notification id beats the one localStorage remembers.
+// The tap. Two kinds of notification reach it and they mean the same thing, so
+// one handler answers both — two listeners would be two windows, or two
+// navigations, for one tap. Push's carries `conversationID`, the field
+// internal/push marshals; the page's own beat carries `id`, which is all the
+// page knows a conversation by. Whichever it is, the notification closes, and
+// the conversation it names is what the next window shows.
+//
+// A window already on that conversation is only focused. A window on something
+// else is told, when it can be told: post the id and focus it, and the page
+// opens the conversation through its own row-selection path, drawer included,
+// with no reload — the answer for the tab that raised the notice in the first
+// place. A window that cannot take a message is focused and navigated instead,
+// because a focus that left the old transcript up would be a click that did
+// half its job. No window at all gets one, with the id as a query the page
+// honours at boot — see app.js: an opened-from-a-notification id beats the one
+// localStorage remembers. A notification with no id on it is a bare "open the
+// app": focus what is there, or open the start page. The fetch pass-through
+// above is untouched by any of this — no cache, no interception, same as
+// always.
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const id = (event.notification.data && event.notification.data.conversationID) || "";
+  const data = event.notification.data || {};
+  const pushID = typeof data.conversationID === "string" ? data.conversationID : "";
+  const localID = typeof data.id === "string" ? data.id : "";
+  const id = pushID !== "" ? pushID : localID;
   const target = id ? "/?c=" + encodeURIComponent(id) : "/";
   event.waitUntil(
     self.clients.matchAll({type: "window", includeUncontrolled: true}).then((windows) => {
       const already = windows.find((client) => client.url === new URL(target, self.location).href);
       if (already) return already.focus();
-      const any = windows[0];
-      if (any) return any.focus().then(() => any.navigate(target));
+      const client = windows[0];
+      if (client && id !== "" && typeof client.postMessage === "function") {
+        // The page's own half: the row tap's path, drawer and all. Where the
+        // window cannot answer for itself the navigation below is the answer,
+        // so a tap never leaves a person looking at the transcript they were
+        // already on.
+        client.postMessage({conversation: id});
+        return client.focus();
+      }
+      if (client) return client.focus().then(() => client.navigate(target));
       return self.clients.openWindow(target);
     }),
   );
