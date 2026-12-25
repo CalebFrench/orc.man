@@ -34,6 +34,11 @@
 // fresh conversation, named by the server, opens in its place.
 const storageKey = "orc.man.conversation";
 
+// The drawer's open/closed state rides in localStorage beside the conversation
+// id, so reopening the page restores both halves of where it was left; the one
+// exception is a direct link to a conversation, which opens closed (see boot).
+const drawerStorageKey = "orc.man.drawer";
+
 const state = {
   id: "", // the conversation's id: localStorage's, or one just created
   title: "", // the conversation's name: the header above the transcript, and the status line
@@ -41,6 +46,7 @@ const state = {
   liveOffer: "", // meta.live_offer: the one offer a click can still answer
   deliveries: {}, // meta.deliveries: how each offer's answer got back, by offer id
   conversations: [], // the list's rows: {id, title, updated, last}, touched newest first
+  drawerOpen: false, // the left drawer; setDrawer is the only writer of this and of the DOM it means
   sending: false, // one turn at a time, because there is one log
   streaming: null, // the in-flight turn's deltas so far, or null before the first one
   status: "", // the small line: the title, and what the last call measured
@@ -55,6 +61,17 @@ const input = document.getElementById("input");
 const conversationsEl = document.getElementById("conversations");
 const chatTitleEl = document.getElementById("chat-title");
 const newChatBtn = document.getElementById("new-chat");
+const drawerEl = document.getElementById("drawer");
+const menuBtn = document.getElementById("menu");
+const backdropEl = document.getElementById("backdrop");
+const mainEl = document.querySelector("main");
+const mastheadEl = document.getElementById("masthead");
+
+// The drawer breakpoint, named on the JS side of the pair: 60rem is the same
+// width the one media query at the bottom of app.css names — the viewport wide
+// enough to hold the list beside the transcript permanently, where the drawer
+// is a standing column rather than a modal toggle. Change one, change the other.
+const wideViewport = window.matchMedia("(min-width: 60rem)");
 
 // roleLabels names the roles that reach the ordinary line. A choice is not among them:
 // it is a block of its own (see renderOffer), and the word it answers to on the screen
@@ -477,6 +494,15 @@ function render() {
 // GET /v1/conversations for anything else that wants it; the row stops
 // printing it.
 function renderConversations() {
+  // An empty list says so; a blank drawer would read as a broken one.
+  if (state.conversations.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "drawer-empty";
+    empty.textContent = "No conversations yet. Start one with New chat.";
+    conversationsEl.replaceChildren(empty);
+    return;
+  }
+
   const rows = state.conversations.map((row) => {
     const tab = document.createElement("button");
     tab.type = "button";
@@ -545,6 +571,92 @@ async function deleteConversation(id) {
   await newConversation();
 }
 
+// setDrawer is the only thing that moves the drawer. Open or closed, every
+// path — the hamburger, Escape, the backdrop, a tapped row, a new chat — comes
+// through here, so the body class, the button's aria-expanded, the inert pair
+// and the stored state cannot disagree about which one this is. On a viewport
+// wide enough for both the list and the transcript the drawer counts as shown
+// whatever the stored toggle says: not modal, no backdrop, nothing behind it
+// inert, because there is a place for everything on screen at once.
+function setDrawer(open) {
+  state.drawerOpen = open;
+  const wide = wideViewport.matches;
+  const shown = open || wide;
+  const modal = open && !wide;
+  document.body.classList.toggle("drawer-open", open);
+  menuBtn.setAttribute("aria-expanded", String(open));
+  drawerEl.setAttribute("aria-hidden", String(!shown));
+  drawerEl.inert = !shown; // the reader's and the keyboard's "not here"
+  // Behind a modal drawer the chat is "not here" too — region by region, with
+  // the top bar the one exception. inert covers the whole subtree, and the
+  // hamburger lives inside #masthead inside main: inerting main as a whole
+  // would take the button that opens the drawer out of the hit test and the
+  // tab order along with everything else behind it, so nothing on the bar
+  // could close what the bar opened.
+  for (const region of mainEl.children) region.inert = modal && region !== mastheadEl;
+  backdropEl.hidden = !modal;
+  if (open) drawerEl.scrollTop = 0; // the newest row sits at the top on every open
+  localStorage.setItem(drawerStorageKey, open ? "1" : "0");
+}
+
+// The two gestures, each with the focus it owes: opening moves focus into the
+// drawer, and every close returns it to the hamburger — the control that
+// opened it — rather than dumping it on document.body.
+function openDrawer() {
+  setDrawer(true);
+  drawerEl.focus();
+}
+
+function closeDrawer() {
+  setDrawer(false);
+  menuBtn.focus();
+}
+
+function toggleDrawer() {
+  if (state.drawerOpen) {
+    closeDrawer();
+  } else {
+    openDrawer();
+  }
+}
+
+menuBtn.addEventListener("click", toggleDrawer);
+backdropEl.addEventListener("click", closeDrawer);
+
+// Escape closes the open drawer; with it closed, Escape is left alone.
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && state.drawerOpen) closeDrawer();
+});
+
+// The focus trap for the open, modal drawer: Tab from the last control in the
+// drawer wraps to the first, Shift+Tab the other way, so the transcript behind
+// cannot collect a tab stop — it is inert while the drawer is modal, which is
+// the same promise a pointer gets. On a wide viewport the drawer is not modal
+// and Tab is left to walk the whole page.
+drawerEl.addEventListener("keydown", (event) => {
+  if (event.key !== "Tab" || !state.drawerOpen || wideViewport.matches) return;
+  const focusables = drawerEl.querySelectorAll("button:not([disabled]), a[href], input, textarea");
+  if (focusables.length === 0) {
+    event.preventDefault();
+    drawerEl.focus();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (event.shiftKey && (document.activeElement === first || document.activeElement === drawerEl)) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+});
+
+// Crossing the breakpoint — rotating a tablet — changes what "open" means
+// (modal toggle or standing column) without changing the person's choice, so
+// the whole state is recomputed when the media query flips.
+wideViewport.addEventListener("change", () => setDrawer(state.drawerOpen));
+
 // api sends one request and returns the parsed body. A refusal keeps the
 // server's own words — error, and for a failed model call detail — because
 // those are what a person has to read; the status rides along for the one
@@ -602,9 +714,10 @@ function statusNote(tokens) {
 // openConversation resumes the stored conversation when the store still has
 // it, and asks for a new one when it does not — with no title, so the server
 // names it. A store that cannot be reached is not a store that has lost the
-// id: the line says so and the id stays.
-async function openConversation() {
-  const stored = localStorage.getItem(storageKey);
+// id: the line says so and the id stays. The hint is the direct link's id (see
+// boot): where one is present it is resumed in place of the stored one.
+async function openConversation(idHint) {
+  const stored = idHint || localStorage.getItem(storageKey);
   if (stored) {
     try {
       const doc = await api("GET", "/v1/conversations/" + encodeURIComponent(stored));
@@ -657,7 +770,21 @@ let selectToken = 0;
 // hanging up mid-stream stores a partial reply, and an install demo has no
 // business doing that to somebody's answer on their behalf.
 async function selectConversation(id) {
-  if (state.sending || id === state.id) return;
+  if (id === state.id) {
+    closeDrawer(); // the row already open: dismissing the drawer was the whole tap
+    return;
+  }
+  if (state.sending) {
+    // Opening mid-turn stays refused — hanging up a stream stores a partial
+    // reply, and an install demo has no business doing that to somebody's
+    // answer on their behalf — but the tap is not left silent: the drawer
+    // steps aside as it would for any row, and the small line says why the
+    // transcript did not change.
+    closeDrawer();
+    state.status = "a turn is still answering — open that row when it finishes";
+    render();
+    return;
+  }
   const token = ++selectToken;
   try {
     const doc = await api("GET", "/v1/conversations/" + encodeURIComponent(id));
@@ -671,6 +798,7 @@ async function selectConversation(id) {
     state.status = statusNote(doc.meta && doc.meta.last_prompt_tokens);
     localStorage.setItem(storageKey, id);
     render();
+    closeDrawer(); // opening a row from the drawer closes it: the transcript is the screen now
   } catch (err) {
     if (token !== selectToken) return;
     state.failure = "could not open the conversation: " + describe(err);
@@ -710,6 +838,13 @@ async function newConversation() {
     state.status = statusNote();
     localStorage.setItem(storageKey, created.id);
     render();
+    // The drawer steps aside before the composer takes focus: the composer is
+    // one of the regions main leaves inert while the drawer is open modally,
+    // so the focus below would land nowhere while the transcript stays
+    // covered. Closing first stays correct with the top bar the one region
+    // left live — the hamburger — because it is the composer, not the bar,
+    // that needs to be reachable here.
+    setDrawer(false);
     input.focus();
     await loadConversations();
   } catch (err) {
@@ -905,12 +1040,21 @@ if ("serviceWorker" in navigator) {
 }
 
 // A boot that cannot reach the server is a line in the transcript, not a
-// silent page.
-openConversation()
+// silent page. A link that names a conversation (/?c=<id>) is opened directly
+// and with the drawer closed — whoever followed it came for one transcript,
+// not for the list — and it becomes the resumed conversation from here on, the
+// same as a row tap made it. Any other load restores what was left: the
+// conversation localStorage resumes as it always has, and the drawer opens
+// open if that is how it was closed.
+const directLink = new URLSearchParams(window.location.search).get("c") || "";
+if (directLink) localStorage.setItem(storageKey, directLink);
+
+openConversation(directLink)
   .catch((err) => {
     state.failure = "could not open the conversation: " + describe(err);
   })
   .finally(() => {
     render();
     loadConversations();
+    setDrawer(directLink === "" && localStorage.getItem(drawerStorageKey) === "1");
   });

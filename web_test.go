@@ -1020,3 +1020,369 @@ func TestTranscriptHeaderNamesTheConversation(t *testing.T) {
 	wantIn(t, "app.js", app, `document.getElementById("chat-title")`)
 	wantIn(t, "render", jsFunctionBody(t, app, "render"), "chatTitleEl.textContent = state.title;")
 }
+
+// TestDrawerMarkupPinsTheHamburgerAndTheDrawer pins the shell of the moved
+// list across the files the plan said it lives in: a real typed <button> in
+// the top bar carrying aria-label and aria-expanded (the reader's record of
+// whether the drawer is open rides the button), a <nav> drawer that starts
+// aria-hidden and inert and holds #conversations inside it, and a backdrop
+// element between the drawer and main for the click-outside path. The chat's
+// own title heading still sits directly above the transcript — the drawer
+// moved the list out of that column, nothing else in it.
+func TestDrawerMarkupPinsTheHamburgerAndTheDrawer(t *testing.T) {
+	html := readSiteFile(t, "web/index.html")
+
+	menuAt := strings.Index(html, `id="menu"`)
+	if menuAt < 0 {
+		t.Fatal(`index.html has no #menu: the top bar lost its hamburger`)
+	}
+	tagStart := strings.LastIndex(html[:menuAt], "<button")
+	if tagStart < 0 {
+		t.Fatal("#menu is not on a <button>")
+	}
+	tag := html[tagStart : menuAt+strings.Index(html[menuAt:], ">")+1]
+	for _, want := range []string{
+		`type="button"`,         // not a submit button wearing an icon
+		`aria-label=`,           // an icon alone names nothing to a reader
+		`aria-expanded="false"`, // it starts collapsed, and the attribute says so
+		`aria-controls="drawer"`,
+	} {
+		if !strings.Contains(tag, want) {
+			t.Errorf("the hamburger tag %q does not carry %s", tag, want)
+		}
+	}
+
+	drawerAt := strings.Index(html, `id="drawer"`)
+	if drawerAt < 0 {
+		t.Fatal(`index.html has no #drawer`)
+	}
+	navStart := strings.LastIndex(html[:drawerAt], "<nav")
+	navTag := html[navStart : drawerAt+strings.Index(html[drawerAt:], ">")+1]
+	for _, want := range []string{`aria-label="Conversations"`, `aria-hidden="true"`, `inert`, `tabindex="-1"`} {
+		if !strings.Contains(navTag, want) {
+			t.Errorf("the drawer tag %q does not carry %s: closed means hidden from the reader and out of the tab order", navTag, want)
+		}
+	}
+	listAt := strings.Index(html, `id="conversations"`)
+	navEnd := strings.Index(html, `</nav>`)
+	if !(drawerAt < listAt && listAt < navEnd) {
+		t.Error("#conversations does not sit inside the drawer: the ticket moved the list, not a second copy of it")
+	}
+	backdropAt := strings.Index(html, `id="backdrop"`)
+	mainAt := strings.Index(html, "<main")
+	if !(navEnd < backdropAt && backdropAt < mainAt) {
+		t.Error("#backdrop is not between the drawer and main: the click-outside layer needs to cover the page, not the list")
+	}
+	if !strings.Contains(html[backdropAt:backdropAt+strings.Index(html[backdropAt:], ">")], "hidden") {
+		t.Error("#backdrop is not hidden in the markup: it starts with the drawer closed")
+	}
+}
+
+// TestDrawerCSSStacksVerticallyAtOneNamedBreakpoint pins the drawer's look to
+// the ticket's demands: off-canvas by transform and slid in on a class, one
+// row per conversation stacked vertically with the drawer itself scrolling,
+// no sideways scroll anywhere on the page, the measures held in named custom
+// properties rather than scattered numbers, the wide-viewport breakpoint
+// stated by exactly one media query that hides the hamburger where the list
+// stands open permanently, and the delete control still styled inside the row.
+func TestDrawerCSSStacksVerticallyAtOneNamedBreakpoint(t *testing.T) {
+	css := readSiteFile(t, "web/app.css")
+
+	if n := strings.Count(css, "@media (min-width: 60rem)"); n != 1 {
+		t.Errorf("app.css states the wide-viewport breakpoint %d times, want exactly one media query", n)
+	}
+	at := strings.Index(css, "@media (min-width: 60rem)")
+	if at < 0 {
+		t.Fatal("app.css has no wide-viewport media query")
+	}
+	wide, ok := jsBlock(css, at)
+	if !ok {
+		t.Fatal("the wide-viewport media query is not a balanced block")
+	}
+	wantIn(t, "the wide-viewport query", wide,
+		".hamburger", // nothing to toggle where the list is permanent
+		"display: none",
+		"#drawer",
+		"position: static", // a standing column, not a fixed overlay
+		"transform: none",
+	)
+
+	wantIn(t, "app.css", css,
+		"transform: translateX(-100%)", // off-canvas by default
+		"transition: transform",        // and it slides
+		"body.drawer-open #drawer",     // one class opens it
+		"transform: translateX(0)",
+		"overflow-y: auto",       // the drawer scrolls when a hundred chats outgrow the screen
+		"flex-direction: column", // the rows stack, newest first
+		"--drawer-width",         // its measure, named once
+		"--masthead-height",      // and where it starts below the top bar, named once
+		".backdrop",
+		".conversation-delete", // the delete keeps its own look inside a drawer row
+	)
+	// The old horizontal strip is gone for good: nothing in the sheet may ask
+	// for sideways scroll — with 100 conversations "no sideways scroll anywhere"
+	// is the criterion, and an overflow-x on the list is how it used to happen.
+	if strings.Contains(css, "overflow-x") {
+		t.Error("app.css still scrolls something sideways: the drawer replaced the sideways strip")
+	}
+}
+
+// TestTheDrawerHasExactlyOneSetter pins the state discipline the plan asked
+// for: one drawerOpen in state, and one setDrawer that is the only writer of
+// it and the only thing that mutates the DOM classes, attributes and storage
+// the open/closed fact is made of — so the Escape, backdrop, button, row-tap
+// and boot-restore paths cannot disagree. Every close returns focus to the
+// hamburger; opening moves focus into the drawer.
+func TestTheDrawerHasExactlyOneSetter(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+
+	if !strings.Contains(app, "drawerOpen: false") {
+		t.Error("state carries no drawerOpen: the open/closed fact lives somewhere setDrawer cannot own")
+	}
+	set := jsFunctionBody(t, app, "setDrawer")
+	wantIn(t, "setDrawer", set,
+		"state.drawerOpen = open",
+		`document.body.classList.toggle("drawer-open", open)`,
+		`menuBtn.setAttribute("aria-expanded", String(open))`,
+		`drawerEl.setAttribute("aria-hidden", String(!shown))`,
+		"drawerEl.inert = !shown",
+		"for (const region of mainEl.children) region.inert = modal && region !== mastheadEl;",
+		"backdropEl.hidden = !modal",
+		"if (open) drawerEl.scrollTop = 0;", // the newest row is on screen on every open, not just the first
+		`localStorage.setItem(drawerStorageKey, open ? "1" : "0")`,
+		"const modal = open && !wide", // wide means the drawer is never modal, never a trap
+	)
+	if n := strings.Count(app, `"drawer-open"`); n != 1 {
+		t.Errorf(`app.js names the "drawer-open" class %d times, want once, inside setDrawer — the one writer keeps every path honest`, n)
+	}
+	if n := strings.Count(app, "state.drawerOpen ="); n != 1 {
+		t.Errorf("app.js writes state.drawerOpen %d times, want once, inside setDrawer", n)
+	}
+
+	wantIn(t, "closeDrawer", jsFunctionBody(t, app, "closeDrawer"), "setDrawer(false)", "menuBtn.focus()")
+	wantIn(t, "openDrawer", jsFunctionBody(t, app, "openDrawer"), "setDrawer(true)", "drawerEl.focus()")
+	wantIn(t, "toggleDrawer", jsFunctionBody(t, app, "toggleDrawer"), "closeDrawer()", "openDrawer()")
+	wantIn(t, "the button and backdrop wiring", app,
+		`menuBtn.addEventListener("click", toggleDrawer)`,
+		`backdropEl.addEventListener("click", closeDrawer)`,
+	)
+
+	escAt := strings.Index(app, `document.addEventListener("keydown"`)
+	if escAt < 0 {
+		t.Fatal("nothing listens for Escape: the drawer would not close from the keyboard")
+	}
+	esc, ok := jsBlock(app, escAt)
+	if !ok {
+		t.Fatal("the Escape handler is not a balanced block")
+	}
+	wantIn(t, "the Escape path", esc,
+		`event.key === "Escape"`,
+		"state.drawerOpen", // only while it is open — with it closed Escape is left alone
+		"closeDrawer()",    // and it closes through the closer that returns focus to the hamburger
+	)
+}
+
+// TestTheHamburgerStaysLiveWhileTheDrawerIsOpen pins the one thing a DOM
+// without hit-testing cannot see: inert covers the whole subtree it lands on,
+// and #menu lives inside #masthead inside main — so the modal state must
+// inert the chat region by region and never main as a whole, or the button
+// that opened the drawer is swallowed by it and cannot close it on exactly
+// the phone widths this drawer exists for. The top bar is the one region of
+// main a tap must still reach while the drawer is up, which is what app.css
+// promises where the drawer and the backdrop stop at --masthead-height.
+func TestTheHamburgerStaysLiveWhileTheDrawerIsOpen(t *testing.T) {
+	html := readSiteFile(t, "web/index.html")
+	menuAt, headerAt := strings.Index(html, `id="menu"`), strings.Index(html, `<header id="masthead"`)
+	if menuAt < 0 || headerAt < 0 {
+		t.Fatal("the hamburger or the masthead is gone from the markup")
+	}
+	closeAt := strings.Index(html[headerAt:], "</header>")
+	if closeAt < 0 || !(headerAt < menuAt && menuAt < headerAt+closeAt) {
+		t.Error("#menu is not inside #masthead: the top bar the modal drawer leaves live would be some other element")
+	}
+
+	app := readSiteFile(t, "web/app.js")
+	wantIn(t, "app.js", app, `const mastheadEl = document.getElementById("masthead");`)
+	set := jsFunctionBody(t, app, "setDrawer")
+	wantIn(t, "setDrawer", set,
+		"for (const region of mainEl.children) region.inert = modal && region !== mastheadEl;",
+	)
+	if strings.Contains(set, "mainEl.inert =") {
+		t.Error("setDrawer inerting main as a whole: #menu is inside it, so an open drawer would swallow its own hamburger")
+	}
+}
+
+// TestTheOpenDrawerTrapsTabOnNarrowViewports pins the focus trap for the open
+// state: Tab from the drawer's last control wraps to its first and Shift+Tab
+// back, while the transcript behind is inert, so a keyboard reader cannot
+// reach it. On a wide viewport the drawer is not modal and the trap stands
+// down; crossing the breakpoint recomputes the whole state rather than
+// leaving a stale backdrop or a stale inert.
+func TestTheOpenDrawerTrapsTabOnNarrowViewports(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+
+	trapAt := strings.Index(app, `drawerEl.addEventListener("keydown"`)
+	if trapAt < 0 {
+		t.Fatal("the drawer has no keydown listener: nothing keeps Tab inside it while it is open")
+	}
+	trap, ok := jsBlock(app, trapAt)
+	if !ok {
+		t.Fatal("the drawer's keydown handler is not a balanced block")
+	}
+	wantIn(t, "the drawer's Tab trap", trap,
+		`event.key !== "Tab"`,
+		"!state.drawerOpen",
+		"wideViewport.matches",                     // wide: not modal, Tab walks the page
+		`querySelectorAll("button:not([disabled])`, // every live control of every row, delete included
+		"event.preventDefault()",
+		"first.focus()",
+		"last.focus()",
+		"event.shiftKey", // the two wrap directions are told apart
+	)
+	// The trap listens on the drawer, not the document: a closed drawer must
+	// not intercept Tab from the composer, and with it open focus is inside.
+	if strings.Contains(app, `document.addEventListener("keydown", (event) => {\n  if (event.key !== "Tab"`) {
+		t.Error("the Tab trap listens on the document: a closed drawer would intercept Tab from the page")
+	}
+
+	// The breakpoint is named once per side of the pair, and the pair is the
+	// same width: CSS hides the hamburger and stands the list open at exactly
+	// the width app.js stops treating the drawer as modal.
+	if n := strings.Count(app, `"(min-width: 60rem)"`); n != 1 {
+		t.Errorf("app.js states the wide-viewport matchMedia query %d times, want one constant read by every path", n)
+	}
+	if !strings.Contains(readSiteFile(t, "web/app.css"), "@media (min-width: 60rem)") {
+		t.Error("app.css's breakpoint and app.js's matchMedia must name the same 60rem")
+	}
+	wantIn(t, "the breakpoint recompute", app,
+		`wideViewport.addEventListener("change", () => setDrawer(state.drawerOpen));`,
+	)
+}
+
+// TestDrawerStateSurvivesReloadAndDirectLinksOpenClosed pins what a reload
+// restores and what a link does: the conversation already persisted resumes
+// (that was true before this ticket and still is), the drawer reopens open if
+// that is how it was closed — the toggle rides localStorage beside the id —
+// and a link naming a conversation (/?c=<id>) opens that conversation with
+// the drawer closed, because the person following it came for one transcript.
+func TestDrawerStateSurvivesReloadAndDirectLinksOpenClosed(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+
+	wantIn(t, "app.js", app,
+		`const drawerStorageKey = "orc.man.drawer";`,
+		`const directLink = new URLSearchParams(window.location.search).get("c") || "";`,
+		`if (directLink) localStorage.setItem(storageKey, directLink);`,
+		`openConversation(directLink)`,
+		`setDrawer(directLink === "" && localStorage.getItem(drawerStorageKey) === "1");`,
+	)
+	// The restore runs after the conversation resolved — the boot's finally —
+	// so it cannot open the drawer onto a transcript that failed to load.
+	boot := app[strings.Index(app, `openConversation(directLink)`):]
+	resolved, restored := strings.Index(boot, ".finally("), strings.Index(boot, `setDrawer(directLink === ""`)
+	if resolved < 0 || restored < resolved {
+		t.Error("the drawer's restored state is applied before the boot's conversation settles")
+	}
+
+	// The resume opens the hint in place of the stored id, and only when there
+	// is no hint does it read the stored one.
+	if !strings.Contains(app, "async function openConversation(idHint)") {
+		t.Error("openConversation takes no hint: a direct link has nowhere to hand its conversation")
+	}
+	wantIn(t, "openConversation", jsFunctionBody(t, app, "openConversation"),
+		"const stored = idHint || localStorage.getItem(storageKey);",
+	)
+}
+
+// TestOpeningAConversationPutsTheDrawerAway pins the row-tap path: a tap on a
+// row opens that conversation and closes the drawer, a tap on the row already
+// open only dismisses the drawer, and a new chat steps the drawer aside
+// before the composer takes focus — the composer is one of main's inert
+// regions behind a modal drawer, so the focus below the close is why the
+// close comes first. A tap while a turn streams is still no open, but it is
+// no longer a silent one: the drawer goes away and the status line says why.
+// The row builder itself still wires only the chip to select and only the
+// delete to delete.
+func TestOpeningAConversationPutsTheDrawerAway(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+
+	sel := jsFunctionBody(t, app, "selectConversation")
+	if n := strings.Count(sel, "closeDrawer()"); n < 2 {
+		t.Errorf("selectConversation closes the drawer %d time(s), want twice: the already-open row and the successful switch", n)
+	}
+	if wrote, closed := strings.Index(sel, "state.id = id"), strings.LastIndex(sel, "closeDrawer()"); closed >= 0 && closed < wrote {
+		t.Error("selectConversation closes the drawer before the opened conversation is on the screen")
+	}
+	// While a turn streams the switch is refused, but the tap is answered: the
+	// drawer steps aside like any other row tap and the small line says why.
+	sendingAt := strings.Index(sel, "if (state.sending)")
+	if sendingAt < 0 {
+		t.Fatal("selectConversation no longer refuses to switch while a turn is in flight")
+	}
+	branch, ok := jsBlock(sel, sendingAt)
+	if !ok {
+		t.Fatal("the switch-while-sending branch is not a balanced block")
+	}
+	wantIn(t, "the switch-while-sending branch", branch, "closeDrawer()", "state.status =")
+
+	nc := jsFunctionBody(t, app, "newConversation")
+	wantIn(t, "newConversation", nc, "setDrawer(false)")
+	if closed, focused := strings.Index(nc, "setDrawer(false)"), strings.Index(nc, "input.focus()"); focused >= 0 && closed > focused {
+		t.Error("new chat focuses the composer while the drawer may still be modal over it: the composer is inert then, and the focus lands nowhere")
+	}
+
+	render := jsFunctionBody(t, app, "renderConversations")
+	wantIn(t, "renderConversations", render,
+		`tab.addEventListener("click", () => selectConversation(row.id))`,
+		`del.addEventListener("click", () => deleteConversation(row.id))`,
+	)
+}
+
+// TestAnEmptyDrawerSaysSoItIsEmpty: a list with nothing in it renders the
+// stated empty state instead of a blank panel, through textContent like
+// every other word on this page.
+func TestAnEmptyDrawerSaysSoItIsEmpty(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+
+	render := jsFunctionBody(t, app, "renderConversations")
+	emptyAt := strings.Index(render, "drawer-empty")
+	mapAt := strings.Index(render, "state.conversations.map")
+	if emptyAt < 0 || mapAt < 0 || !(emptyAt < mapAt) {
+		t.Error("renderConversations has no empty-list branch ahead of the row map")
+	}
+	wantIn(t, "renderConversations", render,
+		"state.conversations.length === 0",
+		`className = "drawer-empty"`,
+		"textContent =",
+		"replaceChildren",
+	)
+	if css := readSiteFile(t, "web/app.css"); !strings.Contains(css, ".drawer-empty") {
+		t.Error("app.css styles no .drawer-empty: the empty state is words the sheet has never heard of")
+	}
+}
+
+// TestTheDeleteDialogIsNotAPageElementTheDrawerCouldCover pins the delete's
+// ask in its new surroundings: it is still window.confirm — the browser's
+// own dialog, drawn above every layer on the page — and never an element
+// inside main that an open drawer could sit on top of. The control itself
+// stays the delete ticket's: a sibling of the chip, its own aria-label, its
+// click wired to the delete and not to the open.
+func TestTheDeleteDialogIsNotAPageElementTheDrawerCouldCover(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+
+	del := jsFunctionBody(t, app, "deleteConversation")
+	wantIn(t, "deleteConversation", del, "window.confirm(")
+	for _, banned := range []string{"showModal", `createElement("dialog")`} {
+		if strings.Contains(app, banned) {
+			t.Errorf("app.js builds %q: an in-page dialog would sit on the page the drawer covers, "+
+				"and the confirm would be trapped behind it", banned)
+		}
+	}
+
+	render := jsFunctionBody(t, app, "renderConversations")
+	if strings.Contains(render, `tab.addEventListener("click", () => deleteConversation`) {
+		t.Error("the chip deletes: it must only open, or the drawer hands out destructions on tap")
+	}
+	if !strings.Contains(render, `aria-label`) {
+		t.Error("the row's delete lost its aria-label in the move: a screen reader cannot tell which chat it names")
+	}
+}
