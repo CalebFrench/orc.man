@@ -20,6 +20,15 @@
   --user-bg: #e7f0fb;
   --app-bg: #f4f5f6;
   --error: #a51f13;
+
+  /* The two measures of the drawer, each named once. --drawer-width is how far
+     the list reaches across the screen (and how wide the standing column is on
+     a wide viewport); --masthead-height is the top bar the drawer and its
+     backdrop stop below, so the hamburger stays visible and tappable while the
+     drawer is open. The width at which the drawer stands open permanently is
+     the one media query at the bottom of this file. */
+  --drawer-width: 17rem;
+  --masthead-height: 3rem;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -60,16 +69,31 @@ main {
   padding: 0 0.75rem;
 }
 
+/* The top bar: the hamburger, the name, and New chat on one line of a height
+   fixed in the custom property above, so the drawer can start exactly below it
+   without either file guessing where the line ends. */
 #masthead {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
+  flex: 0 0 auto;
+  height: var(--masthead-height);
 }
 
 h1 {
   font-size: 1.05rem;
-  margin: 0.75rem 0 0.5rem;
+  margin: 0;
+}
+
+/* The control that opens and closes the drawer. A real button in the top bar;
+   the wide-viewport query at the end of this file hides it where the list
+   stands open and there is nothing to toggle. */
+.hamburger {
+  flex: 0 0 auto;
+  padding: 0.2rem 0.55rem;
+  font-size: 1rem;
+  line-height: 1.1;
 }
 
 #new-chat {
@@ -77,26 +101,78 @@ h1 {
   padding: 0.2rem 0.6rem;
 }
 
-/* The conversation list: one row of chips, scrollable sideways when the
-   window is narrower than the history, because a phone holds the last chats
-   it has room to name. The active chip reads selected without leaning on
-   colour alone — the border firms up as well as the fill changing. */
-#conversations {
-  display: flex;
-  gap: 0.4rem;
-  overflow-x: auto;
-  padding-bottom: 0.5rem;
+/* The conversation drawer: off-canvas to the left by default, sliding in on
+   transform when the body carries drawer-open (setDrawer is the only thing
+   that puts that class there). It starts below the masthead, so the hamburger
+   that closes it is never under it; its rows are as wide as the drawer, one
+   under the next, newest first, and the whole drawer scrolls vertically when
+   the history outgrows the screen. Nothing here scrolls sideways — the top
+   strip this replaced did, and sideways is how the chat you were in stopped
+   being findable. */
+#drawer {
+  position: fixed;
+  top: var(--masthead-height);
+  bottom: 0;
+  left: 0;
+  z-index: 2;
+  width: min(var(--drawer-width), 85vw);
+  padding: 0.75rem 0.6rem;
+  background: var(--bg);
+  border-right: 1px solid var(--line);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  transform: translateX(-100%);
+  transition: transform 0.18s ease-out;
 }
 
+body.drawer-open #drawer {
+  transform: translateX(0);
+}
+
+/* The click-outside target: whatever the open drawer does not cover is this
+   layer, and a click on it closes the drawer. It exists only while the drawer
+   is open modally, which app.js decides by setting hidden. */
+.backdrop {
+  position: fixed;
+  inset: var(--masthead-height) 0 0 0;
+  z-index: 1;
+  background: rgb(0 0 0 / 0.35);
+}
+
+/* display: fixed above outranks the hidden attribute's default, so the
+   attribute needs its own rule to actually hide this. */
+.backdrop[hidden] {
+  display: none;
+}
+
+#conversations {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+/* The stated empty state: a drawer of nothing would read as a broken list. */
+.drawer-empty {
+  color: var(--muted);
+  font-size: 0.85rem;
+  margin: 0.25rem 0;
+}
+
+/* The row's chip: the whole remainder of the row's width, its name truncated
+   with an ellipsis rather than widening anything. The active row reads
+   selected without leaning on colour alone — the border firms up as well as
+   the fill changing. */
 .conversation {
-  flex: 0 0 auto;
-  max-width: 14rem;
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-align: left;
   font-size: 0.8rem;
-  padding: 0.25rem 0.65rem;
-  border-radius: 1rem;
+  padding: 0.4rem 0.65rem;
+  border-radius: 0.5rem;
 }
 
 .conversation.active {
@@ -119,12 +195,14 @@ h1 {
 }
 
 /* One list entry: the chip and its own delete button, kept close enough to read
-   as one row and separate enough that only the × deletes. The row, not the
-   chip, is what #conversations spaces apart now. */
+   as one row and separate enough that only the × deletes. The row fills the
+   drawer's width — the chip flexes into it, the delete keeps its own room — so
+   a hundred rows stack vertically and none of them widens the page. */
 .conversation-row {
-  flex: 0 0 auto;
-  display: inline-flex;
+  display: flex;
   align-items: stretch;
+  gap: 0.25rem;
+  min-width: 0;
 }
 
 /* The delete control beside the chip, never inside it: clicking the chip opens,
@@ -133,9 +211,8 @@ h1 {
    reaches it the way it reaches the chip. */
 .conversation-delete {
   flex: 0 0 auto;
-  margin-left: 0.25rem;
   padding: 0 0.45rem;
-  border-radius: 1rem;
+  border-radius: 0.5rem;
   font-size: 0.8rem;
   line-height: 1;
   color: var(--muted);
@@ -366,8 +443,36 @@ button:focus-visible {
   main {
     padding: 0 0.5rem;
   }
+}
 
-  h1 {
-    margin: 0.5rem 0 0.35rem;
+/* The drawer breakpoint, named once on each side of the pair: at 60rem — a
+   desktop window, not a phone in either hand — the viewport holds the list and
+   the transcript side by side, so the list stands open permanently and the
+   hamburger that toggles it is not shown at all. app.js matches the same 60rem
+   through matchMedia to decide when the drawer stops being modal; a change
+   here is a change there. */
+@media (min-width: 60rem) {
+  body {
+    display: flex;
+    align-items: stretch;
+  }
+
+  #drawer {
+    position: static;
+    transform: none;
+    flex: 0 0 var(--drawer-width);
+    width: var(--drawer-width);
+    height: 100vh;
+    height: 100dvh;
+  }
+
+  main {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .hamburger,
+  .backdrop {
+    display: none;
   }
 }
