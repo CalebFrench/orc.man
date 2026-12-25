@@ -297,17 +297,12 @@ function announceOffer(group) {
   announceEl.textContent = (sourceName(group.offer.author) || "orc.man") + " asks: " + (group.offer.prompt || "");
 }
 
-// redeliverPath names the endpoint a held answer is re-posted to, and it is null
-// because that endpoint does not exist yet: deliver-choice-answers-0099577f is the
-// ticket that delivers answers, writes the deliveries this branch reads and opens the
-// route a retry would POST to. It is not quite true that nothing writes meta.deliveries
-// today — internal/sources' supersede records a replaced offer as `superseded` — but
-// that is not one of the three states below and says nothing about a delivery, so
-// renderDelivery still renders nothing: the block shows the question, the buttons and
-// the pick, and is quiet about where the answer went. Naming the path here is the whole
-// of what that ticket has to leave behind for the state to appear: pending, delivered,
-// or held, with a way to send a held one again.
-const redeliverPath = null; // (conversation, offerID) => "…" once the endpoint exists
+// redeliverPath names the endpoint a held answer is re-posted to: the delivery
+// ticket's POST /v1/offers/{id}/redeliver. The offer id is the whole address — the
+// delivery record is keyed by it and the notifier finds its conversation through it —
+// so the path is keyed that way too, and the conversation the button sits in is what
+// gets re-read afterwards, not part of the ask.
+const redeliverPath = (offerID) => "/v1/offers/" + encodeURIComponent(offerID) + "/redeliver";
 
 // deliveryWords is meta.deliveries' status spelled for a person.
 const deliveryWords = {
@@ -318,14 +313,13 @@ const deliveryWords = {
 
 let redelivering = "";
 
-// renderDelivery is the delivery state of an answered offer, and today it is the
-// early return. With redeliverPath named it reads this conversation's deliveries
-// record, says which of the three states the answer is in, and offers a held one for
-// sending again — the POST is the server's to record, so what changes afterwards is
-// a re-read, not a guess.
+// renderDelivery is the delivery state of an answered offer: the notifier's record
+// read from meta, spelled as one of the three states — still working its ladder, at
+// home at the source, or held with its retries spent — and for a held one, the way
+// out. The POST is the server's to record, so what changes afterwards is a re-read,
+// not a guess; a record that names none of the states (a `superseded` note, say) is
+// not a delivery and renders nothing.
 function renderDelivery(row, group) {
-  if (!redeliverPath) return;
-
   const record = state.deliveries[group.offer.offer_id];
   const words = deliveryWords[record && record.status];
   if (!words) return;
@@ -350,12 +344,12 @@ function renderDelivery(row, group) {
 // and the state on screen afterwards is the store's: the record the notifier keeps,
 // read back rather than assumed.
 async function redeliver(offerID) {
-  if (!redeliverPath || redelivering || !offerID) return;
+  if (redelivering || !offerID) return;
   const conversation = state.id;
   redelivering = offerID;
   render();
   try {
-    await api("POST", redeliverPath(conversation, offerID));
+    await api("POST", redeliverPath(offerID));
     if (state.id === conversation) await refreshConversation();
   } catch (err) {
     if (state.id === conversation) state.failure = "could not send the answer again: " + describe(err);

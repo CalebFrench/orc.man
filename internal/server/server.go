@@ -49,6 +49,7 @@ import (
 
 	"orc.man/internal/authz"
 	"orc.man/internal/compact"
+	"orc.man/internal/delivery"
 	"orc.man/internal/model"
 	"orc.man/internal/store"
 	"orc.man/internal/transcript"
@@ -118,6 +119,17 @@ type Server struct {
 	// sends should not be paying for a second one it is not asserting on.
 	Compact *compact.Compactor
 
+	// Deliver is the answer notifier: internal/delivery over the same store, the
+	// way main.go wires it. It is a pointer to a loop, not a dependency the
+	// endpoints call on their way to anything — answering only writes the record,
+	// which is store work.
+	//
+	// nil leaves one endpoint out of the world: POST /v1/offers/{id}/redeliver
+	// answers 503 saying there is no notifier to ask, because a delivery nobody
+	// runs cannot be forced. Everything else — answering, the records themselves —
+	// is store state and unaffected.
+	Deliver *delivery.Notifier
+
 	// Warn receives one line per failure a person is told about in general
 	// terms only — the store's detail, which may quote a path, is for the log.
 	// Defaults to log.Printf; set it (tests, or a caller with its own logger)
@@ -158,6 +170,11 @@ func (s *Server) Register(mux *http.ServeMux) {
 		{http.MethodGet, "/v1/conversations/{id}", s.handleGet},
 		{http.MethodPost, "/v1/conversations/{id}/messages", s.handlePostMessage},
 		{http.MethodPost, "/v1/conversations/{id}/answers", s.handleAnswer},
+		// One offer's delivery, forced from `held`. Keyed by offer rather than
+		// conversation because the offer id is what a held record is found by and
+		// what a source's error message would quote; the conversation is looked up
+		// from the record (see internal/delivery's Redeliver).
+		{http.MethodPost, "/v1/offers/{id}/redeliver", s.handleRedeliver},
 		// The source half: the same two writes a person can make, behind a
 		// bearer token, with the token's subject as owner and author.
 		{http.MethodPost, "/v1/sources/conversations", s.requireToken(s.handleSourceCreate)},

@@ -255,6 +255,10 @@ func TestConfigFromFlags(t *testing.T) {
 			// application was written with, which is the difference between a deployment that
 			// chose `text` and one that has never thought about it.
 			Compaction: config.Compaction{Method: config.DefaultCompactionMethod},
+			// And so delivery.window: the file that never mentions it gets the fifteen
+			// minutes the retry ladder is cut to, held after which a person can force
+			// another attempt.
+			Delivery: config.Delivery{Window: config.DefaultDeliveryWindow},
 		}
 		if got != want {
 			t.Errorf("config = %+v, want %+v", got, want)
@@ -1081,7 +1085,11 @@ func newMuxWithModel(t *testing.T, cfg config.Config, dataDir string) http.Handl
 	if err != nil {
 		t.Fatalf("compaction strategy for %q: %v", cfg.Compaction.Method, err)
 	}
-	return newMux(cfg, dataDir, mc, authz.NewTokens(dataDir), strategy)
+	// The notifier newMux wires is left unstarted: these tests ask the surface
+	// questions and never run the delivery loop. The tests that do drive deliveries
+	// start it themselves and say so.
+	h, _ := newMux(cfg, dataDir, mc, authz.NewTokens(dataDir), strategy)
+	return h
 }
 
 // A server that could not bind still gives the lock back: the next one must not

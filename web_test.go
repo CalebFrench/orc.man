@@ -608,45 +608,61 @@ func TestAnsweredOfferReloadsOnConflict(t *testing.T) {
 	}
 }
 
-// TestDeliveryStateWaitsForItsTicket is the deliberate absence. meta.deliveries is the
-// notifier's own record of how each answer got back, but the ticket that delivers
-// answers, writes that lifecycle and opens the route a retry would post to is
-// deliver-choice-answers-0099577f, which has not landed. Until it does there is no
-// delivery state to show — what the server writes today is internal/sources' `superseded`
-// record for a replaced offer, which is not one of the three states below and says
-// nothing about where an answer went — and nothing to post, so the branch returns before
-// it touches the document, and names the one constant that turns it on. A button wired to
-// a route that answers 404 is worse than no button, which is why the gate is a constant
-// rather than a hope.
-func TestDeliveryStateWaitsForItsTicket(t *testing.T) {
+// TestAnswerDeliveryShowsAndAHeldOneSendsAgain is the delivery state on the screen,
+// which deliver-choice-answers-0099577f made real: meta.deliveries is the notifier's
+// record of how each answer got back — pending on its ladder, delivered, or held
+// with its retries spent — the page reads it with the conversation, and a held
+// answer comes with the one control that helps: a button posting to
+// /v1/offers/{id}/redeliver. The path is built from the offer id alone and encodes
+// it; the outcome shown after the POST is the store's re-read, not an assumption;
+// and a record naming none of the three states — internal/sources' `superseded`
+// note, say — is not a delivery and renders nothing.
+func TestAnswerDeliveryShowsAndAHeldOneSendsAgain(t *testing.T) {
 	app := readSiteFile(t, "web/app.js")
 
-	if !strings.Contains(app, "const redeliverPath = null;") {
-		t.Error("redeliverPath is no longer the single gate: deliver-choice-answers-0099577f has " +
-			"to name the endpoint in one place, and this test is what notices it happening")
+	// The endpoint, named the way the server registers it, with the id encoded: a
+	// gate left over from the ticket's absence is the same dead button wearing
+	// different clothes.
+	if !strings.Contains(app, `"/v1/offers/" + encodeURIComponent(offerID) + "/redeliver"`) {
+		t.Error("redeliverPath does not build /v1/offers/<encoded id>/redeliver: the route " +
+			"the server registers, with an id that cannot escape its path segment")
 	}
-
 	delivery := jsFunctionBody(t, app, "renderDelivery")
-	gate := strings.Index(delivery, "if (!redeliverPath) return;")
-	if gate < 0 {
-		t.Fatal("renderDelivery does not return before rendering while the endpoint is unnamed")
-	}
-	if gate > strings.Index(delivery, "createElement") {
-		t.Error("renderDelivery builds nodes before it asks whether the endpoint exists: a retry " +
-			"button pointing at nothing is a dead button on the screen")
+	if strings.Contains(delivery, "redeliverPath") {
+		t.Error("renderDelivery still consults redeliverPath as a gate: the endpoint exists, " +
+			"and the state has to reach the screen on the record's own words")
 	}
 
-	// What the branch will say once the endpoint exists — the three states, and the one
-	// way out of a held answer.
+	// The three states and the one way out of a held answer.
 	for _, want := range []string{"pending:", "delivered:", "held:", `"send to "`, `" again"`} {
 		if !strings.Contains(app, want) {
 			t.Errorf("app.js does not name the delivery state %q", want)
 		}
 	}
-	wantIn(t, "renderDelivery", delivery, `record.status === "held"`, "redeliver(")
+	wantIn(t, "renderDelivery", delivery,
+		"state.deliveries[group.offer.offer_id]", // the record, read by the offer's id
+		"deliveryWords[record && record.status]", // spelled, and quiet when unspellable
+		`record.status === "held"`,
+		"redeliver(",
+	)
 
-	// The record is read from meta, so the state shown is the store's when the ticket
-	// starts writing it — every open of a conversation carries it in.
+	// The retry posts once at a time, and what it shows afterwards is the record
+	// read back: the POST is the server's to record, so the page re-reads rather
+	// than declaring the answer delivered because it asked.
+	again := jsFunctionBody(t, app, "redeliver")
+	wantIn(t, "redeliver", again,
+		"redelivering ||", // one retry on its way at a time
+		"redelivering = offerID",
+		"redeliverPath(offerID)",
+		"refreshConversation()", // the state after is the store's, not this page's
+	)
+	claimed, asked := strings.Index(again, "redelivering = offerID"), strings.Index(again, "await ")
+	if asked >= 0 && claimed > asked {
+		t.Error("redeliver claims the in-flight flag after the request: two clicks could both post")
+	}
+
+	// The record is read from meta, so the state shown is the store's — every open
+	// of a conversation carries it in.
 	if n := strings.Count(app, "state.deliveries = (doc.meta && doc.meta.deliveries) || {};"); n < 3 {
 		t.Errorf("app.js reads meta.deliveries %d time(s), want at least 3: the resume, the switch "+
 			"and the re-read all open a conversation and all have to carry its delivery records", n)
