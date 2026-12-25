@@ -61,6 +61,7 @@ const input = document.getElementById("input");
 const conversationsEl = document.getElementById("conversations");
 const chatTitleEl = document.getElementById("chat-title");
 const newChatBtn = document.getElementById("new-chat");
+const pushBtn = document.getElementById("push");
 const drawerEl = document.getElementById("drawer");
 const menuBtn = document.getElementById("menu");
 const backdropEl = document.getElementById("backdrop");
@@ -715,7 +716,14 @@ function statusNote(tokens) {
 // it, and asks for a new one when it does not — with no title, so the server
 // names it. A store that cannot be reached is not a store that has lost the
 // id: the line says so and the id stays. The hint is the direct link's id (see
-// boot): where one is present it is resumed in place of the stored one.
+// boot): where one is present it is resumed in place of the stored one, and it
+// is remembered from then on exactly as a row tap is — the boot writes it to
+// localStorage before calling here.
+//
+// The link this page gets most often is the one a notification tap left
+// behind (see sw.js's notificationclick). That is the reason the hint beats
+// localStorage rather than decorating it: the person who tapped "a new offer
+// is waiting" means that conversation, not wherever the browser last sat.
 async function openConversation(idHint) {
   const stored = idHint || localStorage.getItem(storageKey);
   if (stored) {
@@ -1028,16 +1036,115 @@ newChatBtn.addEventListener("click", newConversation);
 // idempotent way to have one: the browser keeps the already-installed worker
 // and checks it for updates on its own. It passes every fetch through (see
 // sw.js), so nothing about the chat changes by its being there; what it buys
-// is an app that can be installed and a worker that controls its clients,
-// which is where push hangs later. A worker wants a secure context: localhost
-// and https both are one, plain http to a LAN address is not — there the
-// registration fails and the page runs fully as the page it already was, with
-// the reason in the console and the transcript left alone.
+// is an app that can be installed, a worker that controls its clients, and
+// the push listeners that wake a shut page when an offer arrives. A worker
+// wants a secure context: localhost and https both are one, plain http to a
+// LAN address is not — there the registration fails, push is out, and the
+// page runs fully as the page it already was, with the reason in the console
+// and the transcript left alone.
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js", {scope: "/"}).catch((err) => {
     console.warn("service worker did not register: " + err.message);
   });
 }
+
+// ── Web Push ─────────────────────────────────────────────────────────────
+//
+// The server does the sending (internal/push); this half is the asking:
+// take the browser's subscription and tell the server about it, so the next
+// offer reaches the phone with the page shut. Three rules keep it honest:
+//
+// - A denied permission is an answer. No button, no prompt, no retrying
+//   behind somebody's back.
+// - Asking "default" needs a gesture — browsers suppress a prompt without
+//   one — so the ask lives behind the button in the status line, and boot
+//   only re-news a permission that was already granted, in silence.
+// - The POST is safe to repeat: the server dedupes by endpoint, so every
+//   boot of a granted browser replaces its row rather than stacking rows —
+//   which also re-news the keys after a browser that rotated them.
+//
+// None of it is on the transcript: a chat that cannot push is still a chat.
+
+// pushSupported is the one gate every push call passes through. Notification
+// is asked for by name as well as assumed: it is an interface secure contexts
+// expose and some engines simply do not have (a notification-less browser
+// build, a webview compiled without one), and reaching past an absent
+// Notification on every boot is a console error for no behaviour at all.
+function pushSupported() {
+  return self.isSecureContext && "PushManager" in self && "serviceWorker" in navigator &&
+    typeof Notification !== "undefined" && "permission" in Notification;
+}
+
+// urlBase64ToUint8Array: the server hands out the VAPID public key as
+// base64url without padding, and PushManager wants the uncompressed P-256
+// point as bytes; remapping the alphabet and padding is what turns one into
+// the other for atob.
+function urlBase64ToUint8Array(value) {
+  const b64 = value.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = atob(b64.padEnd(b64.length + ((4 - (b64.length % 4)) % 4), "="));
+  const bytes = new Uint8Array(padded.length);
+  for (let i = 0; i < padded.length; i++) {
+    bytes[i] = padded.charCodeAt(i);
+  }
+  return bytes;
+}
+
+// subscribeToPush is the round trip: wait for the worker, reuse the
+// subscription the browser may already hold (asking again would mint a
+// second endpoint at the push service for nothing), and hand the server the
+// browser's own PushSubscription JSON — endpoint, keys, and the
+// expirationTime every browser sends and this server deliberately ignores,
+// because it learns of a dead endpoint from the push service's 404 and 410
+// rather than from a timestamp.
+async function subscribeToPush() {
+  const registration = await navigator.serviceWorker.ready;
+  let subscription = await registration.pushManager.getSubscription();
+  if (!subscription) {
+    const key = await api("GET", "/v1/push/public_key");
+    subscription = await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(key.public_key),
+    });
+  }
+  await api("POST", "/v1/push/subscribe", await subscription.toJSON());
+  return subscription;
+}
+
+async function enablePush(userGesture) {
+  if (!pushSupported()) return;
+  if (Notification.permission === "denied") {
+    pushBtn.hidden = true;
+    return;
+  }
+  if (!userGesture && Notification.permission !== "granted") {
+    pushBtn.hidden = false;
+    return;
+  }
+  if (Notification.permission === "default") {
+    // Only reachable with a gesture, which is exactly when a prompt may show.
+    const answer = await Notification.requestPermission();
+    if (answer !== "granted") {
+      pushBtn.hidden = true;
+      return;
+    }
+  }
+  try {
+    await subscribeToPush();
+    pushBtn.hidden = true;
+  } catch (err) {
+    // The button stays: a subscription that failed once can be asked for
+    // again, and the failure is a console line, not a transcript line.
+    console.warn("push subscription did not take: " + describe(err));
+  }
+}
+
+pushBtn.addEventListener("click", () => enablePush(true));
+
+// The silent half of the boot. A browser that already said yes re-news its
+// subscription with no prompt and no button; one that has not says nothing
+// until its person presses the button, and one that said no never hears
+// from this page again.
+enablePush(false);
 
 // A boot that cannot reach the server is a line in the transcript, not a
 // silent page. A link that names a conversation (/?c=<id>) is opened directly
@@ -1046,6 +1153,10 @@ if ("serviceWorker" in navigator) {
 // same as a row tap made it. Any other load restores what was left: the
 // conversation localStorage resumes as it always has, and the drawer opens
 // open if that is how it was closed.
+//
+// The link a notification tap produces (sw.js's notificationclick) is exactly
+// this shape, so an offer that woke somebody up lands on its own transcript
+// instead of the one the browser happened to remember.
 const directLink = new URLSearchParams(window.location.search).get("c") || "";
 if (directLink) localStorage.setItem(storageKey, directLink);
 

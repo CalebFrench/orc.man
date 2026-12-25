@@ -237,6 +237,10 @@ func TestConfigFromFlags(t *testing.T) {
 			// retries the ladder is written with — seven attempts, the last of them at
 			// 945 seconds after the answer — held after which a person can force another.
 			Delivery: config.Delivery{Attempts: config.AttemptsOf(config.DefaultDeliveryAttempts)},
+			// And so push.subject: the contact a VAPID token carries, which the
+			// file that never mentions push still gets — push works out of the
+			// box, with the keypair minted into the data dir.
+			Push: config.Push{Subject: config.DefaultPushSubject},
 		}
 		if got != want {
 			t.Errorf("config = %+v, want %+v", got, want)
@@ -1166,7 +1170,7 @@ func newMuxWithModel(t *testing.T, cfg config.Config, dataDir string) http.Handl
 	// The notifier newMux wires is left unstarted: these tests ask the surface
 	// questions and never run the delivery loop. The tests that do drive deliveries
 	// start it themselves and say so.
-	h, _ := newMux(cfg, dataDir, mc, authz.NewTokens(dataDir), strategy, "")
+	h, _, _ := newMux(cfg, dataDir, mc, authz.NewTokens(dataDir), strategy, "", nil)
 	return h
 }
 
