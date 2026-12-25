@@ -897,3 +897,64 @@ func stripJSComments(src string) string {
 	}
 	return out.String()
 }
+
+// TestConversationRowShowsTheNameOnly pins the row's whole content: the
+// conversation's name, and nothing lifted from the transcript. The name is
+// fixed at creation — generated three words, or the title its caller asked
+// for — so it can stand alone in the row; the old `title — last message`
+// suffix made every untitled chat read as an ellipsis over the newest
+// sentence. `last` stays in the GET /v1/conversations JSON for whatever else
+// wants it; the row stops printing it.
+func TestConversationRowShowsTheNameOnly(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+	body := jsFunctionBody(t, app, "renderConversations")
+	wantIn(t, "renderConversations", body, "tab.textContent = row.title;")
+	for _, ban := range []string{"row.last", "snippet", `" — "`} {
+		if strings.Contains(body, ban) {
+			t.Errorf("renderConversations reads %q: the row shows the name and nothing from the transcript", ban)
+		}
+	}
+}
+
+// TestNewConversationsAreNamedByTheServer pins that the page stopped naming
+// its chats: neither open posts {title: "general"}, because the title field
+// is authoritative only when a caller actually brings one. An empty body is
+// how the page says "no title", and the server's generated three words come
+// back in the reply — which both opens then carry into state.title, the
+// header and the status line.
+func TestNewConversationsAreNamedByTheServer(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+	if strings.Contains(app, `{title: "general"}`) {
+		t.Error(`app.js still posts {title: "general"}: the server names untitled conversations, the page should not`)
+	}
+	for _, name := range []string{"openConversation", "newConversation"} {
+		body := jsFunctionBody(t, app, name)
+		wantIn(t, name, body,
+			`api("POST", "/v1/conversations", {})`,
+			"state.title = created.title",
+		)
+	}
+}
+
+// TestTranscriptHeaderNamesTheConversation pins the agreement between the
+// page and its row: a heading between the conversation list and the
+// transcript, filled by render from state.title — the stored name every open
+// reads from meta.title or takes from the create reply, the same three words
+// the list row shows.
+func TestTranscriptHeaderNamesTheConversation(t *testing.T) {
+	html := readSiteFile(t, "web/index.html")
+	at, section := strings.Index(html, `id="chat-title"`), strings.Index(html, `<section id="transcript"`)
+	if at < 0 {
+		t.Fatal(`index.html has no #chat-title element above the transcript`)
+	}
+	if section < 0 {
+		t.Fatal(`index.html has no transcript section`)
+	}
+	if at > section {
+		t.Error("#chat-title sits after the transcript: the name belongs above it, where the chat is")
+	}
+
+	app := readSiteFile(t, "web/app.js")
+	wantIn(t, "app.js", app, `document.getElementById("chat-title")`)
+	wantIn(t, "render", jsFunctionBody(t, app, "render"), "chatTitleEl.textContent = state.title;")
+}

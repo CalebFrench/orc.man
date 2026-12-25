@@ -30,8 +30,8 @@ func TestCreateConversationDefaults(t *testing.T) {
 	if got.ID == "" {
 		t.Error("reply carries no id")
 	}
-	if got.Title != DefaultTitle {
-		t.Errorf("title = %q, want the default %q", got.Title, DefaultTitle)
+	if !generatedNameShape.MatchString(got.Title) {
+		t.Errorf("title = %q, want a generated name: three lowercase words, single-space separated", got.Title)
 	}
 	if got.Model != "" {
 		t.Errorf("model = %q, want empty when the request named none", got.Model)
@@ -63,10 +63,11 @@ func TestCreateConversationKeepsTitleAndModel(t *testing.T) {
 	if got.Title != "Trips" || got.Model != "SomeModel-9" {
 		t.Errorf("create = %+v, want title Trips and model SomeModel-9", got)
 	}
-	// Whitespace-only is no title: the list row would show an empty cell.
+	// Whitespace-only is no title: the list row would show an empty cell, so
+	// the request counts as untitled and gets a generated name.
 	blank := ts.mustCreate(map[string]any{"title": "   \t\n "})
-	if blank.Title != DefaultTitle {
-		t.Errorf("title %q fell through the default, want %q", blank.Title, DefaultTitle)
+	if !generatedNameShape.MatchString(blank.Title) {
+		t.Errorf("title %q fell through the default, want a generated three-word name", blank.Title)
 	}
 }
 
@@ -131,7 +132,7 @@ func TestGetConversationReturnsMetaAndEveryEntry(t *testing.T) {
 	}
 	var tr transcriptBody
 	mustDecode(t, rec, &tr)
-	if tr.Meta.ID != conv.ID || tr.Meta.Title != DefaultTitle {
+	if tr.Meta.ID != conv.ID || tr.Meta.Title != conv.Title {
 		t.Errorf("meta = %+v, want the conversation's own", tr.Meta)
 	}
 	if len(tr.Entries) != 2*len(want) {

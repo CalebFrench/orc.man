@@ -63,15 +63,12 @@ import (
 	"orc.man/internal/compact"
 	"orc.man/internal/delivery"
 	"orc.man/internal/model"
+	"orc.man/internal/naming"
 	"orc.man/internal/store"
 	"orc.man/internal/transcript"
 )
 
 const (
-	// DefaultTitle is the title a conversation gets when the request names
-	// none, so the list always has something to show.
-	DefaultTitle = "general"
-
 	// maxEnvelopeBytes is the whole body a POST /v1/conversations may carry: a
 	// title and a model name, so a body past it is a client mistake or an
 	// attack rather than a request. 400, like every other malformed body.
@@ -449,9 +446,14 @@ func (s *Server) createConversation(w http.ResponseWriter, r *http.Request, owne
 		return
 	}
 
+	// A request that names none gets a generated name — three words from the
+	// lists in internal/naming, drawn once here and stored in meta.Title like
+	// any other title, so every later read reports the same name and nothing
+	// regenerates it. The body's own title stays authoritative: sources and any
+	// caller that names its conversation get the name it asked for.
 	title := strings.TrimSpace(body.Title)
 	if title == "" {
-		title = DefaultTitle
+		title = naming.Name()
 	}
 	m, err := s.Store.Create(store.NewConversation{
 		Title: title,
@@ -481,8 +483,10 @@ type createdConversation struct {
 }
 
 // conversationRow is one list row: enough to render the row, not the
-// transcript. Title is the stored title (Create defaults it, so it is never
-// empty); Last is the text of the newest entry.
+// transcript. Title is the stored title — the caller's own, or the generated
+// three words Create drew when the request named none, so it is never empty;
+// Last is the text of the newest entry, which the page shows elsewhere and
+// not in the row.
 type conversationRow struct {
 	ID      string    `json:"id"`
 	Title   string    `json:"title"`

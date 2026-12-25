@@ -104,6 +104,20 @@ h1 {
   background: var(--user-bg);
 }
 
+/* The conversation's own name above the transcript: the same generated three
+   words the list row shows, said a second time where the chat is, and quiet
+   about it — the heading is a locator, not a banner. Empty until a name
+   lands, and the layout keeps its line either way. */
+.chat-title {
+  font-size: 0.85rem;
+  font-weight: 600;
+  margin: 0;
+  min-height: 1em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 #transcript {
   flex: 1;
   overflow-y: auto;
