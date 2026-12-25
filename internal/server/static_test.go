@@ -1,11 +1,12 @@
 package server
 
-// The static half of the surface: the embedded page, its two assets, and the
-// request paths that must never reach a file. The site under test is a
-// MapFS wearing the shape main.go's `//go:embed web` produces — the three
-// names inside a SiteDir — because what these tests cover is the routing and
-// the refusal, and what the real web/ files contain is the binary's own test
-// to make true (TestBuiltBinaryServesTheEmbeddedPage, in package main).
+// The static half of the surface: the embedded page, its assets, its manifest
+// and its service worker, and the request paths that must never reach a file.
+// The site under test is a MapFS wearing the shape main.go's `//go:embed web`
+// produces — the names inside a SiteDir — because what these tests cover is
+// the routing and the refusal, and what the real web/ files contain is the
+// binary's own test to make true (TestBuiltBinaryServesTheEmbeddedPage and
+// web_test.go, in package main).
 
 import (
 	"net/http"
@@ -17,10 +18,10 @@ import (
 	"orc.man/internal/store"
 )
 
-// testSite is the page, the stylesheet and the script, rooted the way the
-// embed roots them. The bodies hold one marker string each so a test can name
-// exactly the file it expected to be answered with — and, for the refusals,
-// exactly the files it must not have been answered with.
+// testSite is the page, its two assets, its manifest and its service worker,
+// rooted the way the embed roots them. The bodies hold one marker string each
+// so a test can name exactly the file it expected to be answered with — and,
+// for the refusals, exactly the files it must not have been answered with.
 func testSite() fstest.MapFS {
 	return fstest.MapFS{
 		SiteDir + "/index.html": &fstest.MapFile{
@@ -28,6 +29,10 @@ func testSite() fstest.MapFS {
 		},
 		SiteDir + "/app.css": &fstest.MapFile{Data: []byte("/* the test stylesheet */")},
 		SiteDir + "/app.js":  &fstest.MapFile{Data: []byte("// the test script")},
+		SiteDir + "/" + ManifestName: &fstest.MapFile{
+			Data: []byte(`{"name": "the test manifest"}` + "\n"),
+		},
+		SiteDir + "/sw.js": &fstest.MapFile{Data: []byte("// the test worker")},
 	}
 }
 
@@ -72,9 +77,18 @@ func TestRootServesThePageAsHTML(t *testing.T) {
 	}
 }
 
-// The two assets the page names in its <link> and <script> are served with
-// the types browsers demand from a stylesheet and a module-free script: a
-// text/plain app.css is a stylesheet a browser refuses to apply.
+// The assets the page names in its <link> and <script> are served with the
+// types browsers demand from a stylesheet and a script: a text/plain app.css
+// is a stylesheet a browser refuses to apply. The manifest rides the same
+// rule with the one type the standard library's mime table does not know —
+// application/manifest+json, which is why handleSite answers that name by
+// hand — and the worker the type of any other script.
+//
+// The worker's scope needs no assertion because no header carries one: a
+// worker script's maximum scope is the directory it was served from, so being
+// served at /sw.js is the scope-"/" promise, and what the manifest link and
+// the registration in the page's own script ask for is exactly this name —
+// pinned by the shipped-embed test in package main.
 func TestStaticAssetsCarryTheirContentType(t *testing.T) {
 	ts := newTestServer(t)
 
@@ -82,8 +96,10 @@ func TestStaticAssetsCarryTheirContentType(t *testing.T) {
 		wantType string
 		wantBody string
 	}{
-		"/app.css": {"text/css; charset=utf-8", "the test stylesheet"},
-		"/app.js":  {"text/javascript; charset=utf-8", "the test script"},
+		"/app.css":              {"text/css; charset=utf-8", "the test stylesheet"},
+		"/app.js":               {"text/javascript; charset=utf-8", "the test script"},
+		"/manifest.webmanifest": {"application/manifest+json", "the test manifest"},
+		"/sw.js":                {"text/javascript; charset=utf-8", "the test worker"},
 	}
 	for path, want := range tests {
 		rec := ts.request(http.MethodGet, path, nil)
@@ -110,6 +126,7 @@ func TestUnknownStaticPathIs404(t *testing.T) {
 		"/favicon.ico",
 		"/web/app.css", // the name inside the embed, above the site root
 		"/app.css.map",
+		"/manifest.webmanifest/extra", // the hand-answered name, one segment past itself
 	} {
 		rec := ts.request(http.MethodGet, path, nil)
 		if rec.Code != http.StatusNotFound {

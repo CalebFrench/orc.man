@@ -35,10 +35,11 @@ const tokenUsage = "orc.man token mint <name> [-callback URL] | orc.man token li
 // reason it listens on loopback by default.
 const ticketLogin = "single-user-login-e5a40d7f"
 
-// webFS is the chat page: index.html, app.css and app.js, packed into the
-// binary at build, so serving it needs no files on disk and no network. The
-// server package roots its static handler on the web directory inside it
-// (server.SiteDir) and can reach nothing else in here.
+// webFS is the chat app: index.html, app.css, app.js, the manifest, the
+// service worker and the icon, packed into the binary at build, so serving it
+// needs no files on disk and no network. The server package roots its static
+// handler on the web directory inside it (server.SiteDir) and can reach
+// nothing else in here.
 //
 //go:embed web
 var webFS embed.FS

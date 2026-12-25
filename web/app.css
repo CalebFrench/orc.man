@@ -60,9 +60,48 @@ main {
   padding: 0 0.75rem;
 }
 
+#masthead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
 h1 {
   font-size: 1.05rem;
   margin: 0.75rem 0 0.5rem;
+}
+
+#new-chat {
+  font-size: 0.8rem;
+  padding: 0.2rem 0.6rem;
+}
+
+/* The conversation list: one row of chips, scrollable sideways when the
+   window is narrower than the history, because a phone holds the last chats
+   it has room to name. The active chip reads selected without leaning on
+   colour alone — the border firms up as well as the fill changing. */
+#conversations {
+  display: flex;
+  gap: 0.4rem;
+  overflow-x: auto;
+  padding-bottom: 0.5rem;
+}
+
+.conversation {
+  flex: 0 0 auto;
+  max-width: 14rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.8rem;
+  padding: 0.25rem 0.65rem;
+  border-radius: 1rem;
+}
+
+.conversation.active {
+  border-color: var(--fg);
+  background: var(--user-bg);
 }
 
 #transcript {
@@ -85,7 +124,10 @@ h1 {
   background: var(--user-bg);
 }
 
-.entry.waiting {
+/* A reply still arriving keeps the dashed edge the waiting line had: the
+   turn is not over until the terminal line says it is. */
+.entry.waiting,
+.entry.streaming {
   border-style: dashed;
 }
 

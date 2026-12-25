@@ -341,8 +341,9 @@ carried on to — see "Compaction".
 
 ## Status
 
-HTTP server: `GET /` — the chat page, embedded from `web/` at build (see "Chatting in a
-browser") — and `GET /health` — `ok` plus the data dir it opened and the default model — graceful
+HTTP server: `GET /` — the chat app, embedded from `web/` at build, its manifest and its service
+worker beside it (see "Chatting in a browser") — and `GET /health` — `ok` plus the data dir it
+opened and the default model — graceful
 shutdown on SIGINT and SIGTERM, and the conversation API under `/v1` described below. A request
 path carrying `.` or `..` segments is 404 before routing rather than cleaned into another path and
 redirected there: the static handler serves what the build embedded, under exactly the names the
@@ -476,30 +477,54 @@ Open questions:
 
     devenv shell run        # or go run . — listens on 127.0.0.1:8090 by default
 
-and open **http://127.0.0.1:8090/**. One page — `web/index.html`, `web/app.css`, `web/app.js` —
-embedded into the binary with `go:embed` and served by `internal/server`: the binary needs no
-files beside it and no network to serve it, and a test runs the shipped binary from a directory
-holding nothing at all to keep that true. Open it, type, and the model's answer arrives in the
-transcript. The page opens a conversation titled `general`, creating it on first use and keeping
-its id in `localStorage`, so a reload resumes it with the transcript rendered fresh from
-`GET /v1/conversations/{id}` — the store holds the only copy of the history. Enter sends
-(Shift+Enter is a newline, empty sends nothing); the typed turn appears at once, a plain
-"answering…" line waits for the model — a measured short turn is ~0.5–1.3s, and an idle screen for
-a second reads as a hang — and a failed turn puts the server's `error` and `detail` in the
-transcript as their own line and hands the message back to the composer. The small status line
+and open **http://localhost:8090/**. The app — `web/index.html`, `web/app.css`, `web/app.js` (a
+plain ES module), `web/manifest.webmanifest`, `web/sw.js`, `web/icon.svg` — is embedded into the
+binary with `go:embed` and served by `internal/server`: vanilla HTML, CSS and JavaScript, no
+framework, no build step, no npm, no CDN, and no files or network the binary needs beside itself
+(a test runs the shipped binary from a directory holding nothing at all to keep that true). `GET /`
+returns the app, `GET /manifest.webmanifest` returns the manifest as `application/manifest+json`
+— a type Go's mime table does not know, so the static handler names it by hand — and `GET /sw.js`
+the service worker at the site root, the location whose default scope is the whole site.
+
+The app opens or resumes a conversation titled `general`, creating it on first use and keeping its
+id in `localStorage`, so a reload resumes it with the transcript rendered fresh from
+`GET /v1/conversations/{id}` — the store holds the only copy of the history. The list above the
+transcript is `GET /v1/conversations` and switches between conversations (each switch re-reads the
+whole transcript, and an open — a switch's read or *New chat*'s creation — that lands after a later
+one lands on nothing, so the screen is always the conversation asked for last; a new chat that lost
+that race is created and listed all the same). Opening a conversation that cannot be read says so in
+the transcript even when the list refresh that follows it fails too. Enter sends (Shift+Enter is a
+newline, empty sends nothing); the typed turn appears at once, a plain "answering…" line holds
+until the first token, and the reply then arrives as it is produced: the post asks
+`{"content": …, "stream": true}` and the page appends the assistant's text as each
+`{"delta": …}` line of the ndjson body lands, the terminal `entry`/`offer` line replacing the
+growing one with the stored record. A turn that fails never leaves a quiet screen: a refusal
+before the stream began puts the server's `error` and `detail` in the transcript and hands the
+message back to the composer (nothing was stored), and a stream that dies or stops short keeps
+the partial text the server stored as `incomplete` and says so beside it. The small status line
 carries `last_prompt_tokens`, the number `conversation-compaction-e421c72c` will one day act on;
 for now it is only shown. Message text reaches the DOM through `textContent` inside one
 `renderEntry` function — `<img src=x onerror=alert(1)>` typed into the composer shows as exactly
 that and fires nothing — and `scripts/check` greps `web/` for the HTML-assignment alternative and
-fails the build on a match.
+fails the build on a match. `prefers-color-scheme: dark` is honoured, and a long reply wraps
+inside its line.
 
-The page talks to the plain `/v1` endpoints and holds no secret, which is sound while the default
+The manifest is a real one — name, `start_url: /`, `display: standalone`, an icon — and the
+service worker registers on every load and passes every `fetch` through: **this version caches
+nothing**, deliberately, because the store is the only truth the page has and offline use is out
+of scope; the worker exists so that push has somewhere to hang later. Installing wants a
+non-localhost secure origin, which is `deploy-on-vps-e7121242`; localhost is already a secure
+context, so the manifest, the worker and the install prompt are all checkable today at
+`http://localhost:8090`.
+
+The app talks to the plain `/v1` endpoints and holds no secret, which is sound while the default
 listen address is loopback and is `single-user-login-e5a40d7f`'s to front with an identity when it
 stops being. To try it from a phone, bind past loopback — `-listen 0.0.0.0:8090` or the machine's
 address — and browse to that address; until the login ticket lands, whoever can reach it can post
-as you, which is the warning the server logs on such a start. No service worker, no install, no
-streaming, no choice buttons: `pwa-chat-shell-2a6fd54c`, `stream-assistant-replies-7e8bc4e8` and
-`choice-offer-ui-d0948655` own those.
+as you, which is the warning the server logs on such a start. (Plain http to a LAN address is not
+a secure context: the page works there, but its worker registration fails, and installing wants
+the HTTPS that `deploy-on-vps-e7121242` brings.) The choice offer's buttons are all that still
+stands between this page and a full chat client, and `choice-offer-ui-d0948655` owns those.
 
 ## Container
 
@@ -514,7 +539,7 @@ image; then it links the binary with `CGO_ENABLED=0 -trimpath -buildvcs=false -l
 The second is `FROM scratch` and holds four paths: `/orc.man`, the CA bundle (outbound calls may
 be https, and a certificate the image cannot verify is a failed delivery), `/etc/orc.man/config.yaml`
 and an empty `/data`. Nothing else: no shell, no package manager, no toolchain. Measured on
-linux/amd64 with the Go version `go.mod` pins: the stripped static binary is 8,192,160 bytes — a
+linux/amd64 with the Go version `go.mod` pins: the stripped static binary is 8,286,368 bytes — a
 test rebuilds it with the Dockerfile's own build line and holds this sentence near the result — and
 the builder's CA bundle and the shipped config add a little under 0.2 MiB between them, so the
 final stage is about 8.0 MiB uncompressed and nearer 3.3 MiB once gzipped. docker is not installed

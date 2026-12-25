@@ -1,0 +1,18 @@
+{
+  "name": "orc.man",
+  "short_name": "orc.man",
+  "description": "Chat with the orc.man agent on this machine.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#16181b",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
