@@ -801,6 +801,27 @@ that and fires nothing — and `scripts/check` greps `web/` for the HTML-assignm
 fails the build on a match. `prefers-color-scheme: dark` is honoured, and a long reply wraps
 inside its line.
 
+The page keeps a phone's viewport arranged the way a chat needs: the composer is pinned to the
+bottom of the viewport's column, `#transcript` is the only scrolling region and takes exactly the
+space left after masthead, status line and composer — the `min-height: 0` that floors the
+scrollable flex child is what makes that arithmetic close rather than grow to the conversation —
+and the newest line stays in view: the send path scrolls to your own message before the model has
+started answering, a `ResizeObserver` on the transcript box and its entries re-asserts the bottom
+when content settles a moment later, and while the view follows, streamed deltas keep following.
+A reader scrolled up into the history is never yanked down by arriving content; a "new messages"
+pill above the composer offers the way back, and tapping it resumes following. Opening or
+switching conversations starts at the bottom. The viewport meta carries `viewport-fit=cover` (the
+composer pads by `env(safe-area-inset-bottom)` under it) and `interactive-widget=resizes-content`,
+so a Chrome-on-Android keyboard shrinks the layout viewport instead of covering the composer;
+browsers that ignore that directive get a `visualViewport` fallback in `app.js` that pins the
+column's height to the visible band. Which mechanism the device actually used is recorded on
+`main` as `data-viewport-pinning` — the honest answer to "meta or fallback", readable from
+connected devtools. The container that runs this suite has no browser and no phone, so the
+on-device walk — composer bottom at rest on the viewport's bottom edge, `visualViewport.height`
+with the keyboard open, and the first exchange visible without scrolling at real phone widths —
+remains an operator pass, the division of labour recorded under "Smoke, and what it honestly
+covers" for push.
+
 The manifest is a real one — name, `start_url: /`, `display: standalone`, an icon — and the
 service worker registers on every load and passes every `fetch` through: **this version caches
 nothing**, deliberately, because the store is the only truth the page has and offline use is out

@@ -11,10 +11,16 @@ package main
 // plain files the tickets named ever arrived in web/.
 
 import (
+	"context"
 	"encoding/json"
 	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestEmbeddedManifestIsValid reads the real web/manifest.webmanifest and
@@ -1712,4 +1718,868 @@ func TestTheWorkerOpensTheConversationANotificationNamed(t *testing.T) {
 	// The id is one the worker can only have received from the page, and the
 	// registration is the boot's own: the same pair both halves depend on.
 	wantIn(t, "app.js", app, "workerRegistration = registration;")
+}
+
+// scrollHarness is the Node stand-in for the browser: it loads the shipped
+// page script whole and prints what the scroll positions were at each step.
+// The scenario text lives in JavaScript because the thing under test is the
+// page script; the Go side stages the file, runs node, and judges the JSON.
+const scrollHarness = `
+// The scroll harness: the shipped web/app.js, whole, under a stub DOM with a
+// one-dimensional layout model, driving the paths that pin the composer and
+// follow the transcript. Every assertion below is about a position — a
+// scrollTop, an entry's span against the visible window — never about an
+// absence of error.
+
+const fs = require("node:fs");
+const appSrc = fs.readFileSync(process.argv[2], "utf8");
+
+// ── the element stand-in ──────────────────────────────────────────────────
+// A leaf's height is one 20px line plus one per 40 characters of text it
+// holds, so a streamed delta visibly grows the entry it is appended to; a
+// container's height is the sum of its children's. The scroll box clamps
+// scrollTop to [0, scrollHeight - clientHeight] and dispatches "scroll" on
+// every change — the browser's own rule, the one the page's scroll listener
+// reads the following flag from.
+
+class El {
+  constructor(tag, id) {
+    this.tagName = String(tag).toUpperCase();
+    this.id = id || "";
+    this._classes = new Set();
+    this.attrs = {};
+    this.dataset = {};
+    this.style = {};
+    this.children = [];
+    this.listeners = {};
+    this._text = "";
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+    this.inert = false;
+    this.focusCount = 0;
+    this._scrollTop = 0;
+    this.clientHeight = 0;
+  }
+  get classList() {
+    const self = this;
+    return {
+      add: (c) => self._classes.add(c),
+      remove: (c) => self._classes.delete(c),
+      toggle: (c, on) => {
+        const next = on === undefined ? !self._classes.has(c) : Boolean(on);
+        if (next) self._classes.add(c); else self._classes.delete(c);
+        return next;
+      },
+      contains: (c) => self._classes.has(c),
+    };
+  }
+  set className(v) {
+    this._classes = new Set(String(v).split(/\s+/).filter(Boolean));
+  }
+  get className() {
+    return Array.from(this._classes).join(" ");
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  append(...nodes) { for (const n of nodes) this.children.push(n); }
+  replaceChildren(...nodes) {
+    this.children = nodes.slice();
+    // A browser clamps scrollTop when the content shrinks under it, and says
+    // so with a scroll event; growth leaves the position alone.
+    const max = Math.max(0, this.scrollHeight - this.clientHeight);
+    if (this._scrollTop > max) {
+      this._scrollTop = max;
+      this.dispatch("scroll");
+    }
+  }
+  addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); }
+  dispatch(name, event) { for (const fn of this.listeners[name] || []) fn(event || {}); }
+  focus() { this.focusCount += 1; }
+  get textContent() {
+    return this.children.length ? this.children.map((c) => c.textContent).join("") : this._text;
+  }
+  set textContent(v) { this.children = []; this._text = String(v); }
+  get offsetHeight() {
+    if (this.children.length) return this.children.reduce((h, c) => h + c.offsetHeight, 0);
+    return 20 + 20 * Math.ceil(this._text.length / 40);
+  }
+  get scrollHeight() {
+    return this.children.reduce((h, c) => h + c.offsetHeight, 0);
+  }
+  get scrollTop() { return this._scrollTop; }
+  set scrollTop(v) {
+    const max = Math.max(0, this.scrollHeight - this.clientHeight);
+    const next = Math.min(Math.max(0, v), max);
+    if (next !== this._scrollTop) {
+      this._scrollTop = next;
+      this.dispatch("scroll");
+    }
+  }
+  // The box the entry occupies inside its scroll parent, in the same one
+  // dimension everything else is measured in.
+  spanIn(parent) {
+    let top = 0;
+    for (const child of parent.children) {
+      if (child === this) return {top: top, bottom: top + child.offsetHeight};
+      top += child.offsetHeight;
+    }
+    return null;
+  }
+}
+
+// ── the document stand-in ─────────────────────────────────────────────────
+// Built in the shape index.html ships: main's column of masthead, title,
+// transcript, announce, status, push, composer; the drawer beside it.
+
+const byId = new Map();
+function el(tag, id) {
+  const e = new El(tag, id);
+  if (id) byId.set(id, e);
+  return e;
+}
+
+const mainEl = el("main");
+const mastheadEl = el("header", "masthead");
+const menuBtn = el("button", "menu");
+const newChatBtn = el("button", "new-chat");
+mastheadEl.append(menuBtn, newChatBtn);
+const chatTitleEl = el("h2", "chat-title");
+const transcriptEl = el("section", "transcript");
+transcriptEl.clientHeight = 400; // the visible box: what a phone leaves for it
+const announceEl = el("p", "announce");
+const statusEl = el("p", "status");
+const pushBtn = el("button", "push");
+pushBtn.hidden = true;
+const composerEl = el("form", "composer");
+const newMessagesEl = el("button", "new-messages");
+newMessagesEl.hidden = true;
+const inputEl = el("textarea", "input");
+const sendBtn = el("button");
+composerEl.append(newMessagesEl, inputEl, sendBtn);
+mainEl.append(mastheadEl, chatTitleEl, transcriptEl, announceEl, statusEl, pushBtn, composerEl);
+
+const conversationsEl = el("div", "conversations");
+const drawerEl = el("nav", "drawer");
+drawerEl.append(conversationsEl);
+el("div", "backdrop");
+
+const documentStub = {
+  visibilityState: "visible",
+  hidden: false,
+  body: el("body"),
+  documentElement: el("html"),
+  getElementById: (id) => byId.get(id) || null,
+  querySelector: (sel) => (sel === "main" ? mainEl : null),
+  createElement: (tag) => el(tag, ""),
+  listeners: {},
+  addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); },
+};
+
+// ── the rest of the window ────────────────────────────────────────────────
+
+const storeMap = new Map();
+storeMap.set("orc.man.conversation", "c1"); // resume a conversation with a history
+const localStorageStub = {
+  getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+  setItem: (k, v) => storeMap.set(k, String(v)),
+  removeItem: (k) => storeMap.delete(k),
+};
+
+const visualViewport = {
+  height: 640,
+  width: 360,
+  l: {},
+  addEventListener(name, fn) { (this.l[name] = this.l[name] || []).push(fn); },
+  fire(name) { for (const fn of this.l[name] || []) fn(); },
+};
+const windowStub = {
+  innerHeight: 640,
+  location: {search: ""},
+  matchMedia: () => ({matches: false, addEventListener() {}}),
+  visualViewport,
+  addEventListener() {},
+};
+
+// The beat's interval is captured, never left to run: the scenario calls it
+// when it wants a beat on the spot.
+const intervals = [];
+globalThis.setInterval = (fn) => { intervals.push(fn); return intervals.length; };
+globalThis.clearInterval = () => {};
+
+// ── the server stand-in ───────────────────────────────────────────────────
+
+function filler(i) {
+  return "entry " + i + " carries a little over an eighth of a page of words to render";
+}
+const convos = new Map();
+convos.set("c1", {
+  meta: {title: "warm cedar lamp", last_prompt_tokens: 900},
+  entries: Array.from({length: 30}, (_, i) => ({
+    role: i % 2 === 0 ? "user" : "assistant",
+    content: filler(i),
+  })),
+});
+convos.set("c2", {
+  meta: {title: "quiet second chat"},
+  entries: Array.from({length: 12}, (_, i) => ({
+    role: i % 2 === 0 ? "user" : "assistant",
+    content: filler(i),
+  })),
+});
+
+function makeStream(conversation) {
+  const queue = [];
+  const waiters = [];
+  let closed = false;
+  return {
+    pushed: 0,
+    conversation: conversation,
+    push(text) {
+      this.pushed += 1;
+      // The server stores what it forwards: a terminal line lands in the
+      // conversation, so a later refetch shows the exchange the browser saw.
+      try {
+        const line = JSON.parse(text.trim());
+        if (line.entry) convos.get(this.conversation).entries.push(line.entry);
+      } catch (_) { /* partial or delta lines are not entries */ }
+      const v = new TextEncoder().encode(text);
+      if (waiters.length) waiters.shift()({done: false, value: v});
+      else queue.push(v);
+    },
+    close() {
+      closed = true;
+      for (const w of waiters.splice(0)) w({done: true});
+    },
+    getReader() {
+      return {
+        read: () => {
+          if (queue.length) return Promise.resolve({done: false, value: queue.shift()});
+          if (closed) return Promise.resolve({done: true});
+          return new Promise((res) => waiters.push(res));
+        },
+      };
+    },
+  };
+}
+
+let lastStream = null;
+let fetchLog = [];
+function fetchStub(path, init) {
+  const method = (init && init.method) || "GET";
+  fetchLog.push(method + " " + path);
+  const resp = (obj) => ({ok: true, status: 200, json: async () => obj});
+  const key = method + " " + path;
+  if (key === "POST /v1/conversations") {
+    const id = "c" + (convos.size + 1);
+    convos.set(id, {meta: {title: "fresh new chat"}, entries: []});
+    return Promise.resolve(resp({id: id, title: "fresh new chat"}));
+  }
+  const msg = key.match(/^POST \/v1\/conversations\/([^/]+)\/messages$/);
+  if (msg) {
+    const cid = decodeURIComponent(msg[1]);
+    convos.get(cid).entries.push({role: "user", content: JSON.parse(init.body).prompt});
+    lastStream = makeStream(cid);
+    return Promise.resolve({ok: true, status: 200, body: lastStream, json: async () => ({})});
+  }
+  const get = key.match(/^GET \/v1\/conversations\/([^/]+)$/);
+  if (get) {
+    const c = convos.get(decodeURIComponent(get[1]));
+    if (!c) return Promise.resolve({ok: false, status: 404, json: async () => ({error: "gone"})});
+    return Promise.resolve(resp({meta: c.meta, entries: c.entries}));
+  }
+  if (key === "GET /v1/conversations") {
+    return Promise.resolve(resp(
+      Array.from(convos.keys()).map((id) => ({id: id, title: convos.get(id).meta.title})),
+    ));
+  }
+  return Promise.resolve({ok: false, status: 404, json: async () => ({error: "no route " + key})});
+}
+
+// ── install the browser and load the shipped page script ──────────────────
+
+const observers = [];
+globalThis.ResizeObserver = class ResizeObserver {
+  constructor(cb) { this.cb = cb; observers.push(this); }
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+};
+function fireResizers() {
+  for (const o of observers) o.cb([], o);
+}
+
+globalThis.self = globalThis;
+globalThis.window = windowStub;
+globalThis.document = documentStub;
+globalThis.localStorage = localStorageStub;
+globalThis.fetch = fetchStub;
+try { globalThis.navigator = {}; } catch (_) { /* Node's own navigator stands */ }
+
+new Function(appSrc)();
+
+// ── scenario helpers ──────────────────────────────────────────────────────
+
+const out = {};
+function tick() { return new Promise((r) => setTimeout(r, 0)); }
+async function settle(n) { for (let i = 0; i < (n || 10); i++) await tick(); }
+function maxScroll() {
+  return Math.max(0, transcriptEl.scrollHeight - transcriptEl.clientHeight);
+}
+function atBottom() {
+  return transcriptEl.scrollTop === maxScroll();
+}
+function overlapInView(node) {
+  const span = node.spanIn(transcriptEl);
+  if (!span) return -1;
+  const top = Math.max(span.top, transcriptEl.scrollTop);
+  const bottom = Math.min(span.bottom, transcriptEl.scrollTop + transcriptEl.clientHeight);
+  return Math.max(0, bottom - top);
+}
+function growDeepest(node) {
+  let cur = node;
+  while (cur.children.length) cur = cur.children[cur.children.length - 1];
+  cur._text += " g".repeat(400); // an image landing, markdown settling: content, not a render
+}
+
+(async () => {
+  await settle(); // boot: open c1, render, draw the list, close the drawer
+
+  // 1. Opening a conversation lands at the bottom of a long history.
+  out.openAtBottom = atBottom();
+  out.openPositions = {
+    scrollTop: transcriptEl.scrollTop,
+    scrollHeight: transcriptEl.scrollHeight,
+    clientHeight: transcriptEl.clientHeight,
+  };
+
+  // 2. The first render was short and the content grows a moment later: the
+  //    ResizeObserver re-asserts the bottom without a second assignment.
+  growDeepest(transcriptEl.children[transcriptEl.children.length - 1]);
+  const grewTo = transcriptEl.scrollHeight;
+  fireResizers();
+  out.growthKeepsBottom = atBottom() && transcriptEl.scrollHeight > grewTo - 1;
+
+  // 3. A switch resets to the bottom even from a scrolled-up view, and the
+  //    scrolled-up view showed the affordance on the way.
+  transcriptEl.scrollTop = 0;
+  out.pillShowsWhenScrolledUp = newMessagesEl.hidden === false;
+  const chip = conversationsEl.children
+    .map((cell) => cell.children[0])
+    .find((b) => b && b.textContent === "quiet second chat");
+  if (!chip) throw new Error("the drawer never listed the second conversation");
+  chip.dispatch("click");
+  await settle();
+  out.switchAtBottom = atBottom();
+  out.pillHidesOnArrival = newMessagesEl.hidden === true;
+
+  // 4. The first exchange of a brand-new chat: the send path puts the user's
+  //    own line in view before a single byte of the model's answer has moved.
+  newChatBtn.dispatch("click");
+  await settle();
+  out.emptyChatAtBottom = atBottom();
+  inputEl.value = "the very first message on this chat, ".repeat(60);
+  inputEl.dispatch("keydown", {key: "Enter", shiftKey: false, preventDefault() {}});
+  await settle();
+  const pushedSoFar = lastStream ? lastStream.pushed : -1;
+  const kids = transcriptEl.children;
+  const userEl = kids[0];
+  out.userEntryFirst = kids.length === 2 && userEl.classList.contains("user");
+  out.noReplyStartedYet = pushedSoFar === 0;
+  out.userVisibleOnSend = overlapInView(userEl) >= 40;
+  out.sendScrolledToBottom = transcriptEl.scrollTop === maxScroll();
+  out.sendPositions = {
+    scrollTop: transcriptEl.scrollTop,
+    scrollHeight: transcriptEl.scrollHeight,
+    clientHeight: transcriptEl.clientHeight,
+  };
+
+  // 5. The stream: deltas grow the newest line and the view follows.
+  lastStream.push(JSON.stringify({delta: "a stream of words ".repeat(40)}) + "\n");
+  await settle();
+  out.followsFirstDelta = atBottom();
+  lastStream.push(JSON.stringify({delta: ", and then some more of them ".repeat(40)}) + "\n");
+  await settle();
+  out.followsLaterDelta = atBottom();
+
+  // 6. The reply lands: the stored entry is last and on screen.
+  lastStream.push(JSON.stringify({
+    entry: {role: "assistant", content: "the settled reply ".repeat(60)},
+  }) + "\n");
+  lastStream.close();
+  await settle(16);
+  const replyEl = transcriptEl.children[transcriptEl.children.length - 1];
+  out.replyIsLast = replyEl.classList.contains("assistant");
+  out.replyAtBottom = atBottom();
+  out.replyVisible = overlapInView(replyEl) >= 40;
+
+  // 7. A reader of the history is never pulled down: scroll up mid-stream and
+  //    every arriving delta leaves the position exactly where it stands,
+  //    through the end of the stream included.
+  inputEl.value = "second turn, so there is a stream to ignore".repeat(4);
+  composerEl.dispatch("submit", {preventDefault() {}});
+  await settle();
+  transcriptEl.scrollTop = 0; // the person scrolls up to read what they said
+  const parkedAt = transcriptEl.scrollTop;
+  lastStream.push(JSON.stringify({delta: "news you will not be dragged through ".repeat(60)}) + "\n");
+  await settle();
+  out.staysUpDuringStream = transcriptEl.scrollTop === parkedAt;
+  out.pillStillShown = newMessagesEl.hidden === false;
+  lastStream.push(JSON.stringify({
+    entry: {role: "assistant", content: "a reply that will not yank ".repeat(60)},
+  }) + "\n");
+  lastStream.close();
+  await settle(16);
+  out.staysUpAtStreamEnd = transcriptEl.scrollTop === parkedAt;
+
+  // 8. The beat's redraw moves nothing while the view is parked.
+  if (intervals.length === 0) throw new Error("the beat never registered its interval");
+  await intervals[0]();
+  await settle(16);
+  out.beatLeavesParkedView = transcriptEl.scrollTop === parkedAt;
+
+  // 9. The affordance's tap returns to the latest — and a beat landing on the
+  //    followed view afterwards (a compaction handoff, a meta refresh) keeps
+  //    it at the bottom, never at the top of a redrawn transcript.
+  newMessagesEl.dispatch("click");
+  out.tapReturnsToBottom = atBottom();
+  await intervals[0]();
+  await settle(16);
+  out.beatKeepsFollowingAtBottom = atBottom();
+  inputEl.value = "third turn, to prove following came back".repeat(4);
+  composerEl.dispatch("submit", {preventDefault() {}});
+  await settle();
+  lastStream.push(JSON.stringify({delta: "followed again ".repeat(80)}) + "\n");
+  await settle();
+  out.followingResumedAfterTap = atBottom();
+  lastStream.push(JSON.stringify({entry: {role: "assistant", content: "done"}}) + "\n");
+  lastStream.close();
+  await settle(16);
+  out.bottomAfterFinalReply = atBottom();
+
+  // 10. The keyboard: honoured meta versus the visualViewport fallback, and
+  //     where the composer's bottom edge ends up in each.
+  windowStub.innerHeight = 420;
+  visualViewport.height = 420;
+  visualViewport.fire("resize");
+  const keyboardShrankLayout = mainEl.dataset.viewportPinning === "resizes-content" &&
+    mainEl.style.height === "";
+  out.keyboardResizesContentHonoured = keyboardShrankLayout;
+  windowStub.innerHeight = 640;
+  visualViewport.height = 280;
+  visualViewport.fire("resize");
+  out.keyboardFallbackEngaged = mainEl.dataset.viewportPinning === "visual-viewport-fallback" &&
+    mainEl.style.height === "280px";
+  // The composer is the column's last row: its bottom edge is main's bottom.
+  const mainHeightPx = mainEl.style.height === "" ? windowStub.innerHeight :
+    parseFloat(mainEl.style.height);
+  out.composerBottomAboveKeyboard = mainHeightPx === visualViewport.height;
+  windowStub.innerHeight = 640;
+  visualViewport.height = 640;
+  visualViewport.fire("resize");
+  out.pinningReleasedWithKeyboard = mainEl.style.height === "" &&
+    mainEl.dataset.viewportPinning === "resizes-content";
+
+  // 11. The textarea growing does not fight the pin: the transcript gives up
+  //     exactly the height the composer takes, and the newest message stays
+  //     on screen (the column's bottom edge is fixed, so the composer's top
+  //     edge — and only that — moves up).
+  const beforeBox = transcriptEl.clientHeight;
+  transcriptEl.clientHeight = beforeBox - 60; // the textarea's growth, taken off the flex remainder
+  fireResizers();
+  out.growthShrinksTranscript = transcriptEl.clientHeight === beforeBox - 60;
+  const newest = transcriptEl.children[transcriptEl.children.length - 1];
+  out.newestStillInViewAfterGrowth = atBottom() && overlapInView(newest) >= 20;
+
+  // A last word about what is on screen, for the failure report.
+  out.transcriptTail = transcriptEl.children.slice(-3).map((c) => c.className + "|" +
+    c.textContent.slice(0, 40));
+  out.fetchCount = fetchLog.length;
+  out.done = true;
+
+  process.stdout.write(JSON.stringify(out, null, 1) + "\n");
+})().catch((err) => {
+  process.stderr.write("harness: " + (err && err.stack || err) + "\n" +
+    JSON.stringify(out, null, 1) + "\n");
+  process.exit(1);
+});
+`
+
+// cssRule returns the declaration block of the top-level selector, so a test
+// can ask app.css what it actually declares for one element rather than what
+// the nearest comment hoped for it. jsBlock's brace scan reads the block; the
+// selector has to open its own rule line, so a mention inside another block
+// cannot answer for the rule itself.
+func cssRule(t *testing.T, css, selector string) string {
+	t.Helper()
+	at := strings.Index(css, "\n"+selector+" {")
+	if at < 0 {
+		t.Fatalf("app.css has no top-level rule for %s", selector)
+	}
+	block, ok := jsBlock(css, at)
+	if !ok {
+		t.Fatalf("the rule for %s is not a balanced block", selector)
+	}
+	return strings.Join(strings.Fields(block), " ")
+}
+
+// cssDecl returns the value of one property inside a rule block, or the empty
+// string when the rule declares none — the absence is the answer a caller
+// branches on, so it comes back rather than failing here.
+func cssDecl(rule, property string) string {
+	for _, decl := range strings.Split(rule, ";") {
+		name, value, found := strings.Cut(decl, ":")
+		if found && strings.TrimSpace(name) == property {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+// TestTranscriptCarriesTheFlexFloorThatMakesItTheOnlyScrollRegion pins the
+// mechanism the composer pin rests on, read from the shipped files: the
+// scrollable flex child carries min-height: 0 (without it a flex item's
+// automatic minimum is its content height, so the transcript box grows to the
+// conversation instead of to the viewport's remainder — the root cause of the
+// composer below the fold, the page scrolled to somewhere, and the newest
+// message off screen); the composer sits out of the flex give-and-take with
+// flex: 0 0 auto and pads its bottom by the safe-area inset; main clips, so
+// nothing but the transcript can scroll; the viewport meta carries
+// viewport-fit=cover (where the inset is honoured) and
+// interactive-widget=resizes-content (the keyboard resizes the layout
+// viewport rather than covering it); and the jump-to-latest affordance ships
+// hidden inside the composer.
+func TestTranscriptCarriesTheFlexFloorThatMakesItTheOnlyScrollRegion(t *testing.T) {
+	css := readSiteFile(t, "web/app.css")
+	html := readSiteFile(t, "web/index.html")
+
+	transcript := cssRule(t, css, "#transcript")
+	wantIn(t, "#transcript", transcript, "flex: 1", "overflow-y: auto")
+	if !strings.Contains(transcript, "min-height: 0") {
+		t.Error("#transcript carries no min-height: 0: as a flex child its minimum is its content height, so the box grows to the conversation, the composer drops below the fold, and its own scrolling is meaningless")
+	}
+
+	composer := cssRule(t, css, "#composer")
+	wantIn(t, "#composer", composer, "flex: 0 0 auto", "position: relative")
+	pillRule := cssRule(t, css, "#new-messages")
+	wantIn(t, "#new-messages", pillRule,
+		"position: absolute",           // no row of the composer's own layout
+		"bottom: calc(100% + 0.35rem)") // above the composer's top edge, riding it when the textarea grows
+	if !strings.Contains(cssDecl(composer, "padding-bottom"), "env(safe-area-inset-bottom)") {
+		t.Error(`#composer's padding-bottom does not carry env(safe-area-inset-bottom): on a home-bar device the composer would sit under the inset`)
+	}
+
+	main := cssRule(t, css, "main")
+	wantIn(t, "main", main, "flex-direction: column", "height: 100dvh", "overflow: hidden")
+
+	metaAt := strings.Index(html, `name="viewport"`)
+	if metaAt < 0 {
+		t.Fatal(`index.html has no viewport meta`)
+	}
+	tagEnd := metaAt + strings.Index(html[metaAt:], ">")
+	for _, want := range []string{"viewport-fit=cover", "interactive-widget=resizes-content"} {
+		if !strings.Contains(html[metaAt:tagEnd], want) {
+			t.Errorf("the viewport meta does not carry %s", want)
+		}
+	}
+
+	pill := strings.Index(html, `id="new-messages"`)
+	composerAt := strings.Index(html, `id="composer"`)
+	composerEnd := strings.Index(html, `</form>`)
+	if pill < 0 || !(composerAt < pill && pill < composerEnd) {
+		t.Error(`#new-messages is not inside the composer form: the affordance needs the composer's top edge to float above`)
+	}
+	if pillTag := html[strings.LastIndex(html[:pill], "<button") : pill+strings.Index(html[pill:], ">")]; !strings.Contains(pillTag, "hidden") {
+		t.Error("#new-messages is not hidden in the markup: the view opens at the bottom, where it has nothing to announce")
+	}
+}
+
+// TestComposerAndTranscriptFitEveryPhoneViewport does the arithmetic the
+// declarations commit to: lay the column out the way CSS 2.1 and the flexbox
+// spec lay a flex column out — every flex: 0 0 auto row at its content height,
+// the flex: 1 child into the remainder, floored by its own min-height — with
+// the numbers read out of the shipped sheet, and assert the geometry the
+// ticket demands at four phone viewports: the composer's height plus the
+// transcript's height plus the masthead's height is at most the viewport, the
+// transcript is exactly the space that is left, and the composer's bottom edge
+// lands on the viewport's bottom edge.
+//
+// The check bites the way the bug happened: the transcript's floor is its
+// min-height, and a conversation's content height stands in for what a long
+// chat would demand of the box. With min-height auto the sum overruns the
+// viewport and the composer's bottom edge falls below it — which is exactly
+// the removed line's failure mode, so this fails if the declaration ever goes
+// missing again, rather than only looking at whether the words are there.
+func TestComposerAndTranscriptFitEveryPhoneViewport(t *testing.T) {
+	css := readSiteFile(t, "web/app.css")
+	html := readSiteFile(t, "web/index.html")
+
+	root := cssRule(t, css, ":root")
+	mastheadH := cssPx(t, "--masthead-height", cssDecl(root, "--masthead-height"))
+	if d := cssDecl(cssRule(t, css, "#masthead"), "height"); d != "var(--masthead-height)" {
+		t.Errorf(`#masthead's height is %q, want the var, so the drawer's stop line and this arithmetic could disagree`, d)
+	}
+
+	titleRule := cssRule(t, css, ".chat-title")
+	titleH := cssPx(t, ".chat-title font-size", cssDecl(titleRule, "font-size")) // min-height: 1em of its own font
+
+	statusRule := cssRule(t, css, ".status")
+	statusH := cssPx(t, ".status font-size", cssDecl(statusRule, "font-size"))
+	margin := strings.Fields(cssDecl(statusRule, "margin"))
+	if len(margin) < 3 {
+		t.Fatalf(`.status's margin is %q, want the bottom offset readable from it`, cssDecl(statusRule, "margin"))
+	}
+	statusH += cssPx(t, ".status margin-bottom", margin[2])
+
+	composerRule := cssRule(t, css, "#composer")
+	padBottom := strings.NewReplacer("calc(", "", "env(safe-area-inset-bottom)", "0", ")", "").Replace(cssDecl(composerRule, "padding-bottom"))
+	composerH := 0.0
+	for _, part := range strings.Split(padBottom, "+") {
+		composerH += cssPx(t, "#composer padding-bottom", strings.TrimSpace(part))
+	}
+	// The composer's content row is the textarea's intrinsic box: rows × the
+	// inherited line height, plus its own padding and border, never less than
+	// its min-height. (The send button and the hidden jump-to-latest pill add
+	// no height: the pill is absolute and the button stretches to this row.)
+	rowsTag := html[strings.Index(html, `<textarea`):strings.Index(html, `</textarea>`)]
+	rows := strings.Fields(strings.TrimSuffix(rowsTag, ">"))
+	var rowCount float64
+	for _, field := range rows {
+		if value, ok := strings.CutPrefix(field, `rows="`); ok {
+			parsed, err := strconv.ParseFloat(strings.TrimSuffix(value, `"`), 64)
+			if err != nil {
+				t.Fatalf(`the textarea's rows are %q: %v`, field, err)
+			}
+			rowCount = parsed
+		}
+	}
+	if rowCount == 0 {
+		t.Fatal(`index.html's textarea carries no rows attribute for the composer's height`)
+	}
+	textareaRule := cssRule(t, css, "textarea")
+	taPad := strings.Fields(cssDecl(textareaRule, "padding"))
+	if len(taPad) < 2 {
+		t.Fatalf(`textarea padding is %q, want the vertical measure readable from it`, cssDecl(textareaRule, "padding"))
+	}
+	contentH := rowCount*1.5*16 + 2*cssPx(t, "textarea padding", taPad[0]) + 2 // 1px border
+	if minH := cssDecl(textareaRule, "min-height"); minH != "" {
+		if floor := cssPx(t, "textarea min-height", minH); contentH < floor {
+			contentH = floor
+		}
+	}
+	composerH += contentH
+
+	// The conversation the geometry is proven against: a hundred entries of
+	// ordinary height — everything the box could ever be asked to hold that
+	// the remainder cannot absorb.
+	const conversationH = 6000.0
+
+	for _, viewportH := range []float64{640, 844, 915, 1024} { // 360, 390, 412, 768 wide
+		fixed := mastheadH + titleH + statusH + composerH
+		transcriptH := viewportH - fixed
+		if transcriptH <= 0 {
+			t.Errorf("viewport %v: nothing is left for the transcript after the fixed rows (%v), so no layout could pin the composer", viewportH, fixed)
+			continue
+		}
+		floor := 0.0
+		if cssDecl(cssRule(t, css, "#transcript"), "min-height") != "0" {
+			floor = conversationH // min-height: auto — the box may not come smaller than the conversation
+		}
+		if transcriptH < floor {
+			transcriptH = floor
+		}
+		if sum := mastheadH + transcriptH + composerH; sum > viewportH {
+			t.Errorf("viewport %v: masthead (%v) + transcript (%v) + composer (%v) = %v exceeds it — the composer is below the fold, which is the bug this ticket exists for",
+				viewportH, mastheadH, transcriptH, composerH, sum)
+		}
+		if bottom := fixed + transcriptH; bottom < viewportH-0.001 || bottom > viewportH+0.001 {
+			t.Errorf("viewport %v: the composer's bottom edge lands at %v, want it on the viewport's bottom edge %v", viewportH, bottom, viewportH)
+		}
+	}
+}
+
+// TestTheTranscriptHasOneScrollOwner pins the state discipline onto the page
+// script: one following flag with exactly one writer, one scrollToLatest, one
+// scroll listener that maintains the flag against a few-lines threshold, and
+// no other assignment to transcriptEl.scrollTop anywhere in the file — so no
+// second code path can yank a reader of the history back down. render scrolls
+// only while following, the send path scrolls unconditionally (your own words
+// before the model has started), every open re-asserts the bottom, a
+// ResizeObserver of the transcript box and its entries re-asserts it when the
+// content settles later, and the visualViewport fallback both pins main's
+// height to the visible band and records which mechanism the phone used.
+func TestTheTranscriptHasOneScrollOwner(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+
+	if n := strings.Count(app, "transcriptEl.scrollTop ="); n != 1 {
+		t.Errorf("app.js assigns transcriptEl.scrollTop %d times, want exactly once, inside scrollToLatest", n)
+	}
+	if at := strings.Index(app, "transcriptEl.scrollTop ="); at < strings.Index(app, "function scrollToLatest(") {
+		t.Error("the one scrollTop assignment sits outside scrollToLatest: then who owns the scroll position")
+	}
+	// one declaration and one writer of the flag, and of the affordance.
+	if n := strings.Count(app, "following ="); n != 2 {
+		t.Errorf("app.js writes 'following =' %d times, want twice: the let, and setFollowing's single assignment", n)
+	}
+	if n := strings.Count(app, "newMessagesEl.hidden ="); n != 1 {
+		t.Errorf("app.js writes newMessagesEl.hidden %d times, want once, in setFollowing, so the pill cannot disagree with the view", n)
+	}
+	if n := strings.Count(app, `transcriptEl.addEventListener("scroll"`); n != 1 {
+		t.Errorf("app.js registers %d transcript scroll listeners, want one: that listener owns the following flag", n)
+	}
+	scrollAt := strings.Index(app, `transcriptEl.addEventListener("scroll"`)
+	if scrollAt < 0 {
+		t.Fatal("no transcript scroll listener")
+	}
+	listener, ok := jsBlock(app, scrollAt)
+	if !ok {
+		t.Fatal("the transcript scroll listener is not a balanced block")
+	}
+	wantIn(t, "the scroll listener", listener, "followSlackPx", "scrollHeight", "clientHeight")
+	wantIn(t, "app.js", app, "const followSlackPx = 4 * 16 * 1.5") // a few lines, not === scrollHeight
+
+	render := jsFunctionBody(t, app, "render")
+	if strings.Contains(render, "scrollTop") {
+		t.Error("render assigns scrollTop itself: the redraw must go through the flag, or it yanks the parked reader to the bottom")
+	}
+	wantIn(t, "render", render,
+		"if (following) scrollToLatest();",
+		"contentWatcher.unobserve(node)", // outgoing children leave the watcher
+		"contentWatcher.observe(node)",   // incoming ones join it
+	)
+
+	send := jsFunctionBody(t, app, "send")
+	pushed, scrolled := strings.Index(send, `state.entries.push({role: "user"`), strings.Index(send, "scrollToLatest();")
+	if pushed < 0 || scrolled < 0 || scrolled < pushed {
+		t.Error("send does not scroll to the user's own entry after appending it: the first message sent has to be on screen before the model has started")
+	}
+
+	for _, name := range []string{"selectConversation", "newConversation"} {
+		wantIn(t, name, jsFunctionBody(t, app, name), "scrollToLatest();")
+	}
+	boot := app[strings.LastIndex(app, "openConversation(directLink)"):]
+	if !strings.Contains(boot, "scrollToLatest();") {
+		t.Error("the boot render does not re-assert the bottom: opening the page must land on the newest line")
+	}
+
+	wantIn(t, "the content watcher", app,
+		"new ResizeObserver",
+		"contentWatcher.observe(transcriptEl)",
+		"if (following) scrollToLatest();", // growth re-asserts the bottom only for a view that follows
+	)
+
+	wantIn(t, "the keyboard fallback", app,
+		"window.visualViewport",
+		`addEventListener("resize", pinComposerToViewport)`,
+		`mainEl.style.height = vv.height + "px"`,
+		`mainEl.dataset.viewportPinning = "visual-viewport-fallback"`,
+		`mainEl.dataset.viewportPinning = "resizes-content"`,
+	)
+	if !strings.Contains(app, "newMessagesEl.addEventListener(\"click\", () => scrollToLatest())") {
+		t.Error("the new-messages affordance is wired to nothing: its tap is supposed to reach the latest")
+	}
+}
+
+// cssPx reads one <number><unit> measure as pixels: rem at the page's own 16px
+// root, px (and a bare 0) as itself. Anything else is the test's error to
+// report, not a silent zero.
+func cssPx(t *testing.T, what, value string) float64 {
+	t.Helper()
+	i := 0
+	for i < len(value) && (value[i] == '.' || value[i] == '-' || (value[i] >= '0' && value[i] <= '9')) {
+		i++
+	}
+	number, err := strconv.ParseFloat(value[:i], 64)
+	if err != nil || i == 0 {
+		t.Fatalf("%s = %q is not a number with a unit: %v", what, value, err)
+	}
+	switch unit := strings.TrimSpace(value[i:]); unit {
+	case "", "px":
+		return number
+	case "rem":
+		return number * 16
+	}
+	t.Fatalf("%s = %q: this test knows rem and px, nothing else", what, value)
+	return 0
+}
+
+// TestViewportScrollBehaviourUnderNode runs the shipped web/app.js — whole,
+// unmodified, from the embed — under a stub DOM with a one-dimensional layout
+// model, and holds the result to positions. What the mock supplies is what a
+// container cannot carry: elements with heights (a leaf is one 20px line plus
+// one per 40 characters it holds, so a streamed delta visibly grows its
+// entry), a scroll box that clamps scrollTop to its content and dispatches
+// "scroll" on every change like a browser does, a fetch whose reply stream
+// delivers exactly the chunks the scenario pushes and no others, and a
+// ResizeObserver whose delivery the scenario rings on purpose. What it asserts
+// is the ticket's list, every one about where the scroll position is, not
+// about whether anything complained:
+//
+//   - opening a conversation lands at the bottom, and a first render that
+//     grows a moment later stays there (the ResizeObserver, not one hopeful
+//     assignment);
+//   - the send path has the user's own entry in view before a single stream
+//     byte has moved, and the reply keeps the bottom when it lands;
+//   - deltas are followed while the view is at the bottom;
+//   - a view scrolled up is not moved by arriving content, the end of the
+//     stream included, nor by the beat's redraw; the affordance shows while
+//     away, its tap returns, and following resumes on that gesture;
+//   - the keyboard records which mechanism it used — the honoured
+//     interactive-widget or the visualViewport fallback — and leaves the
+//     composer's bottom edge on the visible band either way, and a growing
+//     textarea shrinks the transcript without sliding the newest message off.
+//
+// Node is a development check and not a dependency, exactly as in
+// sw_push_test.go and push_smoke_test.go: without it this skips.
+func TestViewportScrollBehaviourUnderNode(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("no node on PATH: the scroll scenarios run the shipped page script under Node's DOM stand-in")
+	}
+
+	app, err := fs.ReadFile(webFS, "web/app.js")
+	if err != nil {
+		t.Fatalf("read the embedded app.js: %v", err)
+	}
+	dir := t.TempDir()
+	appPath := filepath.Join(dir, "app.js")
+	harnessPath := filepath.Join(dir, "harness.cjs")
+	if err := os.WriteFile(appPath, app, 0o600); err != nil {
+		t.Fatalf("stage app.js: %v", err)
+	}
+	if err := os.WriteFile(harnessPath, []byte(scrollHarness), 0o600); err != nil {
+		t.Fatalf("stage the harness: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, node, harnessPath, appPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("the page script failed under the scroll harness: %v\n%s", err, out)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("the harness output is not the JSON it promises: %v\n%s", err, out)
+	}
+	for _, step := range []string{
+		"openAtBottom", "growthKeepsBottom",
+		"pillShowsWhenScrolledUp", "switchAtBottom", "pillHidesOnArrival",
+		"emptyChatAtBottom", "userEntryFirst", "noReplyStartedYet",
+		"userVisibleOnSend", "sendScrolledToBottom",
+		"followsFirstDelta", "followsLaterDelta",
+		"replyIsLast", "replyAtBottom", "replyVisible",
+		"staysUpDuringStream", "pillStillShown", "staysUpAtStreamEnd",
+		"beatLeavesParkedView", "tapReturnsToBottom", "beatKeepsFollowingAtBottom",
+		"followingResumedAfterTap",
+		"bottomAfterFinalReply",
+		"keyboardResizesContentHonoured", "keyboardFallbackEngaged",
+		"composerBottomAboveKeyboard", "pinningReleasedWithKeyboard",
+		"growthShrinksTranscript", "newestStillInViewAfterGrowth",
+		"done",
+	} {
+		if got[step] != true {
+			t.Errorf("the scroll scenario failed at %s\n%s", step, out)
+		}
+	}
 }

@@ -59,6 +59,15 @@ body {
   font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 
+/* The page column, and the frame the whole viewport contract rests on:
+   exactly as tall as the visible viewport (100dvh, so a phone's collapsing
+   browser UI is its height and not a hope), flexed into a column, and
+   overflow: hidden so nothing but #transcript can ever scroll — a column
+   that fits has no page scroll to show, and the hidden is the guarantee,
+   not the decoration. The composer is the column's last row, so its bottom
+   edge is the viewport's bottom edge; app.js only ever re-points the height
+   through style.height when the browser will not resize the layout viewport
+   for the keyboard. */
 main {
   display: flex;
   flex-direction: column;
@@ -67,6 +76,7 @@ main {
   max-width: 46rem;
   margin: 0 auto;
   padding: 0 0.75rem;
+  overflow: hidden; /* nothing in this column but #transcript ever scrolls */
 }
 
 /* The top bar: the hamburger, the name, and New chat on one line of a height
@@ -223,8 +233,18 @@ body.drawer-open #drawer {
   border-color: var(--error);
 }
 
+/* The one scrolling region of the chat column, and the line that makes it
+   one: min-height: 0. A flex item's min-height defaults to auto — never less
+   than the content's height — so a growing conversation stretched this box to
+   the transcript's own height instead of the viewport's remainder, pushed the
+   composer below the fold and made this overflow scrollless: the page scrolled
+   somewhere, the composer sat off screen, and a sent message was nowhere. With
+   min-height: 0 the box is exactly the space the column has left after the
+   masthead, the title, the status line and the composer, and it is the only
+   thing on the page that scrolls. */
 #transcript {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -402,11 +422,36 @@ button:disabled {
   min-height: 1em;
 }
 
+/* The composer out of the scroll flow and on the bottom edge: flex 0 0 auto
+   means it is never shrunk and never grows the column — the transcript gives
+   up exactly the height the composer takes, textarea growth included, so the
+   composer's top edge moves up while the newest message stays on screen.
+   The bottom padding carries env(safe-area-inset-bottom) — the home bar and
+   notch inset viewport-fit=cover extends the layout viewport into — so the
+   controls sit above the inset rather than under it, with the usual thumb of
+   air kept on top of whatever the device reports. */
 #composer {
   display: flex;
   gap: 0.5rem;
   align-items: stretch;
-  padding-bottom: 0.75rem;
+  position: relative; /* the pill's anchor: absolute percentages resolve here */
+  flex: 0 0 auto;
+  padding-bottom: calc(0.75rem + env(safe-area-inset-bottom));
+}
+
+/* The jump-to-latest pill, pinned to the composer's top edge from inside it:
+   when the textarea grows and carries that edge up, the pill rides along
+   instead of burying itself. Absolute, so it takes no row of the composer's
+   own layout, and hidden until app.js finds the view away from the bottom. */
+#new-messages {
+  position: absolute;
+  bottom: calc(100% + 0.35rem);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1;
+  font-size: 0.8rem;
+  padding: 0.3rem 0.7rem;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.25);
 }
 
 textarea {
