@@ -449,6 +449,16 @@ func (n *Notifier) attempt(ctx context.Context, convID, offerID string) Outcome 
 
 	meta, err := n.Store.GetMeta(convID)
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// The conversation was deleted between the walk that listed it and this
+			// attempt. A pending record lives in the conversation's meta, so the record
+			// went with the directory: it is dropped, not waiting, and there is no next
+			// attempt — the walk finds its records by listing metas, and a deleted
+			// conversation is not on that list. One line says what became of it; nothing
+			// here recreates a conversation to hold a delivery nobody will read.
+			n.warnf("delivery of offer %s dropped: conversation %s no longer exists", offerID, convID)
+			return Outcome{OfferID: offerID, ConversationID: convID}
+		}
 		n.warnf("read conversation %s to deliver offer %s: %v", convID, offerID, err)
 		return Outcome{OfferID: offerID, ConversationID: convID}
 	}

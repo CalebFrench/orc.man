@@ -404,7 +404,8 @@ handoff, and the cut-over that writes what comes after it. `internal/server` dec
 
 ## Not in this version
 
-Offer expiry, multi-select, free-text answers, multiple users, editing or deleting history,
+Offer expiry, multi-select, free-text answers, multiple users, editing history (a whole
+conversation can be thrown away — see `DELETE /v1/conversations/{id}` — an entry inside one cannot),
 search, retention, offline use, and repointing a source at the conversation a compacted one was
 carried on to — see "Compaction".
 
@@ -496,8 +497,10 @@ the same data dir refuses to start and reports the pid in the lock instead of wo
 conversations. No `SIGHUP` reload: restart to change config.
 
 `internal/store` holds the storage half: `<data_dir>/conversations/<id>/{log.jsonl,meta.json}`
-behind `Append`, `Read` and `List`, with the entry schema (`store.Entry`) and `meta.json`
-(`store.Meta`) defined there for the other tickets to refer to. A process crash is handled: a
+behind `Create`, `Append`, `Read`, `List` and `Delete` — the last removing a conversation's whole
+directory in one `RemoveAll` under that conversation's own lock, trashless and unrecoverable — with
+the entry schema (`store.Entry`) and `meta.json` (`store.Meta`) defined there for the other tickets
+to refer to. A process crash is handled: a
 line either ends with its newline or is dropped and keeps its seq out of circulation,
 `meta.json` is replaced by rename so a reader sees the old one or the new one, and the first
 answer to an offer wins. A machine crash is weaker, because the log append is not fsynced the
@@ -518,6 +521,16 @@ lists rows `{id, title, updated, last}` newest-touched first, `GET /v1/conversat
 replies to it — `author` set by the server to `app`, never taken from the body. `POST
 /v1/conversations/{id}/answers` is the person's other write and carries the two ids of a choice;
 `POST /v1/offers/{id}/redeliver` is the held delivery's manual retry, named by its offer id alone.
+`DELETE /v1/conversations/{id}` throws one conversation away for good: 204 with no body — there is
+nothing left to describe — 404 for an id that names no conversation or cannot be one, and 409 naming
+the reason while a model turn runs in it or another delete holds it. The removal is one `RemoveAll`
+of the conversation's directory under that conversation's own store lock, so a writer holding the
+lock finishes first and a later `Append` reads the absent meta and refuses rather than writing into a
+conversation being destroyed; a delivery still on the wire when it lands writes nothing back, warns
+once, and never retries, because its record lived in the deleted meta. There is no trash copy, no
+tombstone and no undo: a later source event behind the same session key opens a fresh conversation,
+because nothing survives that could tell it an older one existed. The id's shape is checked before
+any path is built, so no id can aim the removal outside the store root.
 `POST /v1/sources/events` is a source's, and carries the event protocol of `choice` and `outcome`.
 `POST /v1/sources/sessions/repoint` is a source renaming its own key for one of its conversations
 (see "Sources"). `POST /v1/sources/conversations` and
@@ -648,7 +661,13 @@ puts its text through `textContent` like everything else, so the rule `scripts/c
 holds. What an answer's delivery did — pending, delivered, or held, with a *send to \<source\> again*
 button for a held one — is drawn under the answer from the conversation's own `meta.deliveries`, and
 the button posts to `/v1/offers/{id}/redeliver` and re-reads the conversation afterwards: the state
-on screen is the store's, never the page's guess about a POST.
+on screen is the store's, never the page's guess about a POST. Each row of the conversation list
+carries its own × beside the chip — a separate button, never the chip, so clicking a conversation
+still only opens it — and pressing it asks `confirm` first, because the server keeps nothing: on a
+204 the row leaves the list without a reload, and if the row was the conversation on screen, the
+transcript clears, the stored id goes, and a fresh conversation opens the way *New chat* does. A
+refusal — a turn still running, a conversation already gone — is said in the transcript and the list
+is re-read against the store.
 
 ## Container
 
@@ -663,10 +682,10 @@ image; then it links the binary with `CGO_ENABLED=0 -trimpath -buildvcs=false -l
 The second is `FROM scratch` and holds four paths: `/orc.man`, the CA bundle (outbound calls may
 be https, and a certificate the image cannot verify is a failed delivery), `/etc/orc.man/config.yaml`
 and an empty `/data`. Nothing else: no shell, no package manager, no toolchain. Measured on
-linux/amd64 with the Go version `go.mod` pins: the stripped static binary is 8,470,688 bytes — a
+linux/amd64 with the Go version `go.mod` pins: the stripped static binary is 8,499,360 bytes — a
 test rebuilds it with the Dockerfile's own build line and holds this sentence near the result — and
 the builder's CA bundle and the shipped config add a little under 0.2 MiB between them, so the
-final stage is about 8.1 MiB uncompressed and nearer 3.4 MiB once gzipped. docker is not installed
+final stage is about 8.3 MiB uncompressed and nearer 3.4 MiB once gzipped. docker is not installed
 where the gate runs, so those are measured files rather than a `docker image ls` line: the first
 number is the files plus their tar headers, the second an idea of what a registry reports for a
 layer. Replace both with the docker line the first time you have one.

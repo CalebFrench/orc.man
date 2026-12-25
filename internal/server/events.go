@@ -156,6 +156,17 @@ func (s *Server) runSourceTurn(convID string, res sources.Result) {
 		return
 	}
 
+	// The same mark the person's postMessage takes: while this turn runs the
+	// conversation cannot be deleted, and a delete that got there first refuses the
+	// turn rather than letting it write into a conversation being removed. The event
+	// itself already landed or failed under the store's lock; what is dropped here is
+	// only the reply, for a conversation nobody will read again.
+	if !s.holds.beginTurn(convID) {
+		s.warnf("skip the model turn for the event in conversation %s: the conversation is being deleted", convID)
+		return
+	}
+	defer s.holds.endTurn(convID)
+
 	meta, err := s.Store.GetMeta(convID)
 	if err != nil {
 		s.warnf("read conversation %s to answer its event: %v", convID, err)

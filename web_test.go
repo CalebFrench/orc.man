@@ -227,6 +227,68 @@ func TestFailedConversationOpenSaysSo(t *testing.T) {
 	}
 }
 
+// TestConversationListHasADeleteControl pins the delete onto the list in the shape
+// the ticket demands: every row carries its own control, the control is a real
+// button beside the chip and never the chip itself (clicking a conversation opens
+// it — that must stay true), it asks with window.confirm before anything is sent,
+// because the server keeps nothing, and a success is answered on the screen
+// without a reload. Deleting the conversation on screen clears the transcript and
+// goes through newConversation, the "new" control's own path, and only after the
+// screen and localStorage have let go of the dead id — a stored id pointing at a
+// deleted conversation must not come back on the next load.
+//
+// Read from the shipped source, as the other page rules here are: the gate's
+// toolchain is Go alone.
+func TestConversationListHasADeleteControl(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+
+	render := jsFunctionBody(t, app, "renderConversations")
+	wantIn(t, "renderConversations", render,
+		`tab.addEventListener("click", () => selectConversation(row.id))`, // the chip still opens
+		`del.className = "conversation-delete"`,                           // its own control, its own class
+		`del.addEventListener("click", () => deleteConversation(row.id))`, // and only it deletes
+		`aria-label`, // and a screen reader learns which conversation it names
+	)
+	if strings.Contains(render, `del.addEventListener("click", () => selectConversation`) {
+		t.Error("the delete control selects the conversation; it must only delete")
+	}
+	if got := strings.Count(render, `createElement("button")`); got < 2 {
+		t.Errorf("renderConversations makes %d button(s) per row, want two: the chip and its delete", got)
+	}
+
+	del := jsFunctionBody(t, app, "deleteConversation")
+	wantIn(t, "deleteConversation", del,
+		`window.confirm(`, // the ask comes first: there is no undo
+		`api("DELETE", "/v1/conversations/" + encodeURIComponent(id))`, // the endpoint, id quoted
+		`state.conversations = state.conversations.filter(`,            // the row leaves the list data
+		`catch`,                // and a refusal is said, not swallowed
+		`state.failure =`,      // said in the transcript,
+		`loadConversations();`, // with the list re-read against the store.
+	)
+	if confirmed, asked := strings.Index(del, "window.confirm("), strings.Index(del, `api("DELETE"`); confirmed < 0 || asked < 0 || confirmed > asked {
+		t.Error("deleteConversation asks the person after, or without, sending the DELETE; the confirmation " +
+			"must come before the request, because nothing on the server can undo it")
+	}
+
+	// The current-conversation path: let go of the dead id — screen and stored —
+	// before the new conversation is opened, so neither a slow create nor a reload
+	// can show or resume a conversation that no longer exists.
+	cleared, stored, opened := strings.Index(del, `state.id = ""`), strings.Index(del, "localStorage.removeItem"), strings.Index(del, "await newConversation")
+	if cleared < 0 || stored < 0 || opened < 0 {
+		t.Errorf("deleteConversation must clear state.id, drop the stored id and await newConversation, got %d/%d/%d",
+			cleared, stored, opened)
+	} else if !(cleared < opened && stored < opened) {
+		t.Error("deleteConversation opens the replacement before the dead id is let go; the transcript " +
+			"or localStorage could keep a conversation that was just destroyed")
+	}
+
+	// The control is styled, not merely present: the same focus idiom every other
+	// button on the page has, from the shared button rules plus its own class.
+	if css := readSiteFile(t, "web/app.css"); !strings.Contains(css, ".conversation-delete") {
+		t.Error("app.css styles no .conversation-delete: an unstyled control beside a chip reads as part of it")
+	}
+}
+
 // TestOfferIsOneBlockPerOfferID pins the rule that keeps a question off the screen
 // twice. An offer is two entries — the choice that asks and the user entry whose
 // answer_to names it — and the transcript on the model's side poses that question
