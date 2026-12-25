@@ -118,6 +118,34 @@ h1 {
   white-space: nowrap;
 }
 
+/* One list entry: the chip and its own delete button, kept close enough to read
+   as one row and separate enough that only the × deletes. The row, not the
+   chip, is what #conversations spaces apart now. */
+.conversation-row {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: stretch;
+}
+
+/* The delete control beside the chip, never inside it: clicking the chip opens,
+   clicking this one asks first. Muted until pointed at — it is a rare and
+   irreversible act and should not shout — and a real button, so the keyboard
+   reaches it the way it reaches the chip. */
+.conversation-delete {
+  flex: 0 0 auto;
+  margin-left: 0.25rem;
+  padding: 0 0.45rem;
+  border-radius: 1rem;
+  font-size: 0.8rem;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.conversation-delete:hover {
+  color: var(--error);
+  border-color: var(--error);
+}
+
 #transcript {
   flex: 1;
   overflow-y: auto;

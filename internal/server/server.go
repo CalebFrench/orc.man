@@ -90,9 +90,11 @@ const (
 
 // Server is the /v1 API over one conversation store and one model client.
 //
-// The zero value is not usable; call New. A Server holds no per-conversation
-// state and is safe for concurrent use: the store owns the locks, and the model
-// client holds nothing a turn depends on.
+// The zero value is not usable; call New. A Server is safe for concurrent use:
+// the store owns the locks, and the model client holds nothing a turn depends
+// on. The one state it keeps is in-flight marks — which conversations have a
+// model turn running, which one a delete holds — and every entry in them is a
+// request that has not returned yet (see inflight.go).
 type Server struct {
 	// Store is the conversation store the endpoints read and write.
 	Store *store.Store
@@ -168,6 +170,11 @@ type Server struct {
 	// loginLimit is the in-memory five-failures-a-minute window on POST /login.
 	// Made by New; no caller wires it.
 	loginLimit *auth.LoginLimit
+
+	// holds is the in-flight record DELETE consults and the message paths mark:
+	// model turns per conversation, and the conversation a delete is holding.
+	// Made by the zero value; no caller wires it (see inflight.go).
+	holds convHolds
 }
 
 // New returns the API over st, answered by mc. mc is required in everything but
@@ -205,6 +212,10 @@ func (s *Server) Register(mux *http.ServeMux) {
 		{http.MethodGet, "/v1/conversations/{id}", s.guard(s.handleGet, false)},
 		{http.MethodPost, "/v1/conversations/{id}/messages", s.guard(s.handlePostMessage, true)},
 		{http.MethodPost, "/v1/conversations/{id}/answers", s.guard(s.handleAnswer, true)},
+		// Throw one conversation away for good. State-changing in the guard's sense
+		// like every write: with a login configured it needs the session and the
+		// fetch header, and gets the 401 and the 403 those checks already hand out.
+		{http.MethodDelete, "/v1/conversations/{id}", s.guard(s.handleDelete, true)},
 		// One offer's delivery, forced from `held`. Keyed by offer rather than
 		// conversation because the offer id is what a held record is found by and
 		// what a source's error message would quote; the conversation is looked up
@@ -570,6 +581,36 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	s.replyJSON(w, http.StatusOK, transcriptBody{Meta: meta, Entries: entries})
 }
 
+// handleDelete throws one conversation away for good: its directory, its log and
+// its meta together, with no trash, no tombstone and no undo.
+//
+// The refusal comes before the filesystem does: a conversation with a model turn
+// running in it, or another delete already holding it, is 409 naming which — the
+// turn's caller is mid-answer and its person has not been told their conversation is
+// gone, and nothing is removed on the way to saying no. An id that is not one, or
+// names no conversation, is the same 404 sentence every other handler gives for those.
+// Success is 204 with no body: there is nothing left to describe — the conversation
+// has no meta to report, no entries, not even a last word — and an empty JSON object
+// would claim a thing about an absence. The store checks the id's shape before any
+// path is built, so no id can aim this removal outside the data dir.
+func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	if reason, ok := s.holds.claimDelete(id); !ok {
+		s.replyError(w, http.StatusConflict, "delete conversation "+id+" refused: "+reason)
+		return
+	}
+	defer s.holds.endDelete(id)
+
+	if err := s.Store.Delete(id); err != nil {
+		s.replyStoreError(w, "delete conversation", id, err)
+		return
+	}
+	// 204, and no body to go with it — the one /v1 answer that declares nothing,
+	// because a Content-Type would speak of a body this response does not have.
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // handlePostMessage takes the person's message and answers it: the person's turn
 // and the model's turn land together, and the response is what was added. It is
 // one line: the work is postMessage, shared with the source endpoint so both
@@ -684,6 +725,19 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, author stri
 		s.replyError(w, http.StatusInternalServerError, "post message: this server has no model configured")
 		return
 	}
+
+	// The turn this handler is about to run is marked for its whole length — read,
+	// call, appends and all — so a delete that arrives meanwhile is refused (see
+	// handleDelete) rather than removing the conversation under an answer in flight,
+	// and so a post reaching a conversation already held for deletion is refused here
+	// before it has written anything. This covers the streamed path too, which
+	// streamTurn runs inside this frame.
+	if !s.holds.beginTurn(id) {
+		s.replyError(w, http.StatusConflict,
+			"post message to conversation "+id+": this conversation is being deleted")
+		return
+	}
+	defer s.holds.endTurn(id)
 
 	meta, err := s.Store.GetMeta(id)
 	if err != nil {

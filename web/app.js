@@ -477,16 +477,72 @@ function render() {
 // GET /v1/conversations for anything else that wants it; the row stops
 // printing it.
 function renderConversations() {
-  const tabs = state.conversations.map((row) => {
+  const rows = state.conversations.map((row) => {
     const tab = document.createElement("button");
     tab.type = "button";
     tab.className = "conversation" + (row.id === state.id ? " active" : "");
     if (row.id === state.id) tab.setAttribute("aria-current", "true");
     tab.textContent = row.title;
     tab.addEventListener("click", () => selectConversation(row.id));
-    return tab;
+
+    // The delete control is its own button beside the chip, never the chip itself:
+    // clicking a conversation opens it, and only this × destroys — and it destroys
+    // exactly the one row it was rendered for. aria-label says which, in the words
+    // a screen reader gets; a chip's title text alone would not.
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "conversation-delete";
+    del.textContent = "×";
+    del.setAttribute("aria-label", "Delete conversation " + row.title);
+    del.addEventListener("click", () => deleteConversation(row.id));
+
+    const cell = document.createElement("span");
+    cell.className = "conversation-row";
+    cell.append(tab, del);
+    return cell;
   });
-  conversationsEl.replaceChildren(...tabs);
+  conversationsEl.replaceChildren(...rows);
+}
+
+// deleteConversation throws one conversation away for good. The ask comes first —
+// window.confirm, the plain page's idiom for "this cannot be undone" — because the
+// server really does not keep it: no trash, no tombstone, no undo. A refusal (a turn
+// still running in it, a conversation already gone) is said in the transcript and the
+// list is re-read, the same way a failed open is; a success takes the row off the
+// screen without a reload, and if it was the conversation on screen, the transcript
+// clears and a fresh one opens exactly the way the New chat button does — the page
+// never keeps showing, or re-resumes from localStorage, a conversation that no longer
+// exists.
+async function deleteConversation(id) {
+  if (state.sending) return; // one turn at a time; the server would refuse this with 409 anyway
+  if (!window.confirm("Delete this conversation? It is gone for good, with no way to undo it.")) return;
+  try {
+    await api("DELETE", "/v1/conversations/" + encodeURIComponent(id));
+  } catch (err) {
+    state.failure = "could not delete the conversation: " + describe(err);
+    render();
+    loadConversations(); // whatever the row showed, the store is the truth about it now
+    return;
+  }
+  state.conversations = state.conversations.filter((row) => row.id !== id);
+  if (id !== state.id) {
+    render();
+    return;
+  }
+  // The conversation on screen was just destroyed: blank the view first, so a slow
+  // create below is an empty chat and never the dead transcript, and drop the stored
+  // id before anything can read it back. Then new conversation, new screen — the
+  // "new" control's own path, with its own select token.
+  state.id = "";
+  state.title = "";
+  state.entries = [];
+  state.liveOffer = "";
+  state.deliveries = {};
+  state.status = "";
+  state.failure = "";
+  localStorage.removeItem(storageKey);
+  render();
+  await newConversation();
 }
 
 // api sends one request and returns the parsed body. A refusal keeps the

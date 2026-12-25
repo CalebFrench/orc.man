@@ -1172,3 +1172,47 @@ func TestRedeliverDoesNotDuplicateTheLoopsOwnAttempt(t *testing.T) {
 		t.Errorf("source saw %d requests, want the loop's one", fs.count())
 	}
 }
+
+// A conversation can die between the walk that listed it and the attempt's first
+// read of it — delete-conversations-be2e4b48 added the death. The attempt must then
+// drop the record with one warning and no more: no resurrecting the conversation to
+// hold a record nobody will read, and no retry loop, since the walk finds its work
+// by listing metas and a deleted conversation is not on that list. The test calls
+// attempt the way deliverDue does, with the conversation already gone — which is
+// exactly what that window looks like from inside.
+func TestADeletedConversationDropsItsDeliveryWithOneWarning(t *testing.T) {
+	st := store.New(t.TempDir())
+	fs := startSource(t)
+	convID, offerID, answer := offerAndAnswerLog(t, st, fs.url())
+	enqueuePending(t, st, convID, offerID, answer)
+
+	if err := st.Delete(convID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	n, warns := testNotifier(t, st, nil)
+	out := n.attempt(context.Background(), convID, offerID)
+	if out.Status != "" {
+		t.Errorf("outcome for a deleted conversation = %+v, want a nothing-says outcome", out)
+	}
+	if out.OfferID != offerID || out.ConversationID != convID {
+		t.Errorf("outcome names the wrong thing: %+v", out)
+	}
+	if fs.count() != 0 {
+		t.Errorf("the source saw %d requests for a deleted conversation, want none", fs.count())
+	}
+	if len(*warns) != 1 || !strings.Contains((*warns)[0], "dropped") ||
+		!strings.Contains((*warns)[0], offerID) || !strings.Contains((*warns)[0], convID) {
+		t.Errorf("warnings = %v, want exactly one naming the dropped delivery", *warns)
+	}
+
+	// And the next walk finds nothing: the conversation is not listed, so the
+	// record cannot be found again, cannot be attempted again, and cannot loop.
+	n.Tick(context.Background())
+	if fs.count() != 0 {
+		t.Errorf("the walk attempted a deleted conversation: %d source requests", fs.count())
+	}
+	if len(*warns) != 1 {
+		t.Errorf("warnings grew past the one drop line: %v", *warns)
+	}
+}

@@ -1,5 +1,6 @@
 // Package store keeps conversations: one append-only JSONL log plus meta.json per
-// conversation, behind Append, Read and List.
+// conversation, behind Create, Append, Read and List — and removes one, for good,
+// behind Delete.
 //
 // Layout is <root>/conversations/<id>/{log.jsonl,meta.json}, with root handed to
 // New. The package reads no config, opens no socket and knows nothing about HTTP:
@@ -128,12 +129,15 @@ var seqField = regexp.MustCompile(`"seq"\s*:\s*(-?[0-9]+)`)
 // every page load, so whoever wires this up should budget for it, or add eviction where
 // the state can be re-derived from disk the way logStateFor re-derives the tail.
 //
-// A conversation removed from disk while this Store lives — by hand, or by whatever
-// retires conversations, which is not this package — keeps that state to the end of
-// this value's life. What changes is what the methods say about it: Read, Append,
-// GetMeta and UpdateMeta answer ErrNotFound, as they do for an id never created, and
-// List stops seeing it. The lock and the counter sit unused; no later conversation is
-// handed the deleted one's id, since ids come from NewID.
+// Delete removes a conversation and this Store's working state for it together: the
+// directory, the lock, the seq counter and the answered marks all go, so a conversation
+// this Store deleted leaves nothing behind in either place.
+//
+// A conversation removed from disk some other way — by hand, while this Store lives —
+// keeps that state to the end of this value's life. What changes is what the methods
+// say about it: Read, Append, GetMeta and UpdateMeta answer ErrNotFound, as they do for
+// an id never created, and List stops seeing it. The lock and the counter sit unused;
+// no later conversation is handed the deleted one's id, since ids come from NewID.
 type Store struct {
 	// Warn receives one line per problem that storage works around: the
 	// unterminated final line of a log, and a temp file a crashed write left
@@ -393,6 +397,50 @@ func (s *Store) Create(nc NewConversation) (*Meta, error) {
 func (s *Store) discardCreate(id string, c *conv, tmpDir string) {
 	os.RemoveAll(tmpDir)
 	s.forget(id, c)
+}
+
+// Delete removes a conversation for good: its directory, with its log and its meta
+// inside it. There is no trash copy, no tombstone and no undo — the answer to "is it
+// still there" after Delete is the answer for an id that was never created.
+//
+// The whole directory goes in one RemoveAll, taken under the conversation's own lock,
+// so a writer holding that lock finishes before the deletion runs and no writer ever
+// meets a directory that vanishes mid-entry: from the RemoveAll on, Read, Append,
+// GetMeta and UpdateMeta answer ErrNotFound for this id — through this Store, which
+// forgets the conversation with the directory, and through any Store over the root,
+// because there is nothing left to find. Nothing is half-removed by design: one call
+// takes the log and the meta together, so no reader can see a meta without its log or
+// the other way round. An error partway is not the same as nothing having happened —
+// as everywhere here, RemoveAll removes what it reached before it failed — but the
+// conversation is unreadable either way and a repeat Delete finishes the job.
+//
+// checkID runs before anything touches the filesystem: an id that is not a single,
+// plain path element comes back ErrInvalidID, and no id can aim this removal outside
+// the store root. A conversation whose meta is damaged is still deletable — removing
+// damage does not first require reading it — and an id with no directory at all,
+// including one already deleted, is ErrNotFound.
+//
+// As with every error here other than ErrNotFound and ErrInvalidID, one may quote a
+// path inside the store: log it, show the person your own message.
+func (s *Store) Delete(id string) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	c, err := s.lockFor(id)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if err := os.RemoveAll(s.dir(id)); err != nil {
+		return fmt.Errorf("remove conversation %s: %w", id, err)
+	}
+	// The lock map goes with the directory, from inside the conversation's own lock —
+	// the order forget documents. A writer that had already taken this lock waits on
+	// it, finds the files gone when it looks, and answers ErrNotFound itself.
+	s.forget(id, c)
+	return nil
 }
 
 // GetMeta returns a conversation's meta. It returns ErrNotFound for an unknown id. As

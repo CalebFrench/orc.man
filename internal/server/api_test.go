@@ -508,10 +508,12 @@ func TestWrongMethodAndTrailingSlash(t *testing.T) {
 		t.Errorf("Allow = %q, want POST", got)
 	}
 
+	// The conversation pattern answers GET and DELETE (delete-conversations-be2e4b48);
+	// a POST there is refused with both named in Allow, in the mux's own sorted form.
 	rec = ts.request(http.MethodPost, "/v1/conversations/"+conv.ID, nil)
 	assertError(t, rec, http.StatusMethodNotAllowed, "")
-	if got := rec.Header().Get("Allow"); got != http.MethodGet {
-		t.Errorf("Allow = %q, want GET", got)
+	if got := rec.Header().Get("Allow"); got != http.MethodDelete+", "+http.MethodGet {
+		t.Errorf("Allow = %q, want %q", got, http.MethodDelete+", "+http.MethodGet)
 	}
 
 	rec = ts.request(http.MethodGet, "/v1/conversations/", nil)
