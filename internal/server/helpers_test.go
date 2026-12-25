@@ -85,7 +85,7 @@ type testServer struct {
 	// Deliver is the answer notifier wired to the server the way main wires it.
 	// It is not running unless a test starts it (startDelivery): answering an
 	// offer still records the delivery, and a test can walk the ladder itself
-	// through Tick, or set its clock and window first.
+	// through Tick, or set its clock and attempt count first.
 	Deliver *delivery.Notifier
 
 	handler http.Handler

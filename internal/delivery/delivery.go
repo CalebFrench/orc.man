@@ -20,18 +20,26 @@
 //
 // # The ladder, and the hold
 //
-// A non-2xx or a network error retries after 1s, 2s, 4s, 8s, 16s and then every
-// 60s. That ladder is also the whole schedule, so "how many attempts fit in the
-// window" is arithmetic rather than history: once the scheduled wait for the next
-// attempt reaches the window (about 15 minutes by default, configurable), the
-// delivery rests in `held` and the loop leaves it alone. `Redeliver` forces one
-// further attempt from `held` and reports its outcome; a failed forced attempt
-// stays held rather than restarting the ladder, because a manual retry is one
-// click asking for one try.
+// A non-2xx or a network error retries on a ladder that doubles and never plateaus:
+// 15s, 30s, 60s, 120s, 240s, 480s, so the default's seven attempts reach the source
+// 0, 15, 45, 105, 225, 465 and 945 seconds after the answer was recorded. The first
+// attempt is immediate, because an answer the source is waiting on is the reason the
+// package exists.
 //
-// The window bounds the schedule, not the wall clock: a process that spent the
-// window down resumes the ladder where the record says it stopped, which is the
-// restart case the ticker design exists for.
+// Nothing truncates the ladder to fit a window. A window is what used to stop it
+// doubling — the shape before this one plateaued at 60s and ended on whatever time
+// was left, so the later waits were neither spaced nor counted — and what a person
+// sets instead is `delivery.attempts`: the retries an answer gets after that first
+// try, 6 by default, so 0 is one immediate attempt and `held`. The one bound on the
+// schedule is on the spacing rather than the length: no single wait exceeds ten
+// minutes, which is a ceiling the default never touches.
+//
+// Exhaustion is a count and not a clock, so the wall clock never decides how long an
+// answer was chased: a process that spent the ladder down resumes at the wait the
+// record's own attempt count says is next, which is the restart case the ticker
+// design exists for. `Redeliver` forces one further attempt from `held` and reports
+// its outcome; a failed forced attempt stays held rather than restarting the ladder,
+// because a manual retry is one click asking for one try.
 //
 // # What is never held
 //
@@ -74,13 +82,36 @@ const (
 	StatusHeld = "held"
 )
 
-// The bounds of one delivery, and of the ladder. DefaultWindow of 15 minutes over
-// this ladder is twenty attempts (1+2+4+8+16 seconds, then 60 each: the twentieth
-// is scheduled 871s in, the twenty-first would be 931s); shrinking it holds the
-// delivery sooner and grows nothing.
+// The bounds of one delivery, and of the ladder. The ladder is the schedule: waits
+// that double all the way from FirstWait, bounded on the spacing rather than on the
+// elapsed time, and cut off by a retry count. Seven attempts at the default, the last
+// of them 945s — 15m45s — after the answer.
 const (
-	// DefaultWindow is the total retry window when none is configured.
-	DefaultWindow = 15 * time.Minute
+	// FirstWait is the wait before the first retry, and the rung every later wait
+	// doubles from: 15s, 30s, 60s, 120s, 240s, 480s.
+	FirstWait = 15 * time.Second
+	// MaxWait caps one wait, because doubling with nothing above it runs away: the
+	// wait before the twentieth retry is 15s doubled nineteen times, about ninety-one
+	// days, and a schedule whose next rung is a season is not a schedule anyone chose
+	// to be in. Capping the spacing rather than the elapsed time is what keeps the
+	// doubling exact where it matters — the cap is a ceiling the default ladder never
+	// reaches, since its longest wait is 480s, and only becomes visible when the
+	// retry count is raised past the seventh attempt.
+	MaxWait = 10 * time.Minute
+	// DefaultAttempts is the ladder's length when nothing is configured: the retries
+	// after the immediate first attempt, so six retries and seven attempts in all.
+	// It is what config defaults to, and a test pins the two together.
+	DefaultAttempts = 6
+	// MaxAttempts is the largest retry count a wiring may ask for, and the reason is
+	// that same runaway doubling: a count is dangerous here precisely because the
+	// ladder doubles, since the waits it schedules grow with it. From the seventh retry
+	// on every wait is at the ten-minute ceiling, so past that point it is the count
+	// alone deciding how long an answer that has failed seven times goes on poking an
+	// endpoint — twenty retries span about two and a half hours of that — and a person
+	// who wants to keep trying has the send-again button for exactly that. A count
+	// above it is refused at startup naming the key and the value, never silently
+	// shortened.
+	MaxAttempts = 20
 	// DefaultInterval is how often the loop walks the metas. A tick costs a
 	// directory read and nothing else when no delivery is due.
 	DefaultInterval = 500 * time.Millisecond
@@ -95,26 +126,58 @@ const (
 )
 
 // delayAfter is the wait before the next attempt, given how many have already
-// failed: 1s, 2s, 4s, 8s, 16s and then 60s for every failure from the fifth on.
-// Zero failures means no wait — the first attempt is due as soon as the record is.
+// failed: FirstWait doubled once per failure, every wait capped at MaxWait. Zero
+// failures means no wait — the first attempt is due as soon as the record is.
+//
+// It is a pure function of the count, which is the whole point: the rung a record is
+// on travels with the record, so a process that comes back up mid-ladder computes the
+// same wait the process that left was sitting in. Doubling is the shape and the cap
+// is the only exception to it, and the cap does not fire anywhere in the default
+// ladder: 15s, 30s, 60s, 120s, 240s, 480s, and the doubled value that would have
+// followed — 960s — is the first one the ceiling replaces.
 func delayAfter(failures int) time.Duration {
-	switch {
-	case failures <= 0:
+	if failures <= 0 {
 		return 0
-	case failures <= 5:
-		return time.Duration(1<<(failures-1)) * time.Second
-	default:
-		return 60 * time.Second
 	}
+	wait := FirstWait
+	for i := 1; i < failures; i++ {
+		wait *= 2
+		if wait >= MaxWait {
+			return MaxWait
+		}
+	}
+	return wait
 }
 
-// scheduledWait is the ladder's own elapsed time once the next attempt is due: the
-// sum of the waits after each of the failures so far. The delivery is held when
-// that reaches the window, which makes the attempt count a function of the window
-// and the ladder and not of when the process happened to be running.
-func scheduledWait(failures int) time.Duration {
+// ranOut reports whether a record carrying `attempts` tries has used up every retry
+// the ladder was given. n.Attempts counts the retries after the immediate first
+// attempt, so a record with n.Attempts+1 on it has no rung left to be due for and
+// rests in held. The comparison is a count and not a clock, which is what lets a
+// restart resume the schedule instead of beginning a new one.
+func (n *Notifier) ranOut(attempts int) bool { return attempts > n.Attempts }
+
+// CheckAttempts reports whether a retry count is one the ladder will run, and is the
+// refusal an application makes at startup of a count that is not: it names the config
+// key and the value it was given, the way a compaction.method nobody wrote is refused,
+// rather than running a shortened ladder in silence. 0 is a legal count — one immediate
+// attempt and then held — so the bottom of the range is negative and not zero.
+func CheckAttempts(count int) error {
+	switch {
+	case count < 0:
+		return fmt.Errorf("delivery.attempts %d is not a count of retries: the ladder counts up from 0, which is one immediate attempt and then held", count)
+	case count > MaxAttempts:
+		return fmt.Errorf("delivery.attempts %d is more retries than the ladder will run: %d is the most, which is already %s of waiting on an endpoint that refused every attempt, and the waits double, so it is the count that decides how long an answer is chased. Lower it, or use the send-again button when another try is wanted",
+			count, MaxAttempts, LadderLength(MaxAttempts))
+	}
+	return nil
+}
+
+// LadderLength is how long a ladder of `retries` retries takes to walk: the sum of its
+// waits. It is here so that the refusal above quotes the schedule it is refusing rather
+// than a number written down next to it.
+func LadderLength(retries int) time.Duration {
 	var total time.Duration
-	for i := 1; i <= failures; i++ {
+	for i := 1; i <= retries; i++ {
 		total += delayAfter(i)
 	}
 	return total
@@ -159,16 +222,22 @@ type Notifier struct {
 	// claims are in-process, like the store's own locks.
 	Store *store.Store
 
-	// Now is the clock the ladder is measured against. Injected so a test can
-	// walk twenty attempts in nanoseconds; nil is time.Now in UTC.
+	// Now is the clock the ladder is measured against. Injected so a test can walk
+	// the whole ladder in nanoseconds; nil is time.Now in UTC.
 	Now func() time.Time
 
 	// Client makes the delivery requests. nil is a client bounded by
 	// RequestTimeout, which is the 10 seconds the request is specified with.
 	Client *http.Client
 
-	// Window is the total retry ladder; zero is DefaultWindow.
-	Window time.Duration
+	// Attempts is the ladder's length: the retries after the immediate first
+	// attempt, so the default of 6 is seven attempts in all. New sets it to
+	// DefaultAttempts, and unlike the other dials on this struct 0 is not "unset" —
+	// it is the instruction "one immediate try, then held", which is how a wiring
+	// says it would rather look at a failure than have the loop pursue it. A count
+	// outside [0, MaxAttempts] is refused where the application starts (see serve in
+	// main.go); the loop itself takes the number it is given.
+	Attempts int
 
 	// Interval is how often Run's ticker walks the metas; zero is
 	// DefaultInterval.
@@ -185,10 +254,12 @@ type Notifier struct {
 	attempting map[string]struct{}
 }
 
-// New returns the loop over st, with the default client already bounded.
+// New returns the loop over st, with the default client already bounded and the
+// default ladder length in place.
 func New(st *store.Store) *Notifier {
 	return &Notifier{
 		Store:         st,
+		Attempts:      DefaultAttempts,
 		defaultClient: &http.Client{Timeout: RequestTimeout},
 	}
 }
@@ -206,13 +277,6 @@ func (n *Notifier) now() time.Time {
 		return n.Now()
 	}
 	return time.Now().UTC()
-}
-
-func (n *Notifier) window() time.Duration {
-	if n.Window > 0 {
-		return n.Window
-	}
-	return DefaultWindow
 }
 
 func (n *Notifier) interval() time.Duration {
@@ -281,17 +345,16 @@ func (n *Notifier) Tick(ctx context.Context) {
 		return
 	}
 	now := n.now()
-	window := n.window()
 
 	for _, m := range res.Metas {
 		for offerID, rec := range m.Deliveries {
 			if rec.Status != StatusPending {
 				continue
 			}
-			// A record the current window has already run past — a deployment that
-			// shrank it, nothing else — does not get another attempt: it held ages
-			// ago and only the word was missing.
-			if scheduledWait(rec.Attempts) >= window {
+			// A record that has already spent the retries it was allowed — a
+			// deployment that shortened the ladder, nothing else — does not get
+			// another attempt: it held ages ago and only the word was missing.
+			if n.ranOut(rec.Attempts) {
 				n.retire(m.ID, offerID, rec, now)
 				continue
 			}
@@ -318,7 +381,7 @@ func due(rec store.Delivery, now time.Time) bool {
 
 // Redeliver forces one attempt at the offer's delivery and reports how it went.
 //
-// Only a `held` record can be forced: `pending` is already on the ladder,
+// Only a `held` record can be forced: `pending` is still on the ladder,
 // `delivered` is finished, `superseded` has nothing to send, and no record at all
 // is the caller asking about an offer that was never answered. Forcing does not
 // restart the ladder — on failure the record stays held with the new error and one
@@ -444,10 +507,8 @@ func (n *Notifier) attempt(ctx context.Context, convID, offerID string) Outcome 
 	// else. Either way the attempt is counted and its reason is kept.
 	status := rec.Status
 	exhausted := false
-	if rec.Status == StatusPending {
-		if scheduledWait(rec.Attempts+1) >= n.window() {
-			status, exhausted = StatusHeld, true
-		}
+	if rec.Status == StatusPending && n.ranOut(rec.Attempts+1) {
+		status, exhausted = StatusHeld, true
 	}
 	msg := sanitize(err.Error())
 	attempts := rec.Attempts + 1
@@ -489,9 +550,9 @@ func (n *Notifier) fail(convID, offerID string, rec store.Delivery, reason strin
 	}
 }
 
-// retire rests a pending record the current window has already run past.
+// retire rests a pending record whose retries have all been spent.
 func (n *Notifier) retire(convID, offerID string, rec store.Delivery, now time.Time) {
-	reason := fmt.Sprintf("the retry window of %s ran out after %d attempts", n.window(), rec.Attempts)
+	reason := fmt.Sprintf("the ladder of %d retries ran out after %d attempts", n.Attempts, rec.Attempts)
 	if werr := n.write(convID, offerID, func(d *store.Delivery) {
 		d.Status = StatusHeld
 		d.UpdatedAt = now

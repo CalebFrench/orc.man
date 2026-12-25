@@ -133,13 +133,18 @@ notification needs; the model gets an ordinary transcript.
   and `Idempotency-Key` set to the offer id on every attempt, so a source that has seen the answer
   once can tell a retry from a change of mind. The answer's POST does not wait for it: 201 lands
   as soon as the entry is in the log, and the source is not holding a connection open. A loop
-  (internal/delivery) does the sending, 10 s per attempt; a non-2xx or a failed connection retries
-  at 1s, 2s, 4s, 8s, 16s and then every 60s until `delivery.window` (15m by default) has run out,
-  and then the delivery is `held`. Where an answer got to lives in `meta.deliveries[offer_id]` —
+  (internal/delivery) does the sending, 10 s per attempt; a non-2xx or a failed connection is
+  retried on a doubling ladder, seven attempts in all — the first immediate, the rest after 15 s,
+  30 s, 60 s, 120 s, 240 s and 480 s, which is 0, 15, 45, 105, 225, 465 and 945 seconds after the
+  answer — and after the seventh failure the delivery is `held`. `delivery.attempts` is the count
+  of retries after that immediate first attempt, 6 by default, and `attempts: 0` is one try and
+  then `held`. No wait is ever longer than 10 minutes however large the count, a ceiling the
+  default ladder never reaches. Where an answer got to lives in `meta.deliveries[offer_id]` —
   `pending`, `delivered` with its attempt count and time, or `held` with the last failure — and
-  because that is meta written through the store's atomic write, a restart resumes what was
-  pending and the conversation's log never mentions the delivery at all: a source nobody can reach
-  is invisible to the transcript and the model.
+  because that is meta written through the store's atomic write, a restart resumes the ladder at
+  the wait the record's own attempt count is on rather than starting a new one, and the
+  conversation's log never mentions the delivery at all: a source nobody can reach is invisible to
+  the transcript and the model.
 - `POST /v1/offers/{id}/redeliver` is the held answer's manual retry: one forced attempt, its
   outcome reported — delivered, or still held with the fresh reason, the attempt counted — without
   restarting the ladder. 409 while an attempt for that offer is already running, so two clicks
@@ -440,20 +445,27 @@ model:
 compaction:
   method: tool                    # tool | text: how a handoff is asked for, see "Compaction"
 delivery:
-  window: 15m                     # how long an answered offer keeps being retried back to its
-                                  # source before the delivery holds for a manual retry, see "Choices"
+  attempts: 6                     # retries after the immediate first attempt, doubling from 15 s;
+                                  # 0 means one try and then held, see "Choices"
 ```
 
 Precedence is flag, then environment, then file, then built-in default. One YAML document per
 file, and unknown keys are an error naming the key, so a typo cannot sit unnoticed in a model
-name. An empty value for a key leaves that key's default in place — `timeout: 0` included, which is
-a duration that means nothing rather than one that means wait forever.
+name. An empty value for a key leaves that key's default in place — `timeout: 0` included, which
+is a duration that means nothing rather than one that means wait forever. `delivery.attempts` is
+the one key where a written 0 is not an empty value: there, 0 is a thing to ask for, the immediate
+attempt and then `held`.
 
 `router.base_url`, `model.default` and `model.timeout` are what every call needs, so a wiring
 missing one is refused at start with an error naming the key to edit, before the data dir is made.
 `compaction.method` is refused the same way when it names neither of the two methods — the key and
 both values are in the error — because a method nobody wrote does not get to run as some other
-method, and the shape of a handoff is a slow way to find out which one a deployment ran.
+method, and the shape of a handoff is a slow way to find out which one a deployment ran. So is
+`delivery.attempts` outside its bounds — negative, or past 20 — naming the key and the value: a
+negative count is no ladder at all, and past the seventh retry every wait sits at the ten-minute
+ceiling, so it is the count alone that decides how many hours an answer that has failed seven
+times goes on poking an endpoint which refused it. The count is bounded rather than the ladder left
+to run for a week; 20 is about two and a half hours of trying.
 What can be missing is worth stating plainly: no config file clears a built-in default, since an
 empty value leaves the default standing. A server started with no config at all therefore calls
 `DefaultRouterBaseURL` with `DefaultModel`, and the start-time refusal fires on an empty value that
