@@ -4,11 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>orc.man</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg">
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
 <main>
-  <h1>orc.man</h1>
+  <header id="masthead">
+    <h1>orc.man</h1>
+    <button id="new-chat" type="button">New chat</button>
+  </header>
+  <nav id="conversations" aria-label="Conversations"></nav>
   <section id="transcript" aria-live="polite"></section>
   <p id="status" class="status"></p>
   <form id="composer">
@@ -16,6 +22,6 @@
     <button type="submit">Send</button>
   </form>
 </main>
-<script src="/app.js"></script>
+<script type="module" src="/app.js"></script>
 </body>
 </html>

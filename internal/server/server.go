@@ -1,7 +1,7 @@
 // Package server is the JSON HTTP API the front end talks to: open a
 // conversation, list them, read one, post a message — and the front end
-// itself, the three embedded files Register mounts at "/" when Server.Web is
-// set (see static.go).
+// itself, the embedded files Register mounts at "/" when Server.Web is set
+// (see static.go).
 //
 // Routing lives here, behind Register, so main.go stays config, listen and
 // shutdown. The package owns nothing else: conversations are internal/store's,

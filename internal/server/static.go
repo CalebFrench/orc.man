@@ -1,13 +1,14 @@
 package server
 
-// This file is the browser half of the server: the chat page, its stylesheet
-// and its script, which main.go embeds and hands over in Server.Web. They ride
-// the same binary and the same mux as the /v1 API, so there is one thing to
-// start and nothing to deploy beside it; every fact on the screen still comes
-// from the endpoints this package answers, over the plain /v1 surface the page
-// can hold no secret on. That is sound while the default listen address is
-// loopback (config-and-data-dir-992652e) and is single-user-login-e5a40d7f's
-// to front with an identity when it stops being.
+// This file is the browser half of the server: the chat page, its stylesheet,
+// its script, its manifest and its service worker, which main.go embeds and
+// hands over in Server.Web. They ride the same binary and the same mux as the
+// /v1 API, so there is one thing to start and nothing to deploy beside it;
+// every fact on the screen still comes from the endpoints this package
+// answers, over the plain /v1 surface the page can hold no secret on. That is
+// sound while the default listen address is loopback (config-and-data-dir-
+// 992652e) and is single-user-login-e5a40d7f's to front with an identity when
+// it stops being.
 //
 // The static handler can serve nothing but the embed. One fs.Sub roots it on
 // the site directory, and a filesystem read is already a lookup inside a
@@ -28,12 +29,34 @@ import (
 // the page sits in whatever FS arrives.
 const SiteDir = "web"
 
-// handleSite is the static route: an http.FileServer over the site directory,
-// nothing else. "/" finds index.html the way FileServer serves a directory
-// index, and the content type comes from the extension of the embedded name —
-// text/html; charset=utf-8 for the page, text/css and text/javascript for its
-// two assets — which is an extension of a file the build packed, never of
-// anything a request brought.
+// ManifestName is the web app manifest's name at the site root, and the name
+// under which the page's <link rel="manifest"> asks for it. The manifest and
+// the service worker are the two files the installed app asks for by exactly
+// this name, which is why the name lives here as a constant beside the
+// content type below rather than in a handler's prose.
+const ManifestName = "manifest.webmanifest"
+
+// ManifestContentType is application/manifest+json, the type the WHATWG
+// manifest spec registers for it — and the reason this file is not a bare
+// http.FileServer: Go's mime table does not know the .webmanifest extension,
+// so left to FileServer's content sniffing the manifest would be served as
+// text/plain and no browser would read it as a manifest. One name, one type,
+// written by this handler; every other name keeps FileServer's own answer,
+// which is the type of the extension the build packed.
+const ManifestContentType = "application/manifest+json"
+
+// handleSite is the static route: an http.FileServer over the site directory
+// with one name answered by hand. "/" finds index.html the way FileServer
+// serves a directory index, and the content type comes from the extension of
+// the embedded name — text/html; charset=utf-8 for the page, text/css and
+// text/javascript for the stylesheet, the script and the service worker, all
+// extensions of a file the build packed, never of anything a request brought.
+// The one hand-answered name is the manifest, for the content type above.
+//
+// The service worker needs no special serving at all, only its name: a worker
+// script at /sw.js has the default scope "/", which is the whole site, and a
+// scope cannot reach above the directory the script was served from — so the
+// file's location is the promise, and no header has to exist to make it.
 //
 // The one thing FileServer must not be handed is the whole embed rather than
 // the site directory inside it: rooted on SiteDir, the longest path it can
@@ -47,7 +70,29 @@ func (s *Server) handleSite() http.Handler {
 		// file, not a request, and there is no serving to do without a root.
 		panic("server: static site directory " + SiteDir + ": " + err.Error())
 	}
-	return http.FileServer(http.FS(site))
+	files := http.FileServer(http.FS(site))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/"+ManifestName {
+			files.ServeHTTP(w, r)
+			return
+		}
+		// Read the manifest through io/fs, so the only file this can name is
+		// still a file the build packed. A manifest that is not in the embed
+		// is a web/ directory without one: the same 404 as any other name the
+		// build left out, not a zero-length one pretending to be valid.
+		body, err := fs.ReadFile(site, ManifestName)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", ManifestContentType)
+		w.WriteHeader(http.StatusOK)
+		if _, err := w.Write(body); err != nil {
+			// The status went out; all that is left is to say the body came
+			// out short, the way every other truncated write here is said.
+			s.warnf("write the manifest: %v", err)
+		}
+	})
 }
 
 // RejectDotSegments answers 404 to any request whose path carries a "." or

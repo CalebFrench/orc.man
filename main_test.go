@@ -405,7 +405,7 @@ func TestRootAndUnknownPaths(t *testing.T) {
 // The page is embedded, so the binary alone is the deployment. This builds the
 // binary the way the Dockerfile builds it and runs it from a directory holding
 // nothing at all — no web/, no config, no data dir yet — on loopback. The page
-// and its two assets arrive from the binary itself: no file beside it, no
+// and all of its assets arrive from the binary itself: no file beside it, no
 // network. A router sits at nothing here, which CheckAtStart lets past on
 // purpose; this test opens the page, it does not post a message.
 func TestBuiltBinaryServesTheEmbeddedPage(t *testing.T) {
@@ -470,6 +470,12 @@ func TestBuiltBinaryServesTheEmbeddedPage(t *testing.T) {
 		{"/", "text/html; charset=utf-8", "<!DOCTYPE html>"},
 		{"/app.css", "text/css; charset=utf-8", "prefers-color-scheme"},
 		{"/app.js", "text/javascript; charset=utf-8", "renderEntry"},
+		// The installed shell: the manifest with the type no sniffer knows,
+		// the worker at the root name whose default scope is the whole site,
+		// and the icon the manifest promises.
+		{"/manifest.webmanifest", "application/manifest+json", `"start_url": "/"`},
+		{"/sw.js", "text/javascript; charset=utf-8", `addEventListener("fetch"`},
+		{"/icon.svg", "image/svg+xml", "<svg"},
 	}
 	for _, tt := range tests {
 		resp, err := client.Get("http://" + addr + tt.path)
