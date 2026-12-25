@@ -1,0 +1,297 @@
+// Package push is Web Push: the browser subscriptions a person's PWA leaves
+// with this server, the VAPID key pair that signs requests to push services,
+// and the fan-out of one notification per offer.
+//
+// The shape follows what the browser half can actually do. A service worker
+// subscribes with the VAPID public key, the browser hands back an endpoint at
+// the platform's push service and the key material to encrypt to; the server
+// stores that pair and, when an offer is committed, posts one encrypted
+// payload to every stored endpoint. The payload is small on purpose — a
+// title, a prompt, a conversation id, an offer id — because a notification
+// body is where it lands and a push service may drop anything bigger and
+// anything older than a day. The conversation itself stays behind the API.
+//
+// Delivery never runs on the request's thread. NotifyOffer hands the offer's
+// identity to a channel and returns; a single worker goroutine reads the
+// committed entry, encrypts, and pushes. A push service that sleeps for half
+// a minute is a notification that arrives late, not a POST /v1/messages that
+// does: the request that created the offer is answered before the first byte
+// of the first push leaves.
+//
+// The one platform missing is Apple. Safari and iOS can only reach push
+// services Apple has registered them with, and that registration needs an
+// Apple Developer account and a paid ceremony per server — a Website Push ID
+// — which is a separate ticket. The subscription, storage and fan-out here
+// are platform-neutral; only getting a key material from an Apple browser is
+// not, so an iPhone never asks. See the README.
+//
+// The dependency this ticket planned is not a thing. The plan named
+// golang.org/x/webpush as this binary's third non-stdlib module; that path is
+// not a Go module and never was — its own vanity discovery endpoint answers
+// 404, as does the module proxy — so the real choice was between RFC 8291 and
+// RFC 8292 written here and someone else's version of the same two RFCs
+// (github.com/SherClockHolmes/webpush-go is the one that does exist). This
+// package is the hand-written half, on stdlib crypto alone, and go.mod stays
+// at the two modules it had. The control that makes that carryable is
+// rfc8291_test.go: the specification's own worked example, intermediate values
+// included, driven through the functions that ship a notification — so the
+// key schedule cannot drift without a test naming the string that drifted.
+// Anyone tempted to swap a library in should know what that changes: the tests
+// here prove things about the bytes these functions seal, and the day a
+// library seals them instead those tests prove nothing at all.
+package push
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+
+	"orc.man/internal/store"
+)
+
+// Subscription is one browser's push subscription, exactly as PushManager
+// hands it out: an endpoint at the platform's push service and the two keys
+// to encrypt to. The endpoint doubles as its identity — a browser that
+// renews its subscription gets a new endpoint and the old row goes — and
+// both halves are bearer material: anyone holding an endpoint can notify
+// that browser, so the file holding these lives at 0600 like the token and
+// session tables.
+type Subscription struct {
+	Endpoint string  `json:"endpoint"`
+	Keys     SubKeys `json:"keys"`
+}
+
+// SubKeys are the browser's two halves: P256dh is its ECDH public key (an
+// uncompressed P-256 point, base64url), auth a fresh secret mixed into the
+// key derivation so a push service cannot decrypt on its own.
+type SubKeys struct {
+	P256dh string `json:"p256dh"`
+	Auth   string `json:"auth"`
+}
+
+// Payload is what one notification carries. The notification's title is the
+// conversation's, its body the offer's prompt; the two ids are what the
+// service worker turns into a click target — conversation_id opens the
+// conversation, offer_id is the notification's tag, so push delivery of the
+// same offer replaces its earlier notification rather than stacking copies.
+type Payload struct {
+	Title          string `json:"title"`
+	Prompt         string `json:"prompt"`
+	ConversationID string `json:"conversation_id"`
+	OfferID        string `json:"offer_id"`
+}
+
+// Pusher delivers one already-encoded payload to one subscription and
+// reports the push service's HTTP status — 0 when the request never got one.
+// The production implementation is Sender; tests hand in a fake that records
+// calls, sleeps, or answers 410 on cue.
+type Pusher interface {
+	Send(ctx context.Context, sub Subscription, payload []byte) (int, error)
+}
+
+// queueSize is how many offer deliveries wait in the channel. An offer costs
+// a few hundred milliseconds per subscription end to end, so this is minutes
+// of cushion against a slow push service; beyond it offers are dropped with
+// a log line rather than backing up into the request path the channel exists
+// to keep free.
+const queueSize = 32
+
+// offer names one committed offer by its conversation and its id — the whole
+// of what the worker needs, because everything else it re-reads from the
+// log, which is where the committed prompt and title actually live.
+type offer struct {
+	conversationID string
+	offerID        string
+}
+
+// Notifier fans offers out to the stored subscriptions, one worker behind a
+// channel so no request ever waits on a push service.
+//
+// A Notifier is safe for concurrent use. Run is the goroutine; NotifyOffer
+// is the handoff. The zero value is not usable — call NewNotifier.
+type Notifier struct {
+	// Store reads the committed conversation when a delivery runs, so the
+	// pushed prompt and title are the ones that were stored rather than a
+	// caller's recollection of them.
+	Store *store.Store
+
+	// Subs is the subscription set the fan-out walks and 404/410 responses
+	// prune.
+	Subs *Registry
+
+	// Pusher is the transport: Sender in production, a fake in tests.
+	Pusher Pusher
+
+	// Warn is this package's log: one line per failed delivery, per dropped
+	// offer, and per offer the push services accepted. It names the
+	// endpoint's host and the status, never the endpoint itself — the path
+	// of an endpoint is a bearer token, and a log is not where it belongs.
+	// That covers an error's own text as much as its arguments: net/http
+	// quotes the URL it failed on in every transport failure, so the sender
+	// takes it out (redactEndpoint) before handing one up. Defaults to
+	// log.Printf, like every other Warn hook here.
+	Warn func(format string, v ...any)
+
+	queue chan offer
+}
+
+// NewNotifier returns the notifier for one store and subscription set. The
+// queue is made here, so NotifyOffer on a Notifier nobody has Run yet never
+// blocks; the deliveries wait in the channel until Run starts, which is how
+// a test can hand in an offer and then decide when the worker wakes up.
+func NewNotifier(st *store.Store, subs *Registry, p Pusher) *Notifier {
+	return &Notifier{Store: st, Subs: subs, Pusher: p, queue: make(chan offer, queueSize)}
+}
+
+func (n *Notifier) warnf(format string, v ...any) {
+	if n.Warn != nil {
+		n.Warn(format, v...)
+		return
+	}
+	log.Printf(format, v...)
+}
+
+// NotifyOffer hands one committed offer to the queue and returns without
+// waiting for any network. That is its whole contract: an offer is a file
+// write, and a person watching their phone is allowed to be one second late.
+//
+// A full queue drops the offer with a warning. The offer itself is safe in
+// the conversation either way; what is lost is the notification, and the
+// line in the log says which one.
+func (n *Notifier) NotifyOffer(conversationID, offerID string) {
+	select {
+	case n.queue <- offer{conversationID: conversationID, offerID: offerID}:
+	default:
+		n.warnf("push of offer %s in conversation %s dropped: the push queue is full",
+			offerID, conversationID)
+	}
+}
+
+// Run delivers until ctx ends: the one goroutine per server that turns
+// queued offers into pushes. A delivery that blocks for a minute delays the
+// offers queued behind it and nothing else.
+func (n *Notifier) Run(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case o := <-n.queue:
+			n.deliver(ctx, o)
+		}
+	}
+}
+
+// deliver sends offer o to every stored subscription. One push per
+// subscription per offer: the loop has no retry, because a push service that
+// said no to an offer about a decision that may already be made does not
+// deserve a second question — the failure is logged, the offer goes on
+// living in the conversation, and the person sees it there.
+func (n *Notifier) deliver(ctx context.Context, o offer) {
+	body, err := n.offerBody(o)
+	if err != nil {
+		n.warnf("push offer %s: %v", o.offerID, err)
+		return
+	}
+	subs := n.Subs.List()
+	accepted := 0
+	for _, sub := range subs {
+		status, err := n.Pusher.Send(ctx, sub, body)
+		switch {
+		case err != nil:
+			n.warnf("push of offer %s to %s: %v", o.offerID, hostOf(sub.Endpoint), err)
+		case status == http.StatusNotFound || status == http.StatusGone:
+			// The push service says this subscription is gone — the browser
+			// unsubscribed, or its endpoint aged out. The row is now a lie
+			// about a browser that cannot be reached, and it goes.
+			if n.Subs.Remove(sub.Endpoint) {
+				n.warnf("push of offer %s to %s: status %d — subscription removed",
+					o.offerID, hostOf(sub.Endpoint), status)
+			}
+		case status >= 200 && status < 300:
+			accepted++
+		default:
+			// Everything else the far end said — a 400, a 429, a 500, a 3xx
+			// from something that is not a push service at all — is one line and
+			// no second attempt. Every status has to land somewhere, or an answer
+			// outside the expected set is a push that silently did nothing.
+			n.warnf("push of offer %s to %s: status %d (not retried)",
+				o.offerID, hostOf(sub.Endpoint), status)
+		}
+	}
+	// The receipt. A push the services accepted has no other trace, and the
+	// one piece of evidence a notification that did not arrive needs is the
+	// line saying the far end said yes — that is what separates "the server
+	// never sent it" from "the browser was told and showed nothing". It is
+	// one line per offer, offers are a person being asked something, and the
+	// count is per subscription so a deployment watching two browsers can see
+	// one of them refuse. Nothing with no subscription to notify logs a
+	// receipt: an offer with nobody listening is the ordinary state of a
+	// server that has never been subscribed to, not news.
+	if accepted > 0 {
+		n.warnf("push of offer %s: %d of %d subscription(s) accepted", o.offerID, accepted, len(subs))
+	}
+}
+
+// offerBody renders the payload for one offer from the committed log: the
+// conversation's title, the offer entry's prompt, and the two ids. The read
+// is deliberately at delivery time — by then the write that triggered this
+// is long since on disk, and re-reading is what keeps the pushed prompt the
+// stored one.
+func (n *Notifier) offerBody(o offer) ([]byte, error) {
+	meta, err := n.Store.GetMeta(o.conversationID)
+	if err != nil {
+		return nil, fmt.Errorf("read conversation %s: %w", o.conversationID, err)
+	}
+	entries, err := n.Store.Read(o.conversationID)
+	if err != nil {
+		return nil, fmt.Errorf("read conversation %s: %w", o.conversationID, err)
+	}
+	prompt := ""
+	found := false
+	for i := range entries {
+		e := &entries[i]
+		if e.Role == store.RoleChoice && e.OfferID == o.offerID {
+			prompt = e.Prompt
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("conversation %s has no offer entry %s", o.conversationID, o.offerID)
+	}
+	return json.Marshal(Payload{
+		Title:          meta.Title,
+		Prompt:         prompt,
+		ConversationID: o.conversationID,
+		OfferID:        o.offerID,
+	})
+}
+
+// hostOf is the endpoint's host for the log: enough to say which push
+// service failed, none of the token in its path.
+//
+// A value whose host cannot be read is described, never echoed. The promise
+// is what the promise covers: a push endpoint's path is a bearer credential
+// (whoever holds it can notify that browser), so handing the whole string to
+// a log because it did not parse would trade the rule for the exception. The
+// digest instead lets an operator match the line to the row in
+// push_subscriptions.json without the line holding the credential — and the
+// handler refuses anything unparsable at the door, so this branch is a file
+// edited by hand talking, which is exactly when nobody is watching what the
+// log prints.
+func hostOf(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		sum := sha256.Sum256([]byte(endpoint))
+		return fmt.Sprintf("<endpoint with no readable host, sha256 %x>", sum[:6])
+	}
+	if host, _, err := net.SplitHostPort(u.Host); err == nil {
+		return host
+	}
+	return u.Host
+}

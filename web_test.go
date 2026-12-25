@@ -153,9 +153,14 @@ func TestChatPageWiresTheShell(t *testing.T) {
 // screen or the failure line, because the network may answer two opens out of
 // order and localStorage rides along with whichever wrote last.
 //
-// It is a reading of the shipped source rather than a run of it: the gate's
-// toolchain is Go alone — no node, no browser, nothing that executes web/ — so
-// what a Go test can hold here is the shape that makes the rule true. The
+// It is a reading of the shipped source rather than a run of it: what this
+// rule turns on is the order two answers arrive in, and the shape asserted
+// here is what makes the later ask the one that writes. (Running web/ code
+// is possible where Node is installed — the push tests do it, holding
+// app.js's subscription path in push_smoke_test.go and the worker's push
+// listeners in sw_push_test.go to a mock global — and those skip where Node
+// is missing. Neither needs a browser, and neither does this: what is under
+// test is which write lands, not what a DOM does with it.) The
 // behaviour itself was checked against the same two races in a throwaway DOM
 // harness outside the repo, one that fails loudly on the shape this test
 // describes as broken: a new chat whose POST lands after somebody clicked a

@@ -64,6 +64,7 @@ import (
 	"orc.man/internal/delivery"
 	"orc.man/internal/model"
 	"orc.man/internal/naming"
+	"orc.man/internal/push"
 	"orc.man/internal/store"
 	"orc.man/internal/transcript"
 )
@@ -140,6 +141,23 @@ type Server struct {
 	// runs cannot be forced. Everything else — answering, the records themselves —
 	// is store state and unaffected.
 	Deliver *delivery.Notifier
+
+	// Push is the browser notifier: internal/push over the same store and the
+	// same data dir, the way Deliver is wired. Its subscription store backs
+	// POST and DELETE /v1/push/subscribe, and a committed offer is handed to
+	// its channel — a handoff, never a wait, so no request here is slower
+	// because a push service is.
+	//
+	// nil leaves the three /v1/push/* endpoints answering 503 and notifyOffer
+	// doing nothing: a server assembled without one (a test of something
+	// else) behaves exactly as it did before push existed.
+	Push *push.Notifier
+
+	// PushKeys is the server's VAPID pair, whose public half GET
+	// /v1/push/public_key hands out as applicationServerKey. main.go loads
+	// or generates it before building the mux, so a server without one is
+	// hand-assembled, and the endpoint says 503 rather than invent a key.
+	PushKeys *push.Keys
 
 	// Warn receives one line per failure a person is told about in general
 	// terms only — the store's detail, which may quote a path, is for the log.
@@ -221,6 +239,14 @@ func (s *Server) Register(mux *http.ServeMux) {
 		// what a source's error message would quote; the conversation is looked up
 		// from the record (see internal/delivery's Redeliver).
 		{http.MethodPost, "/v1/offers/{id}/redeliver", s.guard(s.handleRedeliver, true)},
+		// The browser push surface: the VAPID public key the page needs to
+		// subscribe, and the subscription store beside it. The writes are
+		// state changes in the full sense — session when there is a login,
+		// CSRF header always — because "who does this server notify" is not a
+		// question an unauthenticated page gets to answer. See push.go.
+		{http.MethodGet, "/v1/push/public_key", s.guard(s.handlePushPublicKey, false)},
+		{http.MethodPost, "/v1/push/subscribe", s.guard(s.handlePushSubscribe, true)},
+		{http.MethodDelete, "/v1/push/subscribe", s.guard(s.handlePushUnsubscribe, true)},
 		// The source half: the same two writes a person can make, behind a
 		// bearer token, with the token's subject as owner and author.
 		{http.MethodPost, "/v1/sources/conversations", s.requireToken(s.handleSourceCreate)},
@@ -949,6 +975,15 @@ func (s *Server) appendTurn(id string, reply *model.Reply) (store.Entry, bool, e
 		Options: offerOptions(opts.Options),
 		Reply:   true,
 	})
+	if err == nil {
+		// The offer is on disk, so the phone may hear about it now: a
+		// handoff to the push channel, which returns immediately and delivers
+		// on its own goroutine — this call answers as fast with a notifier as
+		// without one. It fires here rather than at each caller so the
+		// waited turn, the streamed turn and the event-triggered turn all
+		// announce an offer the same way and exactly once per offer.
+		s.notifyOffer(id, e.OfferID)
+	}
 	return e, true, err
 }
 

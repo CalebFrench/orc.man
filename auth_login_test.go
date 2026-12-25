@@ -30,6 +30,7 @@ import (
 	"orc.man/internal/authz"
 	"orc.man/internal/compact"
 	"orc.man/internal/config"
+	"orc.man/internal/push"
 	"orc.man/internal/server"
 )
 
@@ -65,7 +66,14 @@ func loginMux(t *testing.T, dir, hash string, trust bool) (http.Handler, *authz.
 		t.Fatalf("compaction strategy: %v", err)
 	}
 	tokens := authz.NewTokens(dir)
-	h, _ := newMux(cfg, dir, mc, tokens, strategy, hash)
+	// The VAPID pair loads the way serve loads it — into the data dir on
+	// first start — so the push endpoints answer with the same wiring a
+	// running server has, keys and all.
+	pushKeys, err := push.LoadOrCreateKeys(cfg.Push.VapidKeyFile, dir)
+	if err != nil {
+		t.Fatalf("LoadOrCreateKeys: %v", err)
+	}
+	h, _, _ := newMux(cfg, dir, mc, tokens, strategy, hash, pushKeys)
 	return server.RejectDotSegments(h), tokens
 }
 
@@ -859,5 +867,84 @@ func TestServeRefusesReachableWithoutPassword(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(cfg.Server.DataDir, "orc.man.lock")); statErr == nil {
 		t.Error("the refused start opened the data dir anyway")
+	}
+}
+
+// The push surface behind the login. The key GET hands out is a public
+// thing, and the file comment in internal/server says so; what the login is
+// for is the two writes — the set of stored endpoints is literally "who
+// this server will notify", and an anonymous page that could add to it is
+// a notification spam relay aimed at the owner's phone. So: no session, no
+// push, on all three routes; and once logged in, the whole round trip the
+// page performs.
+func TestPushRoutesBehindLogin(t *testing.T) {
+	dir := t.TempDir()
+	h, _ := loginMux(t, dir, testHash(t), false)
+
+	// The pair serve would have minted, loginMux minted: same load, same
+	// dir, same 0600.
+	keyPath := filepath.Join(dir, "vapid.json")
+	fi, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatalf("the mux start did not mint %s: %v", keyPath, err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Errorf("%s mode = %o, want 0600", keyPath, perm)
+	}
+
+	anonymous := []struct{ method, path string }{
+		{http.MethodGet, "/v1/push/public_key"},
+		{http.MethodPost, "/v1/push/subscribe"},
+		{http.MethodDelete, "/v1/push/subscribe"},
+	}
+	for _, c := range anonymous {
+		req := httptest.NewRequest(c.method, c.path, strings.NewReader(`{"endpoint":"https://push.example/x"}`))
+		req.Header.Set("X-Requested-With", "fetch")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("anonymous %s %s = %d, want 401", c.method, c.path, rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "public_key") {
+			t.Errorf("anonymous %s leaked the key anyway: %s", c.path, rec.Body)
+		}
+	}
+
+	session := mustLogin(t, h, "10.9.9.1:5555")
+
+	rec := getAs(h, "/v1/push/public_key", session, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET public_key with a session = %d %s, want 200", rec.Code, rec.Body)
+	}
+	var key struct {
+		PublicKey string `json:"public_key"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &key); err != nil {
+		t.Fatalf("public key reply %s: %v", rec.Body, err)
+	}
+	if len(key.PublicKey) < 60 {
+		t.Errorf("public_key %q is not a P-256 point in base64url", key.PublicKey)
+	}
+
+	sub := func(method, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/v1/push/subscribe", strings.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: auth.CookieName, Value: session})
+		req.Header.Set("X-Requested-With", "fetch")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	const endpoint = `"https://push.example/fm/logged-in"`
+	if rec := sub(http.MethodPost, `{"endpoint":`+endpoint+`,"keys":{"p256dh":"pk","auth":"au"}}`); rec.Code != http.StatusCreated {
+		t.Fatalf("subscribe with a session = %d %s, want 201", rec.Code, rec.Body)
+	}
+	// The subscription file the running server would push from already
+	// holds this endpoint — same dir, same Registry rules as internal/push.
+	if b, err := os.ReadFile(filepath.Join(dir, "push_subscriptions.json")); err != nil ||
+		!strings.Contains(string(b), "push.example") {
+		t.Errorf("the logged-in subscribe did not reach push_subscriptions.json: %v %s", err, b)
+	}
+	if rec := sub(http.MethodDelete, `{"endpoint":`+endpoint+`}`); rec.Code != http.StatusOK {
+		t.Errorf("unsubscribe with a session = %d, want 200", rec.Code)
 	}
 }

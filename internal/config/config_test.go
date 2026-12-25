@@ -74,6 +74,9 @@ compaction:
   method: text
 delivery:
   attempts: 3
+push:
+  vapid_key_file: /etc/orc.man/vapid.json
+  subject: mailto:ops@example.org
 `)
 
 	got, err := Load(path)
@@ -91,9 +94,47 @@ delivery:
 		},
 		Compaction: Compaction{Method: "text"},
 		Delivery:   Delivery{Attempts: AttemptsOf(3)},
+		Push:       Push{VapidKeyFile: "/etc/orc.man/vapid.json", Subject: "mailto:ops@example.org"},
 	}
 	if got != want {
 		t.Errorf("Load gave %+v, want %+v", got, want)
+	}
+}
+
+// The push half of the defaults: a deployment that never mentions push still
+// has a subject worth minting into a VAPID token, and an empty
+// vapid_key_file means "the data dir" rather than "no file" — the pair's
+// location is internal/push's rule, not something a config can turn off.
+func TestPushKeysDefaultAndMerge(t *testing.T) {
+	clearEnv(t)
+
+	if Default().Push.Subject != DefaultPushSubject {
+		t.Errorf("default push.subject = %q, want %q", Default().Push.Subject, DefaultPushSubject)
+	}
+	if Default().Push.VapidKeyFile != "" {
+		t.Errorf("default push.vapid_key_file = %q, want empty: the data dir is the default, not a named file", Default().Push.VapidKeyFile)
+	}
+
+	got, err := Load(writeConfig(t, "push:\n  subject: mailto:me@mine.example\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.Push.Subject != "mailto:me@mine.example" {
+		t.Errorf("push.subject = %q", got.Push.Subject)
+	}
+	if got.Push.VapidKeyFile != "" {
+		t.Errorf("push.vapid_key_file = %q, want it left unset", got.Push.VapidKeyFile)
+	}
+
+	got, err = Load(writeConfig(t, "push:\n  vapid_key_file: /srv/keys/vapid.json\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.Push.VapidKeyFile != "/srv/keys/vapid.json" {
+		t.Errorf("push.vapid_key_file = %q", got.Push.VapidKeyFile)
+	}
+	if got.Push.Subject != DefaultPushSubject {
+		t.Errorf("push.subject = %q, want the default standing", got.Push.Subject)
 	}
 }
 

@@ -28,6 +28,7 @@ import (
 	"orc.man/internal/config"
 	"orc.man/internal/delivery"
 	"orc.man/internal/model"
+	"orc.man/internal/push"
 	"orc.man/internal/server"
 	"orc.man/internal/store"
 )
@@ -370,6 +371,17 @@ func serve(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 
+	// The VAPID pair, loaded from where the config points or minted into the
+	// data dir on first start. A file that is there and cannot be trusted is
+	// refused the way tokens.json is: silently minting a new pair would
+	// invalidate every subscription the old public key made, so the damage
+	// names the file and the server waits for a human — and a fresh
+	// deployment gets its key before the first browser can ask for it.
+	pushKeys, err := push.LoadOrCreateKeys(cfg.Push.VapidKeyFile, dataDir)
+	if err != nil {
+		return err
+	}
+
 	// The listener is opened here, not inside ListenAndServe, so a bind failure
 	// is reported before anything claims the server is up, and so an address on
 	// port 0 reports the port it actually got.
@@ -378,7 +390,7 @@ func serve(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("listen %s: %w", cfg.Server.Listen, err)
 	}
 
-	handler, notifier := newMux(cfg, dataDir, mc, tokens, strategy, passwordHash)
+	handler, notifier, pushNotifier := newMux(cfg, dataDir, mc, tokens, strategy, passwordHash, pushKeys)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -394,13 +406,24 @@ func serve(ctx context.Context, cfg config.Config) error {
 	defer stopDelivering()
 	go notifier.Run(runCtx)
 
+	// The push worker starts and stops with the server for the same reasons
+	// the delivery loop does. Nothing waits on it: offers handed to its
+	// channel while the listener is up are pushes that will go out; ones
+	// handed over as it stops are notifications a restart does not owe —
+	// the offer itself is in the conversation, which is where the answer to
+	// a notification lives anyway.
+	go pushNotifier.Run(runCtx)
+
 	errs := make(chan error, 1)
 	go func() {
 		// The compaction method is on this line because it is otherwise invisible until
 		// the first conversation long enough to need it, which is the worst time to find
 		// out which of the two a deployment has been running.
-		log.Printf("orc.man listening on %s: data dir %s, model %s, compaction %s",
-			ln.Addr(), dataDir, cfg.Model.Default, cfg.Compaction.Method)
+		// The VAPID path is on this line because it is the one push file a
+		// person ends up looking for — the half a reverse proxy's TLS has to
+		// match, the half to back up, the half to move with a data dir.
+		log.Printf("orc.man listening on %s: data dir %s, model %s, compaction %s, push keys %s",
+			ln.Addr(), dataDir, cfg.Model.Default, cfg.Compaction.Method, pushKeys.Path())
 		errs <- srv.Serve(ln)
 	}()
 
@@ -625,15 +648,23 @@ func modelClient(cfg config.Config) (*model.Client, error) {
 // assembled: a path carrying "." or ".." is refused before ServeMux can clean
 // it into the path of something else and redirect — see static.go.
 func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.Tokens,
-	strategy compact.Strategy, passwordHash string) (http.Handler, *delivery.Notifier) {
+	strategy compact.Strategy, passwordHash string, pushKeys *push.Keys) (http.Handler, *delivery.Notifier, *push.Notifier) {
 	mux := http.NewServeMux()
 	st := store.New(dataDir)
 	notifier := delivery.New(st)
 	notifier.Attempts = cfg.Delivery.Attempts.RetriesOrDefault()
+	// The browser notifier over the same store and the same data dir: the
+	// subscriptions join sessions.json and tokens.json at 0600, and the
+	// sender pushes under the pair serve loaded or minted. The Run nobody
+	// starts here is serve's; a test of the endpoints gets the notifier
+	// wired and idle, the way it gets the delivery loop.
+	pushNotifier := push.NewNotifier(st, push.NewRegistry(dataDir), push.NewSender(pushKeys, cfg.Push.Subject))
 	srv := server.New(st, mc)
 	srv.Tokens = tokens
 	srv.Web = webFS
 	srv.Deliver = notifier
+	srv.Push = pushNotifier
+	srv.PushKeys = pushKeys
 	// The person's login beside the sources' tokens. passwordHash is what
 	// resolvePasswordHash checked; empty is no login. The session table is
 	// built either way — sessions.json lives beside tokens.json in the data
@@ -657,5 +688,5 @@ func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.T
 			dataDir, cfg.Model.Default,
 			server.RequestScheme(r, cfg.Server.TrustProxyHeaders), cfg.Server.TrustProxyHeaders)
 	})
-	return server.RejectDotSegments(mux), notifier
+	return server.RejectDotSegments(mux), notifier, pushNotifier
 }

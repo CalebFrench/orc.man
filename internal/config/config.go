@@ -85,6 +85,13 @@ const DefaultMaxContextTokens = 0
 // in config_test.go, which is what keeps the two from drifting apart.
 const DefaultCompactionMethod = "tool"
 
+// DefaultPushSubject is push.subject when a config names none: the RFC 8292
+// `sub` contact a push service calls on when it has a complaint about the
+// traffic a VAPID key is pushing. The example address is the RFC's own — a
+// deployment that pushes in earnest replaces it with a mailbox someone
+// reads, which is the entire point of the claim.
+const DefaultPushSubject = "mailto:you@example.com"
+
 // Config is everything the server is told, in the shape of the YAML file.
 type Config struct {
 	Server     Server     `yaml:"server"`
@@ -93,6 +100,7 @@ type Config struct {
 	Model      Model      `yaml:"model"`
 	Compaction Compaction `yaml:"compaction"`
 	Delivery   Delivery   `yaml:"delivery"`
+	Push       Push       `yaml:"push"`
 }
 
 // Server is how the process faces its host.
@@ -192,6 +200,23 @@ type Delivery struct {
 	Attempts Attempts `yaml:"attempts"`
 }
 
+// Push is the browser notification half: the identity offers are pushed
+// under. The retry loop, the subscriptions and the wire format are
+// internal/push's; these are the two things a deployment owns.
+type Push struct {
+	// VapidKeyFile names the file holding the VAPID key pair. Empty — the
+	// default — means <data_dir>/vapid.json, generated at 0600 on first
+	// start. Naming a file moves it: a deployment that backs its keys up, or
+	// runs two containers that push with the same identity, keeps the pair
+	// where it belongs rather than where the data dir happens to be.
+	VapidKeyFile string `yaml:"vapid_key_file"`
+
+	// Subject is the contact a push service reaches for when the pushing
+	// needs a human to answer for it — the `sub` claim of every VAPID
+	// assertion. An empty value leaves DefaultPushSubject standing.
+	Subject string `yaml:"subject"`
+}
+
 // Default is the built-in configuration: what Load returns when no source
 // supplies a value.
 func Default() Config {
@@ -206,6 +231,7 @@ func Default() Config {
 		},
 		Compaction: Compaction{Method: DefaultCompactionMethod},
 		Delivery:   Delivery{Attempts: AttemptsOf(DefaultDeliveryAttempts)},
+		Push:       Push{Subject: DefaultPushSubject},
 	}
 }
 
@@ -381,5 +407,11 @@ func (c *Config) merge(f Config) {
 	// test here is whether the document named it and not whether it came out nonzero.
 	if f.Delivery.Attempts.Written() {
 		c.Delivery.Attempts = f.Delivery.Attempts
+	}
+	if f.Push.VapidKeyFile != "" {
+		c.Push.VapidKeyFile = f.Push.VapidKeyFile
+	}
+	if f.Push.Subject != "" {
+		c.Push.Subject = f.Push.Subject
 	}
 }

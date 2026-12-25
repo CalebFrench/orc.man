@@ -154,6 +154,174 @@ notification needs; the model gets an ordinary transcript.
   since a retry after a lost response can reach the source twice. For an offer a source made, that
   id is the `event_id` the source chose; for one the application asked for, it is minted here.
 
+## Receiving offers (Web Push)
+
+A person can be told about an offer by the phone itself, with the page shut. The channel is the
+browser's own Web Push: the server encrypts a payload to the browser's subscription key, hands it
+to the browser's push service, and the push service wakes the site's service worker, which shows
+a notification. Tap it and the window lands on the conversation that asked.
+
+**The endpoints.** `GET /v1/push/public_key` hands out the VAPID public key — base64url, an
+uncompressed P-256 point — which is the `applicationServerKey` a `PushManager.subscribe()` call
+needs. `POST /v1/push/subscribe` takes the browser's own `PushSubscription.toJSON()` —
+`endpoint`, `keys.p256dh`, `keys.auth`, plus the `expirationTime` every browser sends and this
+server accepts and ignores, because a dead subscription announces itself with a 404 or 410 rather
+than with a timestamp — and `DELETE /v1/push/subscribe`, carrying `{"endpoint": …}`, forgets one.
+The two writes are state-changing, so they want the session cookie and the `X-Requested-With:
+fetch` header like every other `/v1` write. An endpoint that is not `https`, has no host, or runs
+past 2 KiB is a 400 that says which: a stored endpoint is a URL this server will POST signed
+messages to, and that list is not somewhere a stray value belongs. Subscriptions live in
+`<data_dir>/push_subscriptions.json` — mode 0600, atomic rewrite, beside the session and token
+files — deduplicated by endpoint, so a reload that re-subscribes replaces its row and its keys
+rather than stacking a second row whose keys are already dead behind it.
+
+**The keys.** `push.vapid_key_file` names the JSON keypair; empty means `<data_dir>/vapid.json`,
+minted on first start (P-256, written 0600) and reused on every start after. A key file that is
+there but unreadable, or whose public half is not the private half's point, stops the server at
+start rather than minting a fresh pair: silently rotating the VAPID key would invalidate every
+stored browser subscription in one go, because each was made against that key — a deployment has
+to be able to lose the file on purpose, not by accident. `push.subject` is the contact the VAPID
+token carries as `sub`, which is how a push service reaches whoever owns this deployment about
+traffic from it; the built-in default is a placeholder worth replacing in any config that faces
+the internet.
+
+**The sending.** One offer is one push. The model's `ask_user` offer and a source's `choice` event
+each notify once, when the offer is committed — and nothing else does: not an answer (an answer
+closes a question rather than asking one), not a repeated event (a retry of the same `event_id`
+makes no new offer and gets no second push), and not a `reply: true` event, whose traffic belongs
+to a live model conversation; if that turn ends in its own `ask_user`, that offer notifies on its
+own account. Delivery runs on its own goroutine — the API request that created the offer answers
+exactly as fast as it did before push existed, whatever the push services do afterwards. The
+payload is four fields, `{"title", "prompt", "conversation_id", "offer_id"}`, read off the store at
+delivery time; the browser shows the title and prompt and tags the notification with the
+`offer_id`, so a re-push of the same question replaces its notification instead of stacking a
+second copy. A push endpoint answering 404 or 410 is the push service saying the subscription is
+gone, and the server forgets that row. Any other failure — a 400, a 429, a 500 — is logged once
+with the endpoint's host and the status and not retried: hammering a service that just said no is
+how a deployment earns throttling it did not need, and the next offer gets an attempt anyway. A
+status outside the set a push service answers with — a 3xx from whatever else holds that port —
+gets that same line rather than falling between the cases, because an answer that goes unlogged is
+a push that quietly did nothing. A failure with no status at all — the port that refuses, the host
+that will not do TLS, the answer that never comes — is logged as the reason the HTTP layer gave,
+with the request URL taken out of it: that layer writes the whole URL, endpoint included, into
+every transport error, and it is the ordinary production failure rather than the odd one. The
+endpoint's path is a bearer secret in its own right and never reaches the log; only its host does —
+and a stored value whose host cannot be read is named there by a digest of itself, because "it did
+not parse" is no reason to print a credential. What a push service *accepted* leaves one line of
+its own, `push of offer <id>: 1 of 2 subscription(s) accepted`, because "the server never sent it"
+and "the browser was told and showed nothing" are otherwise indistinguishable from this side, and
+that distinction is the first thing anybody chasing a silent notification needs. An offer with no
+subscription stored logs nothing: nobody listening is the ordinary state of a server nobody has
+subscribed from yet.
+
+**The implementation is this project's own, on purpose.** The plan for this ticket named
+`golang.org/x/webpush` as the binary's third non-stdlib module. That module does not exist — the
+vanity path 404s at its own discovery endpoint, and the module proxy has no such path either — so
+the choice was between RFC 8291 (`aes128gcm`) and RFC 8292 (VAPID) written here and somebody
+else's version of the same two RFCs; `github.com/SherClockHolmes/webpush-go` is the one that does
+exist. This tree keeps the hand-written half, on standard-library crypto alone, and `go.mod` still
+names two modules. What makes hand-written crypto carryable is the known-answer test below — the
+specification's own worked example, run through the shipped functions — and it is worth saying out
+loud what that implies for anyone tempted to swap a library in later: the interop tests here assert
+things about the bytes `internal/push` seals, and the day a library seals them they prove nothing.
+
+**The page.** `web/sw.js` carries the `push` listener — one notification per wake-up, tagged by
+offer — and the `notificationclick` listener, which focuses a window already on that
+conversation, moves one that is on another, and opens `/?c=<id>` when there is no window at all;
+the boot honours that `?c=` ahead of `localStorage`, because the tap is the most recent thing this
+person did to this app. `web/app.js` asks in one of two ways: a permission this browser has
+already granted is silently re-subscribed at every start (same endpoint, the server replaces the
+row — which also re-news rotated keys), and an undecided one sees a *Turn on notifications for new
+offers* button, because a permission prompt without a user gesture is a prompt browsers suppress.
+A denied permission is an answer: no button, no prompt, nothing pushed, ever again. Before any of
+that, one gate on the page says whether this browser can push at all — a secure context, a worker
+that can be registered, a `PushManager`, and a `Notification` interface to ask anything about. An
+engine missing one of those subscribes to nothing and raises nothing, because a browser with no
+notifications is a chat, not an error: `TestPushSupportedGateFollowsTheShippedPage` runs that
+function as shipped against each of those browsers.
+
+**Two plain facts about reach.**
+
+- **Apple shows nothing.** Apple lets no website subscribe to push unless its owner has
+  registered a Website Push ID, which costs a paid Apple Developer Program membership and a
+  certificate tied to it. This project has not done that registration, so on iPhone and on macOS
+  Safari the subscribe call fails, the page says so in the console and carries on being a chat,
+  and no notification will ever appear. Android Chrome and desktop Chromium are where this
+  feature lives today; the browser-agnostic parts of the installed shell still work elsewhere.
+- **Subscriptions are per origin.** A subscription belongs to `https://host:port` as much as to
+  the browser: move the server to a new host, a new port, or from http to https, and every stored
+  subscription speaks for the origin the browser left behind. The new page subscribes afresh the
+  first time somebody opens it and presses the button; the old rows wither as the push services
+  report them gone. The same holds for the keypair itself — moving `vapid.json` along with the
+  data dir keeps existing subscriptions meaningful; leaving it behind does not.
+
+**The smoke, recorded honestly.** The gate runs no browser — the container has neither Chromium
+nor an Android device. What it runs instead starts from the specification rather than from this
+codebase: `internal/push/rfc8291_test.go` reproduces RFC 8291's own worked example — one
+encryption, every intermediate value, from the RFC's appendix, through the functions that ship a
+notification — and pins the two key-derivation labels to the bytes the RFC publishes for them.
+That is the check a reader written by the same hands as the sender cannot be, because sender and
+reader can agree on a misreading; the push service cannot catch that either, since it carries the
+bytes and answers 201, so the only symptom of a wrong key schedule is a phone that stays silent.
+On top of it, a Node WebCrypto script decrypts a shipped `aes128gcm` body and verifies the VAPID
+JWT with the crypto family the browser itself uses
+(`TestNodeWebCryptoDecryptsOurPushAndVerifiesOurVAPID`), and the page's own subscription code —
+`api`, `urlBase64ToUint8Array` and `subscribeToPush`, extracted verbatim from the embedded
+`web/app.js` — runs against the real mux on localhost through a mock PushManager that mints its
+subscription keys with real WebCrypto P-256 (`TestSubscriptionSmokeThroughThePageScript`). And the
+worker's two listeners run against the payload type the server actually marshals: the shipped
+`web/sw.js`, unmodified, under a mock worker global, has to show one notification whose title, body
+and `tag` are the offer's title, prompt and offer id, and has to land a click on the conversation
+that asked — focus the window already there, navigate one that is elsewhere, open `/?c=` when there
+is none (`TestServiceWorkerShowsTheOfferAndOpensIt`). That one is worth its weight, because a worker
+reading `offer.offerId` while the server writes `offer_id` is invisible on both sides separately and
+leaves the notification untagged, which is a stack of the same question instead of a replacement.
+The failure paths get the same treatment across the seam a fake cannot cross: the programmable
+fake writes its own error strings, so `TestRealSenderTransportFailuresKeepTheEndpointOutOfTheLog`
+drives the shipped `Sender` into a port that refuses, a host that will not do TLS, and a stored
+value that is not a URL, and requires the log line to name the host — or the digest of a value with
+no host — and never the path the endpoint carries. Everything between the page calling
+`PushManager.subscribe()` and the row landing in `push_subscriptions.json` is thus executed, except
+the browser itself, and no test here reaches a
+real push service. The manual pass all this stands in for is five minutes on a device, and it is an
+operator's job rather than this container's: the agent environment has no browser and no way to
+install one, so nothing done here can produce that evidence. What it needs is below, and the RFC's
+own example is the part of the coverage above that says a notification *could* arrive — a wrong key
+schedule would quietly take that away, and nothing on the push service's side would show it.
+
+**The hand pass, and what it needs.**
+
+- **The origin.** `http://localhost:8090/` is enough: localhost is a secure context, so the worker
+  registers and `PushManager.subscribe()` works with no certificate anywhere. Plain http to a LAN
+  address is not one — there the registration fails, push is off, and the page carries on as a
+  chat. Subscriptions belong to an origin, so a pass run at `localhost:8090` says nothing about
+  `127.0.0.1:8090`, and moving host or port invalidates what was stored (see above).
+- **The login.** With `auth.password_hash` set, the two subscribe writes want the session cookie and
+  `X-Requested-With: fetch` like every other `/v1` write, so log in first. An anonymous page gets a
+  403 and the button simply stays where it is.
+- **The permission state**, which decides what the page does unprompted: `default` shows the *Turn
+  on notifications for new offers* button, and pressing it is the only thing that raises the prompt;
+  `granted` re-news the subscription in silence at every boot, so there is nothing to press — to
+  watch the asking again, reset the origin's notification permission in browser site settings (or
+  clear site data) first; `denied` hides the button for good, because a refusal is an answer.
+- **The keys**, on the server side: `push.vapid_key_file` (empty means `<data_dir>/vapid.json`,
+  minted P-256 at 0600 on first start and reused after), and `push.subject`, the contact every
+  VAPID assertion carries — the built-in `mailto:you@example.com` is a placeholder. The start-up
+  line names the key file in use. A server with no keys answers 503 on `/v1/push/public_key`, the
+  subscribe fails, and the reason is in the page's console rather than the transcript.
+- **What to look at, in order.** The row: one entry in `<data_dir>/push_subscriptions.json` (0600),
+  its endpoint at the platform's push service. Then one offer — ask the model something that needs
+  a decision, or post a source's `choice` event to `/v1/sources/events` with that source's token —
+  and the notification: the conversation's title, the offer's prompt, one copy. The server's side
+  of that moment is `push of offer <id>: 1 of 1 subscription(s) accepted`, or a line naming the
+  push host and the status. Tapping it focuses the window already on that conversation, or opens
+  one at `/?c=<id>`.
+- **Reach, both ways.** No inbound port is involved at all — the server calls *out* to the push
+  service — so this can be run from a laptop behind anything. The outbound half belongs to the
+  platform: Android Chrome's endpoint comes from Firebase, and desktop Chromium needs its Google
+  services working, which is one place it differs from a distro Chromium built without them. Safari
+  and iOS fail at the subscribe call itself, for the reason in the paragraph above.
+
 ## Projection for the model
 
 One pure function — `transcript.Project(entries)` — turns the log into the messages of one model
@@ -373,7 +541,8 @@ handoff, and the cut-over that writes what comes after it. `internal/server` dec
 - `data_dir` holds a JSONL log per conversation plus `meta.json`. Inside the image it is `/data`,
   which is a volume: what is written there outlives the container, and nothing else in the image
   is writable by the user the server runs as.
-- Web Push delivers offers. It needs VAPID keys and a secure context: HTTPS, or localhost during
+- Web Push delivers offers — keys, subscriptions, sending and the Apple caveat are under
+  "Receiving offers". It needs VAPID keys and a secure context: HTTPS, or localhost during
   development.
 - One user. The app has its own login; sources use bearer tokens.
 - **The login.** `orc.man passwd` reads a password and prints its bcrypt hash, and the config
@@ -448,6 +617,10 @@ compaction:
 delivery:
   attempts: 6                     # retries after the immediate first attempt, doubling from 15 s;
                                   # 0 means one try and then held, see "Choices"
+push:
+  vapid_key_file: ""              # the VAPID keypair; empty means <data_dir>/vapid.json, minted
+                                  # on first start and never rotated silently, see "Receiving offers"
+  subject: mailto:you@example.com # the contact VAPID tokens carry as `sub`; replace it in production
 ```
 
 Precedence is flag, then environment, then file, then built-in default. One YAML document per
@@ -531,6 +704,9 @@ once, and never retries, because its record lived in the deleted meta. There is 
 tombstone and no undo: a later source event behind the same session key opens a fresh conversation,
 because nothing survives that could tell it an older one existed. The id's shape is checked before
 any path is built, so no id can aim the removal outside the store root.
+`GET /v1/push/public_key` hands out the VAPID key a browser subscribes with, and `POST
+/v1/push/subscribe` and `DELETE /v1/push/subscribe` keep the list of subscriptions the offers get
+pushed to (see "Receiving offers").
 `POST /v1/sources/events` is a source's, and carries the event protocol of `choice` and `outcome`.
 `POST /v1/sources/sessions/repoint` is a source renaming its own key for one of its conversations
 (see "Sources"). `POST /v1/sources/conversations` and
@@ -583,7 +759,9 @@ numbers the router already gave — `n_ctx` and `usage.prompt_tokens`.
 Open questions:
 
 - Whether an old session key still resolves as an alias after a re-key.
-- How VAPID keys and TLS are provisioned on a headless box.
+- How TLS and a permanent origin arrive on the headless box — the VAPID half of that is settled:
+  minted into `<data_dir>/vapid.json` on first start, or wherever `push.vapid_key_file` points, and
+  never rotated silently.
 
 ## Chatting in a browser
 
@@ -626,7 +804,8 @@ inside its line.
 The manifest is a real one — name, `start_url: /`, `display: standalone`, an icon — and the
 service worker registers on every load and passes every `fetch` through: **this version caches
 nothing**, deliberately, because the store is the only truth the page has and offline use is out
-of scope; the worker exists so that push has somewhere to hang later. Installing wants a
+of scope; what the worker does hold is the push listeners behind "Receiving offers" — the events
+that arrive while the page is shut are exactly the ones a worker must hear. Installing wants a
 non-localhost secure origin, which is `deploy-on-vps-e7121242`; localhost is already a secure
 context, so the manifest, the worker and the install prompt are all checkable today at
 `http://localhost:8090`.
@@ -682,10 +861,10 @@ image; then it links the binary with `CGO_ENABLED=0 -trimpath -buildvcs=false -l
 The second is `FROM scratch` and holds four paths: `/orc.man`, the CA bundle (outbound calls may
 be https, and a certificate the image cannot verify is a failed delivery), `/etc/orc.man/config.yaml`
 and an empty `/data`. Nothing else: no shell, no package manager, no toolchain. Measured on
-linux/amd64 with the Go version `go.mod` pins: the stripped static binary is 8,499,360 bytes — a
+linux/amd64 with the Go version `go.mod` pins: the stripped static binary is 8,708,256 bytes — a
 test rebuilds it with the Dockerfile's own build line and holds this sentence near the result — and
 the builder's CA bundle and the shipped config add a little under 0.2 MiB between them, so the
-final stage is about 8.3 MiB uncompressed and nearer 3.4 MiB once gzipped. docker is not installed
+final stage is about 8.5 MiB uncompressed and nearer 3.5 MiB once gzipped. docker is not installed
 where the gate runs, so those are measured files rather than a `docker image ls` line: the first
 number is the files plus their tar headers, the second an idea of what a registry reports for a
 layer. Replace both with the docker line the first time you have one.
