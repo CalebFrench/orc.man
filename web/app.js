@@ -37,6 +37,8 @@ const state = {
   id: "", // the conversation's id: localStorage's, or one just created
   title: "", // for the status line only
   entries: [], // what the store holds, in seq order
+  liveOffer: "", // meta.live_offer: the one offer a click can still answer
+  deliveries: {}, // meta.deliveries: how each offer's answer got back, by offer id
   conversations: [], // the list's rows: {id, title, updated, last}, touched newest first
   sending: false, // one turn at a time, because there is one log
   streaming: null, // the in-flight turn's deltas so far, or null before the first one
@@ -45,16 +47,19 @@ const state = {
 };
 
 const transcriptEl = document.getElementById("transcript");
+const announceEl = document.getElementById("announce");
 const statusEl = document.getElementById("status");
 const composer = document.getElementById("composer");
 const input = document.getElementById("input");
 const conversationsEl = document.getElementById("conversations");
 const newChatBtn = document.getElementById("new-chat");
 
+// roleLabels names the roles that reach the ordinary line. A choice is not among them:
+// it is a block of its own (see renderOffer), and the word it answers to on the screen
+// is "question" there, so the table holds no second, unreachable name for it.
 const roleLabels = {
   user: "you",
   assistant: "orc.man",
-  choice: "offer",
   waiting: "orc.man",
   error: "error",
 };
@@ -64,7 +69,15 @@ const roleLabels = {
 // the three the page adds itself — "waiting" while a turn has streamed nothing
 // yet, a streaming "assistant" line while it does, and "error" after a failed
 // one — all come through here.
-function renderEntry(entry) {
+//
+// A choice is the exception to "one entry, one line": an offer is a block, and the
+// block needs the answer that belongs to it, so renderTranscript hands the offer's
+// group in as `offer`. The choice branch builds that block, and — like every other
+// piece of text on this page, from a prompt a source wrote to a label a model
+// invented — it reaches the DOM through textContent and nothing else.
+function renderEntry(entry, offer) {
+  if (entry.role === "choice") return renderOffer(offer || {offer: entry, answer: null, superseded: false});
+
   const row = document.createElement("div");
   row.className = "entry " + entry.role;
   if (entry.streaming) row.classList.add("streaming");
@@ -75,12 +88,363 @@ function renderEntry(entry) {
 
   const body = document.createElement("div");
   body.className = "body";
-  // A choice is an offer, and an offer's question is its prompt; buttons are
-  // choice-offer-ui-d0948655's to add. Everything else speaks through content.
-  body.textContent = entry.role === "choice" ? entry.prompt || "" : entry.content || "";
+  body.textContent = entry.content || "";
 
   row.append(who, body);
   return row;
+}
+
+// An offer is two entries and one thing on screen: the `choice` entry that asks, and
+// the `user` entry whose answer_to names it. renderTranscript files them by offer_id
+// before it produces a single node, which is the whole reason a question cannot
+// appear twice here — the projection poses an offer's question to the model inside
+// ask_user's arguments, and this page renders each offer once, by its id, and renders
+// the answer entry nowhere on its own because it is the block's second half.
+//
+// Three states, and the block says which one it is in:
+//
+//   - live: the buttons are the screen's, and clicking one records the pick;
+//   - answered: the buttons are replaced by the picked option's name and the word
+//     "answered", with nothing left to click, because the store accepts one answer
+//     per offer and the first one stands;
+//   - superseded: dimmed, saying a later question replaced it, with its buttons
+//     disabled rather than absent — an offer can be ignored but not dismissed.
+//
+// Answering is one POST to /answers and nothing else. It never calls the model: a
+// source's offer with reply false ends at the record, and an offer the model asked
+// through its own ask_user waits for the person's next message as well — that request
+// is when the completed pair goes back into the history
+// (stream-assistant-replies-7e8bc4e8). No spinner, no guess, no silent send.
+
+// tokenPrefix is store.TokenAuthorPrefix: an author that starts with it is a source,
+// and the badge shows the author with the prefix dropped, because "token:" is how the
+// log says "a source" rather than part of the source's name. An offer authored `app`
+// — the model's own ask_user call — is not a source and gets no badge at all; the
+// question it asks is the assistant's own.
+const tokenPrefix = "token:";
+
+// sourceName is the badge's text: the asking source's name, or the empty string when
+// there is no source to name.
+function sourceName(author) {
+  if (!author || !author.startsWith(tokenPrefix)) return "";
+  return author.slice(tokenPrefix.length);
+}
+
+// groupOffers files the entries by offer id: the offer, the one answer the store took
+// for it, and whether a click can still reach it. Which question is current is the one
+// pointer meta.live_offer — the same pointer the answer endpoint refuses every other
+// offer with, and the only record either side keeps of what superseded what: a replaced
+// offer carries no note of its replacement. Screen, projection and POST therefore cannot
+// disagree, because there is one thing to read. The first entry of an id is the offer and
+// the first answer is the answer, the projection's rule for a log that holds more;
+// anything else with that id is an ordinary turn and still gets its line.
+function groupOffers(entries) {
+  const offers = new Map();
+  const groupFor = (id) => {
+    let group = offers.get(id);
+    if (!group) {
+      group = {offer: null, answer: null, superseded: false};
+      offers.set(id, group);
+    }
+    return group;
+  };
+
+  for (const entry of entries) {
+    if (entry.role !== "choice") continue;
+    const group = groupFor(entry.offer_id || entry.id);
+    if (!group.offer) group.offer = entry;
+  }
+  for (const entry of entries) {
+    if (!entry.answer_to) continue;
+    const group = offers.get(entry.answer_to);
+    if (group && !group.answer) group.answer = entry;
+  }
+  // An offer the store never made live, or stopped naming, reads replaced here too —
+  // which is exactly what a POST to it would find — and an answered one is finished
+  // rather than replaced, whatever the pointer says about the offer after it.
+  for (const [id, group] of offers) {
+    group.superseded = !group.answer && id !== state.liveOffer;
+  }
+  return offers;
+}
+
+// renderTranscript turns the lines to show into nodes: every offer as its block, and
+// the answer entry of an offer this page can see as nothing at all — it is inside
+// that block. An answer naming no offer on screen keeps its own line, because text
+// the store holds is never dropped for being unexpected.
+function renderTranscript(lines) {
+  const offers = groupOffers(lines);
+  const nodes = [];
+  for (const entry of lines) {
+    if (entry.role === "choice") {
+      nodes.push(renderEntry(entry, offers.get(entry.offer_id || entry.id)));
+      continue;
+    }
+    // The answer half of a block already on the screen is not a line of its own. One
+    // naming an offer the log does not hold is still text the store has, so it stands.
+    const group = entry.answer_to ? offers.get(entry.answer_to) : null;
+    if (group && group.offer) continue;
+    nodes.push(renderEntry(entry));
+  }
+  return nodes;
+}
+
+// renderOffer is the question block: the who line with the asker's badge, the prompt,
+// and either the buttons or what was picked. It builds the same shape whatever asked
+// — a source and the model's ask_user tool differ by the badge and by nothing else.
+function renderOffer(group) {
+  const offer = group.offer;
+
+  const row = document.createElement("div");
+  row.className = "entry choice offer";
+  if (group.superseded) row.classList.add("offer--superseded");
+  if (group.answer) row.classList.add("offer--answered");
+
+  const who = document.createElement("div");
+  who.className = "who";
+  who.textContent = "question";
+  const source = sourceName(offer.author);
+  if (source) {
+    const badge = document.createElement("span");
+    badge.className = "source";
+    badge.textContent = source;
+    who.append(badge);
+  }
+
+  const prompt = document.createElement("p");
+  prompt.className = "prompt";
+  prompt.textContent = offer.prompt || "";
+  row.append(who, prompt);
+
+  if (group.answer) {
+    const picked = document.createElement("p");
+    picked.className = "answer";
+    picked.textContent = pickedName(group) + " — answered";
+    row.append(picked);
+  } else {
+    const options = document.createElement("div");
+    options.className = "options";
+    options.setAttribute("role", "group");
+    options.setAttribute("aria-label", source ? "answer " + source : "answer the question");
+    for (const option of offer.options || []) options.append(optionButton(group, option));
+    row.append(options);
+  }
+
+  if (group.superseded) {
+    const note = document.createElement("p");
+    note.className = "superseded";
+    note.textContent = "replaced by a later question";
+    row.append(note);
+  }
+
+  renderDelivery(row, group);
+  announceOffer(group);
+  return row;
+}
+
+// optionButton is one real <button>: Tab reaches it, Enter and Space activate it, and
+// its label is the option's name with the detail as a second line. It is disabled —
+// never removed — when there is nothing to answer with: a superseded offer, an answer
+// already on its way to the server, or a model turn in flight on the one log this
+// page writes to.
+function optionButton(group, option) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "option";
+
+  const name = document.createElement("span");
+  name.className = "option-name";
+  name.textContent = option.name || "";
+  button.append(name);
+
+  if (option.detail) {
+    const detail = document.createElement("span");
+    detail.className = "option-detail";
+    detail.textContent = option.detail;
+    button.append(detail);
+  }
+
+  if (!group.offer.offer_id || group.superseded || answering || state.sending) button.disabled = true;
+  button.addEventListener("click", () => postAnswer(group.offer.offer_id, option.id));
+  return button;
+}
+
+// pickedName is the answered line's words: the picked option's name, read off the
+// offer by option_id the way the server read it when it stored the answer, with the
+// answer's own content behind it for an answer whose option_id matches nothing.
+function pickedName(group) {
+  const option = (group.offer.options || []).find((o) => o.id === group.answer.option_id);
+  return (option && option.name) || group.answer.content || "";
+}
+
+// announced holds the offer ids already said to a screen reader, and announcedIn the
+// conversation they were said in: a new offer is announced once, and the dozen
+// rebuilds one streamed turn causes must not say it a dozen times. Opening another
+// conversation starts the tally again, so a question waiting in the conversation you
+// just opened is said, and one waiting in the one you left is not said twice on the
+// way back.
+const announced = new Set();
+let announcedIn = "";
+
+// announceOffer puts a live question in front of a screen reader the first time it
+// reaches the screen. An answered or superseded offer is not news: the transcript
+// already holds what became of it.
+function announceOffer(group) {
+  if (group.answer || group.superseded) return;
+  const id = group.offer.offer_id || group.offer.id;
+  if (!id || announced.has(id)) return;
+  announced.add(id);
+  announceEl.textContent = (sourceName(group.offer.author) || "orc.man") + " asks: " + (group.offer.prompt || "");
+}
+
+// redeliverPath names the endpoint a held answer is re-posted to, and it is null
+// because that endpoint does not exist yet: deliver-choice-answers-0099577f is the
+// ticket that delivers answers, writes the deliveries this branch reads and opens the
+// route a retry would POST to. It is not quite true that nothing writes meta.deliveries
+// today — internal/sources' supersede records a replaced offer as `superseded` — but
+// that is not one of the three states below and says nothing about a delivery, so
+// renderDelivery still renders nothing: the block shows the question, the buttons and
+// the pick, and is quiet about where the answer went. Naming the path here is the whole
+// of what that ticket has to leave behind for the state to appear: pending, delivered,
+// or held, with a way to send a held one again.
+const redeliverPath = null; // (conversation, offerID) => "…" once the endpoint exists
+
+// deliveryWords is meta.deliveries' status spelled for a person.
+const deliveryWords = {
+  pending: "delivery pending",
+  delivered: "delivered",
+  held: "delivery held",
+};
+
+let redelivering = "";
+
+// renderDelivery is the delivery state of an answered offer, and today it is the
+// early return. With redeliverPath named it reads this conversation's deliveries
+// record, says which of the three states the answer is in, and offers a held one for
+// sending again — the POST is the server's to record, so what changes afterwards is
+// a re-read, not a guess.
+function renderDelivery(row, group) {
+  if (!redeliverPath) return;
+
+  const record = state.deliveries[group.offer.offer_id];
+  const words = deliveryWords[record && record.status];
+  if (!words) return;
+
+  const line = document.createElement("p");
+  line.className = "delivery delivery--" + record.status;
+  line.textContent = words;
+
+  if (record.status === "held") {
+    const again = document.createElement("button");
+    again.type = "button";
+    again.className = "redeliver";
+    again.textContent = "send to " + (sourceName(group.offer.author) || "the source") + " again";
+    again.disabled = redelivering !== "";
+    again.addEventListener("click", () => redeliver(group.offer.offer_id));
+    line.append(again);
+  }
+  row.append(line);
+}
+
+// redeliver asks for one held answer to be posted to its source again. One at a time,
+// and the state on screen afterwards is the store's: the record the notifier keeps,
+// read back rather than assumed.
+async function redeliver(offerID) {
+  if (!redeliverPath || redelivering || !offerID) return;
+  const conversation = state.id;
+  redelivering = offerID;
+  render();
+  try {
+    await api("POST", redeliverPath(conversation, offerID));
+    if (state.id === conversation) await refreshConversation();
+  } catch (err) {
+    if (state.id === conversation) state.failure = "could not send the answer again: " + describe(err);
+  } finally {
+    redelivering = "";
+    if (state.id === conversation) render();
+  }
+}
+
+// answering holds the offer whose answer POST is in flight, or the empty string.
+// Setting it before the request goes out is what makes one click one POST: the second
+// click on the same button, and a click on any other, finds something already on its
+// way and does nothing.
+let answering = "";
+
+// postAnswer records the person's pick, and shows what the store made of it: the
+// entry the POST returned, pushed as it came back, with the offer's buttons replaced
+// by the picked name on the render after. Nothing is answered optimistically — an
+// answer this page invented would be a choice the log does not hold and the next
+// projection would read as one.
+//
+// A 409 is the store disagreeing with this screen: the offer was answered in another
+// window, or a newer offer replaced it while this page sat open. Neither is answered
+// with a button that does nothing forever. The conversation is re-read, and what
+// appears is the truth the click missed — the block already answered, or the one now
+// dimmed because a later question took its place.
+async function postAnswer(offerID, optionID) {
+  if (!offerID || !optionID || answering || state.sending) return;
+
+  // The conversation the answer belongs to from here: switching is allowed while a
+  // POST is in flight, and an answer that lands after a switch belongs to a
+  // transcript that is no longer on screen.
+  const conversation = state.id;
+  answering = offerID;
+  render();
+  try {
+    const out = await api(
+      "POST",
+      "/v1/conversations/" + encodeURIComponent(conversation) + "/answers",
+      {offer_id: offerID, option_id: optionID},
+    );
+    if (state.id !== conversation) return;
+    if (out && out.entry) state.entries.push(out.entry);
+  } catch (err) {
+    if (state.id !== conversation) return;
+    if (err.status === 409) {
+      try {
+        await refreshConversation();
+      } catch (reload) {
+        // Said only while that conversation is still the one on screen: a switch in the
+        // meantime owns the line now, and this failure is about a transcript nobody is
+        // looking at. The refresh yielded on its own in that case, so nothing else here
+        // has been written over the new conversation.
+        if (state.id === conversation) state.failure = "could not reload the conversation: " + describe(reload);
+      }
+    } else {
+      state.failure = "could not record the answer: " + describe(err);
+    }
+  } finally {
+    answering = "";
+    if (state.id === conversation) {
+      render();
+      loadConversations();
+    }
+  }
+}
+
+// refreshConversation re-reads the conversation on screen and puts what the store
+// holds there. It is what a refused answer does with a screen that has moved on: the
+// store's word replaces this page's, with no line about the click, because the block
+// that comes back says what happened to it.
+//
+// It is not an open, so it claims no select token: a re-read must not take the screen
+// out from under a switch somebody asked for. What it does hold is the conversation it
+// started from and the open count at that moment — if either moved while the GET was in
+// flight, the screen belongs to that later ask, and this one returns without writing a
+// word of it. The screen it yields to is drawn by the open that won, so nothing goes
+// quiet by yielding here.
+async function refreshConversation() {
+  const conversation = state.id;
+  const opened = selectToken;
+  const doc = await api("GET", "/v1/conversations/" + encodeURIComponent(conversation));
+  if (state.id !== conversation || opened !== selectToken) return;
+  state.title = (doc.meta && doc.meta.title) || state.title;
+  state.entries = doc.entries || [];
+  state.liveOffer = (doc.meta && doc.meta.live_offer) || "";
+  state.deliveries = (doc.meta && doc.meta.deliveries) || {};
+  state.status = statusNote(doc.meta && doc.meta.last_prompt_tokens);
+  render();
 }
 
 // render rebuilds the transcript and the conversation list from state alone —
@@ -94,7 +458,11 @@ function render() {
     else lines.push({role: "waiting", content: "answering…"});
   }
   if (state.failure) lines.push({role: "error", content: state.failure});
-  transcriptEl.replaceChildren(...lines.map(renderEntry));
+  if (announcedIn !== state.id) {
+    announced.clear();
+    announcedIn = state.id;
+  }
+  transcriptEl.replaceChildren(...renderTranscript(lines));
   transcriptEl.scrollTop = transcriptEl.scrollHeight;
   statusEl.textContent = state.status;
   newChatBtn.disabled = state.sending;
@@ -178,6 +546,8 @@ async function openConversation() {
       state.id = stored;
       state.title = (doc.meta && doc.meta.title) || "";
       state.entries = doc.entries || [];
+      state.liveOffer = (doc.meta && doc.meta.live_offer) || "";
+      state.deliveries = (doc.meta && doc.meta.deliveries) || {};
       state.status = statusNote(doc.meta && doc.meta.last_prompt_tokens);
       return;
     } catch (err) {
@@ -189,6 +559,8 @@ async function openConversation() {
   state.title = created.title || "";
   localStorage.setItem(storageKey, created.id);
   state.entries = [];
+  state.liveOffer = "";
+  state.deliveries = {};
 }
 
 // loadConversations refreshes the list. It runs at boot and after each turn —
@@ -228,6 +600,8 @@ async function selectConversation(id) {
     state.id = id;
     state.title = (doc.meta && doc.meta.title) || "";
     state.entries = doc.entries || [];
+    state.liveOffer = (doc.meta && doc.meta.live_offer) || "";
+    state.deliveries = (doc.meta && doc.meta.deliveries) || {};
     state.failure = "";
     state.status = statusNote(doc.meta && doc.meta.last_prompt_tokens);
     localStorage.setItem(storageKey, id);
@@ -264,6 +638,8 @@ async function newConversation() {
     state.id = created.id;
     state.title = created.title || "";
     state.entries = [];
+    state.liveOffer = "";
+    state.deliveries = {};
     state.failure = "";
     state.status = statusNote();
     localStorage.setItem(storageKey, created.id);
@@ -383,7 +759,17 @@ async function send() {
       }
       if (line.entry || line.offer) {
         terminalSeen = true;
-        state.entries.push(line.entry || line.offer);
+        const stored = line.entry || line.offer;
+        state.entries.push(stored);
+        // The turn that ends in a question leaves that question live, and stream.go
+        // points meta.live_offer at this very offer as it writes this line. The screen
+        // has to learn it here or in the same breath: groupOffers reads liveness off
+        // state.liveOffer alone, so an ask_user offer arriving over the tail would
+        // otherwise render dimmed and "replaced by a later question", its buttons
+        // disabled, until somebody reloaded — the model's own question answered only by
+        // leaving the page. An ordinary reply line says nothing about liveness, which is
+        // why the assignment is inside the offer test and not beside it.
+        if (line.offer) state.liveOffer = stored.offer_id || "";
         state.streaming = null;
         state.status = statusNote(line.last_prompt_tokens);
         return;

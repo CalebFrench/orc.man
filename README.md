@@ -157,7 +157,8 @@ every turn and show up as unexplained slowness rather than as a bug.
 - A log that does not say what it means is an error naming the entry and its seq: a role outside the
   three, an `answer_to` or `offer_id` naming no offer, an offer with no id, two offers sharing one,
   and a report on an offer nobody answered.
-- The UI renders each question once, by offer id.
+- The UI renders each question once, by offer id: one block per offer, its answer drawn inside it
+  rather than as a line of its own (see "Chatting in a browser").
 
 ## Models
 
@@ -523,8 +524,27 @@ stops being. To try it from a phone, bind past loopback — `-listen 0.0.0.0:809
 address — and browse to that address; until the login ticket lands, whoever can reach it can post
 as you, which is the warning the server logs on such a start. (Plain http to a LAN address is not
 a secure context: the page works there, but its worker registration fails, and installing wants
-the HTTPS that `deploy-on-vps-e7121242` brings.) The choice offer's buttons are all that still
-stands between this page and a full chat client, and `choice-offer-ui-d0948655` owns those.
+the HTTPS that `deploy-on-vps-e7121242` brings.)
+
+An offer is a question block, one per `offer_id`: the prompt, one real `<button>` per option showing
+its name with `detail` as a secondary line, and the badge of whoever asked — a source's `author` with
+the `token:` prefix dropped, and no badge for an offer authored `app`, which is the model asking
+through its own `ask_user` tool. The answer entry is drawn inside that block rather than as a line of
+its own, so a question the projection repeats for the model's benefit is never said twice on screen.
+Pressing a button posts `POST /v1/conversations/{id}/answers` once and draws the entry the server
+returned: the buttons are replaced by the picked option's name and the word "answered", with nothing
+left to press. Nothing is answered optimistically, and nothing is asked of the model — a source's
+`reply: false` offer ends at the record, and an offer the model asked waits for the person's next
+message, which is when the completed pair goes back into the history. A 409 — answered in another
+window, or replaced by a later question while this page sat open — re-reads the conversation, so what
+is on screen is what is stored. A superseded offer is dimmed, says it was replaced, and keeps its
+buttons disabled rather than absent: an offer can be ignored but not dismissed. A new offer is
+announced once to a screen reader through a visually hidden `aria-live` region, and the choice branch
+puts its text through `textContent` like everything else, so the rule `scripts/check` enforces still
+holds. What an answer's delivery did — pending, delivered, or held, with a *send to \<source\> again*
+button for a held one — is `deliver-choice-answers-0099577f`'s to render, and shows nothing until
+that ticket names the endpoint a retry would post to: `redeliverPath` in `web/app.js` is the one
+constant that turns the state on.
 
 ## Container
 
