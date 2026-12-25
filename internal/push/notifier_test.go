@@ -100,11 +100,55 @@ func offerConversation(t *testing.T) (*store.Store, string, string) {
 	return st, meta.ID, e.OfferID
 }
 
-func startNotifier(t *testing.T, n *Notifier) {
+// startNotifier runs n in its own goroutine and returns a stop function that
+// cancels the worker and waits for Run to return. A test that wants the whole
+// set of warnings the worker produced calls stop before it reads: the wait is
+// the happens-before edge between the last warnf on the worker's goroutine
+// and the read on the test's, which is what turns "the log says 410" from a
+// coin flip into a fact. The cleanup stops and joins too, so a test that
+// never calls stop still never leaves Run racing the end of the test.
+func startNotifier(t *testing.T, n *Notifier) (stop func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go n.Run(ctx)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	go func() {
+		defer close(done)
+		n.Run(ctx)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// warnRecorder is the Warn hook for tests that want the lines. Notifier calls
+// the hook synchronously on the goroutine that logs — Run's delivery worker,
+// or a test calling NotifyOffer — so a bare slice behind it is a data race
+// with that goroutine, not a warning list. Every append here is under the
+// mutex; drain() hands over what has been recorded, and a test that has
+// stopped the notifier first (see startNotifier) sees exactly the lines the
+// delivery produced and no chance of another.
+type warnRecorder struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (r *warnRecorder) record(format string, v ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lines = append(r.lines, fmt.Sprintf(format, v...))
+}
+
+func (r *warnRecorder) drain() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	got := r.lines
+	r.lines = nil
+	return got
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -215,13 +259,18 @@ func TestNotifierDeletesGoneSubscriptions(t *testing.T) {
 	}
 
 	p := &fakePusher{gone: map[string]int{gone: http.StatusGone}}
-	var warnings []string
+	rec := &warnRecorder{}
 	n := NewNotifier(st, subs, p)
-	n.Warn = func(format string, v ...any) { warnings = append(warnings, fmt.Sprintf(format, v...)) }
-	startNotifier(t, n)
+	n.Warn = rec.record
+	stop := startNotifier(t, n)
 	n.NotifyOffer(convID, offerID)
 
 	waitFor(t, "the gone subscription to be pruned", func() bool { return subs.Count() == 1 })
+	// Stop the worker and wait for Run to return before reading anything it
+	// touched. The prune line is logged after the removal, so waiting for the
+	// count alone could still overlap the warnf; waiting for Run covers every
+	// line this offer produced, and the read below happens-after the last write.
+	stop()
 	if subs.List()[0].Endpoint != live {
 		t.Errorf("the wrong subscription was pruned: %+v", subs.List())
 	}
@@ -229,7 +278,7 @@ func TestNotifierDeletesGoneSubscriptions(t *testing.T) {
 	if NewRegistry(filepath.Dir(subs.path)).Count() != 1 {
 		t.Error("the pruning did not reach the file")
 	}
-	joined := strings.Join(warnings, "\n")
+	joined := strings.Join(rec.drain(), "\n")
 	if !strings.Contains(joined, "push.example") || !strings.Contains(joined, "410") {
 		t.Errorf("the pruning was not logged with the host and the status: %q", joined)
 	}
