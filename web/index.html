@@ -2,7 +2,14 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The layout viewport is the screen the composer must live inside:
+     viewport-fit=cover extends it into the notch/home-bar insets so CSS can pad
+     around them (the composer carries env(safe-area-inset-bottom)), and
+     interactive-widget=resizes-content tells a Chrome on Android to shrink the
+     layout viewport to the space above the on-screen keyboard rather than let
+     the keyboard cover it. Browsers that ignore the latter get app.js's
+     visualViewport fallback, which pins main's height to the visible height. -->
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>orc.man</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg">
@@ -30,6 +37,11 @@
   <p id="status" class="status"></p>
   <button id="push" type="button" hidden>Turn on notifications for new offers</button>
   <form id="composer">
+    <!-- The jump-to-latest control: app.js shows it whenever the view has left
+         the bottom, hides it on arrival, and its tap is the page's own
+         scrollToLatest. It sits above the composer's top edge in CSS so a
+         growing textarea carries it up rather than burying it. -->
+    <button id="new-messages" type="button" hidden>New messages ↓</button>
     <textarea id="input" rows="3" placeholder="Write a message" aria-label="Message"></textarea>
     <button type="submit">Send</button>
   </form>

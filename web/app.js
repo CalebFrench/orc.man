@@ -80,6 +80,109 @@ const menuBtn = document.getElementById("menu");
 const backdropEl = document.getElementById("backdrop");
 const mainEl = document.querySelector("main");
 const mastheadEl = document.getElementById("masthead");
+const newMessagesEl = document.getElementById("new-messages");
+
+// ── The transcript's one scroll owner ──────────────────────────────────────
+//
+// Two pieces of state answer "what should the screen be doing": `following`,
+// and nothing else. The composer sits pinned to the bottom of the column by
+// app.css (#transcript flexes into the remainder with min-height: 0, so it is
+// the viewport's leftover space and the page's only scroll box); keeping the
+// newest message inside that box is this section's whole job.
+//
+// - one scrollToLatest(), and after this file there is exactly one writer of
+//   transcriptEl.scrollTop besides the drawer's own row list (setDrawer);
+// - one `following` flag, maintained by the single scroll listener below,
+//   measured against followSlackPx rather than `scrollTop === scrollHeight`,
+//   so a sub-pixel rounding cannot silently stop the view from following;
+// - scrolling to the latest is called from the append path (send's optimistic
+//   line), from render while following (every delta, every beat redraw), from
+//   every conversation open, from the new-messages affordance, and from the
+//   visualViewport pin below when the keyboard changes the space available;
+// - a person who has scrolled up (distance > followSlackPx) is never pulled
+//   back down: render leaves scrollTop alone while !following, and the
+//   affordance appears in the same breath the flag drops, so coming home is
+//   one tap and following resumes on that same gesture.
+//
+// followSlackPx is four lines of body copy — 16px at 1.5, four of them — and
+// is the whole tuning knob for "close enough to the bottom to keep following".
+const followSlackPx = 4 * 16 * 1.5;
+
+let following = true; // a fresh page lands at the bottom, where the newest words are
+
+// setFollowing is the only writer of the flag and of the affordance's visible
+// state, so the pill can never disagree with the view it describes.
+function setFollowing(on) {
+  following = on;
+  newMessagesEl.hidden = on;
+}
+
+// scrollToLatest puts the newest line on screen and records the intent to
+// keep following it. The assignment clamps to the real maximum in the browser,
+// so a short transcript rests at 0 rather than at a fantasy number.
+function scrollToLatest() {
+  transcriptEl.scrollTop = transcriptEl.scrollHeight;
+  setFollowing(true);
+}
+
+// The single scroll listener: every scroll — a thumb, a wheel, the page's own
+// assignment — recomputes the flag here, so a return to the bottom resumes
+// following on the same gesture that got there, with no button needed.
+transcriptEl.addEventListener("scroll", () => {
+  const slack = transcriptEl.scrollHeight - transcriptEl.scrollTop - transcriptEl.clientHeight;
+  setFollowing(slack <= followSlackPx);
+});
+
+newMessagesEl.addEventListener("click", () => scrollToLatest());
+
+// contentWatcher is the answer to "the first render is short and grows a
+// moment later": an assignment cannot land at the right time if the content
+// has not decided its height yet, so the transcript box and every entry in it
+// are watched, and any growth re-asserts the bottom for as long as the view is
+// following (render re-observes the fresh children on every rebuild). Markdown
+// settling, an image loading, the masthead changing measure, the textarea
+// growing and the keyboard opening all move one of those boxes — and none of
+// them needs a timer hoping for the same news.
+const contentWatcher = typeof ResizeObserver === "function"
+  ? new ResizeObserver(() => {
+      if (following) scrollToLatest();
+    })
+  : null;
+if (contentWatcher) contentWatcher.observe(transcriptEl);
+
+// pinComposerToViewport is the keyboard fallback the meta tag cannot promise:
+// interactive-widget=resizes-content tells Chrome on Android to shrink the
+// layout viewport to the space above the keyboard, and browsers that ignore it
+// (iOS Safari does today) leave innerHeight full-grown while visualViewport
+// reports the band of screen a person can actually see. When those two
+// disagree, this puts main's height at the visible height so the composer
+// rides up with the keyboard instead of under it; when they agree, CSS owns
+// the height and nothing is corrected. The mode actually used is recorded on
+// main's data-viewport-pinning attribute — the honest answer to "which half
+// did the phone take", readable from a connected devtools without a rebuild.
+function pinComposerToViewport() {
+  const vv = window.visualViewport;
+  if (!vv) {
+    mainEl.style.height = "";
+    mainEl.dataset.viewportPinning = "meta-only";
+    return;
+  }
+  if (Math.abs(window.innerHeight - vv.height) <= 1) {
+    // The layout viewport resized with the keyboard: resizes-content honoured.
+    mainEl.style.height = "";
+    mainEl.dataset.viewportPinning = "resizes-content";
+    return;
+  }
+  mainEl.style.height = vv.height + "px";
+  mainEl.dataset.viewportPinning = "visual-viewport-fallback";
+  // The composer just moved into view; a view that was following stays there.
+  if (following) scrollToLatest();
+}
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", pinComposerToViewport);
+  window.visualViewport.addEventListener("scroll", pinComposerToViewport);
+}
+pinComposerToViewport();
 
 // The drawer breakpoint, named on the JS side of the pair: 60rem is the same
 // width the one media query at the bottom of app.css names — the viewport wide
@@ -492,8 +595,21 @@ function render() {
   // The header above the transcript carries the conversation's own name — the
   // same stored three words the list row shows, so the page and the row agree.
   chatTitleEl.textContent = state.title;
-  transcriptEl.replaceChildren(...renderTranscript(lines));
-  transcriptEl.scrollTop = transcriptEl.scrollHeight;
+  if (contentWatcher) {
+    // The outgoing children leave the watcher as the incoming ones join it:
+    // one rebuild, one set of watched boxes, no pile-up of dead observations
+    // across a hundred streamed renders.
+    for (const node of transcriptEl.children) contentWatcher.unobserve(node);
+  }
+  const nodes = renderTranscript(lines);
+  transcriptEl.replaceChildren(...nodes);
+  if (contentWatcher) {
+    for (const node of nodes) contentWatcher.observe(node);
+  }
+  // The redraw follows only a view that was already following: a beat's
+  // re-render must leave a reader deep in the history exactly where they put
+  // themselves, down to the pixel.
+  if (following) scrollToLatest();
   statusEl.textContent = state.status;
   newChatBtn.disabled = state.sending;
   renderConversations();
@@ -819,6 +935,7 @@ async function selectConversation(id) {
     state.status = statusNote(doc.meta && doc.meta.last_prompt_tokens);
     localStorage.setItem(storageKey, id);
     render();
+    scrollToLatest(); // opening a conversation puts you at the bottom, where it left off
     closeDrawer(); // opening a row from the drawer closes it: the transcript is the screen now
   } catch (err) {
     if (token !== selectToken) return;
@@ -859,6 +976,7 @@ async function newConversation() {
     state.status = statusNote();
     localStorage.setItem(storageKey, created.id);
     render();
+    scrollToLatest(); // a fresh chat opens at its bottom — which is its nothing, and its top
     // The drawer steps aside before the composer takes focus: the composer is
     // one of the regions main leaves inert while the drawer is open modally,
     // so the focus below would land nowhere while the transcript stays
@@ -958,6 +1076,11 @@ async function send() {
   state.streaming = null;
   state.entries.push({role: "user", author: "app", content: text});
   render();
+  // Unconditionally, not just while following: pressing send is the gesture of
+  // a person who wants to see their own words, and they see them before the
+  // model has started — the first exchange is on screen even though the reply
+  // it provokes has not been thought yet.
+  scrollToLatest();
 
   // Switching and new chats are refused while sending, so this id is the
   // conversation the turn belongs to from here to the render in the finally.
@@ -1361,6 +1484,7 @@ openConversation(directLink)
   })
   .finally(() => {
     render();
+    scrollToLatest(); // the page opens at the newest line, never at the top of the history
     loadConversations();
     setDrawer(directLink === "" && localStorage.getItem(drawerStorageKey) === "1");
   });
