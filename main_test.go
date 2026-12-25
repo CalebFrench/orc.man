@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -340,11 +342,25 @@ func TestV1APIIsWiredToTheDataDir(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("POST /v1/conversations = %d %s, want 201", rec.Code, rec.Body)
 	}
+	// The untitled create is answered with a generated name — three lowercase
+	// words, drawn by internal/naming — which the row below must carry.
+	var created struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode the create reply %s: %v", rec.Body, err)
+	}
+	if !regexp.MustCompile(`^[a-z]+ [a-z]+ [a-z]+$`).MatchString(created.Title) {
+		t.Errorf("untitled create came back titled %q, want three lowercase words", created.Title)
+	}
 
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/conversations", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"general"`) {
-		t.Errorf("GET /v1/conversations = %d %s, want 200 with the new general row", rec.Code, rec.Body)
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, `"`+created.ID+`"`) || !strings.Contains(body, `"`+created.Title+`"`) {
+		t.Errorf("GET /v1/conversations = %d %s, want 200 with the new row — id %s under its name %q",
+			rec.Code, body, created.ID, created.Title)
 	}
 
 	// The conversation landed under the data dir the process actually opened.

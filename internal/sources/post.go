@@ -329,10 +329,12 @@ func Post(st *store.Store, subject string, ev Event) (Result, error) {
 	}
 }
 
-// defaultTitle is the title of a conversation an event opened. The server owns the
-// person's titles; this one package needs one for the conversation a first event
-// brings with it, and "general" is what a conversation of this app with no title
-// says.
+// defaultTitle is the title of a conversation an event opened. The server owns
+// the person's titles — an untitled create is named by internal/naming — and
+// this one package needs one for the conversation a first event brings with it:
+// a source keys its conversations by its own session, never by a title, so this
+// plain label is all it is, and drawing names is the create endpoint's job, not
+// the event post's.
 const defaultTitle = "general"
 
 // postChoice appends an offer and moves the conversation's live offer to it.

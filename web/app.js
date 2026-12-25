@@ -31,12 +31,12 @@
 
 // The conversation this page resumes between loads. The store is the truth, so
 // a stored id the store no longer has (a wiped data dir) is not an error: a
-// fresh "general" opens in its place.
+// fresh conversation, named by the server, opens in its place.
 const storageKey = "orc.man.conversation";
 
 const state = {
   id: "", // the conversation's id: localStorage's, or one just created
-  title: "", // for the status line only
+  title: "", // the conversation's name: the header above the transcript, and the status line
   entries: [], // what the store holds, in seq order
   liveOffer: "", // meta.live_offer: the one offer a click can still answer
   deliveries: {}, // meta.deliveries: how each offer's answer got back, by offer id
@@ -53,6 +53,7 @@ const statusEl = document.getElementById("status");
 const composer = document.getElementById("composer");
 const input = document.getElementById("input");
 const conversationsEl = document.getElementById("conversations");
+const chatTitleEl = document.getElementById("chat-title");
 const newChatBtn = document.getElementById("new-chat");
 
 // roleLabels names the roles that reach the ordinary line. A choice is not among them:
@@ -457,6 +458,9 @@ function render() {
     announced.clear();
     announcedIn = state.id;
   }
+  // The header above the transcript carries the conversation's own name — the
+  // same stored three words the list row shows, so the page and the row agree.
+  chatTitleEl.textContent = state.title;
   transcriptEl.replaceChildren(...renderTranscript(lines));
   transcriptEl.scrollTop = transcriptEl.scrollHeight;
   statusEl.textContent = state.status;
@@ -464,21 +468,21 @@ function render() {
   renderConversations();
 }
 
-// snippet is a conversation row's last word, first line and capped: the row is
-// a locator, not a preview pane, and one long reply must not turn the list
-// into a column of paragraphs.
-function snippet(text) {
-  const first = (text || "").split("\n")[0];
-  return first.length > 60 ? first.slice(0, 59) + "…" : first;
-}
-
+// renderConversations draws the list. A row shows the conversation's name and
+// nothing else from the transcript: the name is fixed at creation (generated
+// three words, or the title its caller asked for), so it distinguishes the
+// rows, and the last message does not belong in the list — the row is a
+// locator, not a preview pane, and "title — last words" made every untitled
+// chat read as an ellipsis over somebody's sentence. `last` still rides in
+// GET /v1/conversations for anything else that wants it; the row stops
+// printing it.
 function renderConversations() {
   const tabs = state.conversations.map((row) => {
     const tab = document.createElement("button");
     tab.type = "button";
     tab.className = "conversation" + (row.id === state.id ? " active" : "");
     if (row.id === state.id) tab.setAttribute("aria-current", "true");
-    tab.textContent = row.last ? row.title + " — " + snippet(row.last) : row.title;
+    tab.textContent = row.title;
     tab.addEventListener("click", () => selectConversation(row.id));
     return tab;
   });
@@ -540,8 +544,9 @@ function statusNote(tokens) {
 }
 
 // openConversation resumes the stored conversation when the store still has
-// it, and creates "general" when it does not. A store that cannot be reached
-// is not a store that has lost the id: the line says so and the id stays.
+// it, and asks for a new one when it does not — with no title, so the server
+// names it. A store that cannot be reached is not a store that has lost the
+// id: the line says so and the id stays.
 async function openConversation() {
   const stored = localStorage.getItem(storageKey);
   if (stored) {
@@ -558,7 +563,7 @@ async function openConversation() {
       if (err.status !== 404) throw err;
     }
   }
-  const created = await api("POST", "/v1/conversations", {title: "general"});
+  const created = await api("POST", "/v1/conversations", {});
   state.id = created.id;
   state.title = created.title || "";
   localStorage.setItem(storageKey, created.id);
@@ -622,11 +627,12 @@ async function selectConversation(id) {
   }
 }
 
-// newConversation starts another conversation and opens it. The title is the
-// server's default — "general" — because the app has no name for a chat until
-// a person gives it one, and the list tells identical titles apart by the
-// first thing said in them. The token is taken at entry rather than when the
-// POST lands, because creating is an open like any other: click *New chat*,
+// newConversation starts another conversation and opens it. The name is the
+// server's to generate — three words drawn at creation — because the app has
+// no name for a chat until a person gives it one, and the list now tells two
+// chats apart by those names rather than by the first thing said in them. The
+// token is taken at entry rather than when the POST lands, because creating is
+// an open like any other: click *New chat*,
 // then a conversation chip, and the chip was asked for last. A new chat that
 // loses that race still gets made — and gets its row in the list — but it
 // does not take the screen or the stored id out from under the switch.

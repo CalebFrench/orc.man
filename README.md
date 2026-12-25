@@ -313,9 +313,9 @@ handoff, and the cut-over that writes what comes after it. `internal/server` dec
     application does not read.
 - The cut-over is outside the strategy and is four steps: create a new conversation, write the
   handoff as its first entry, set the child's `meta.continues` to the old id, set the old
-  `meta.continued_by` to the new one. The child inherits owner and model and carries the old title
-  with ` (continued)` on it, so a list shows a long conversation as one conversation rather than two
-  unrelated ones, and records
+  `meta.continued_by` to the new one. The child inherits owner, model and the old title exactly as
+  it stands — a name is fixed at creation, so a long chat keeps its place in the list across the
+  cut-over and `meta.continues` is what says one conversation follows another — and records
   `meta.compaction` as `{method, from_prompt_tokens, handoff_tokens}`: the method that wrote the
   handoff, the old conversation's own `last_prompt_tokens`, and the handoff's length as the
   compaction call's `usage.completion_tokens` reported it. All three are always in the stored meta,
@@ -509,7 +509,10 @@ reading back short. Neither is quietly repaired, and a damage reason or a return
 name a path in the store, so both are for the log: the id is what a person should see. Text is
 taken as text: bytes that are not valid UTF-8 are refused, never rewritten into something else.
 `internal/server` is the JSON API over it, mounted at `/v1` on the mux `main.go` builds: `POST
-/v1/conversations` opens one (`title` defaults to `general`, owner `app`), `GET /v1/conversations`
+/v1/conversations` opens one (a body with no `title` gets a generated name — three lowercase words
+drawn once at creation from the read-and-editable lists in `internal/naming`, stored in `meta.Title`
+like any other title and never regenerated; a `title` the caller brings stays authoritative; owner
+`app`), `GET /v1/conversations`
 lists rows `{id, title, updated, last}` newest-touched first, `GET /v1/conversations/{id}` returns
 `{meta, entries}` in `seq` order, and `POST /v1/conversations/{id}/messages` appends a message and
 replies to it — `author` set by the server to `app`, never taken from the body. `POST
@@ -583,8 +586,9 @@ returns the app, `GET /manifest.webmanifest` returns the manifest as `applicatio
 — a type Go's mime table does not know, so the static handler names it by hand — and `GET /sw.js`
 the service worker at the site root, the location whose default scope is the whole site.
 
-The app opens or resumes a conversation titled `general`, creating it on first use and keeping its
-id in `localStorage`, so a reload resumes it with the transcript rendered fresh from
+The app opens or resumes a conversation — created untitled on first use, so the server names it
+with its generated three words, which the row, the heading above the transcript and the status line
+all show — and keeps its id in `localStorage`, so a reload resumes it with the transcript rendered fresh from
 `GET /v1/conversations/{id}` — the store holds the only copy of the history. The list above the
 transcript is `GET /v1/conversations` and switches between conversations (each switch re-reads the
 whole transcript, and an open — a switch's read or *New chat*'s creation — that lands after a later

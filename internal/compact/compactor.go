@@ -222,8 +222,13 @@ func (c *Compactor) Compact(ctx context.Context, conversation string, reason Rea
 		return nil, err
 	}
 
+	// The name survives the cut-over unchanged. A conversation's name is its
+	// label in the list — generated once at its creation or given by whoever
+	// asked for it — and a long chat that renamed itself halfway through would
+	// lose its place, so the child carries on under exactly the title the
+	// parent holds; meta.continues is what says this one follows another.
 	child, err := c.Store.Create(store.NewConversation{
-		Title:      continuedTitle(meta.Title),
+		Title:      meta.Title,
 		Owner:      meta.Owner,
 		Model:      meta.Model,
 		Continues:  conversation,
@@ -280,15 +285,6 @@ func record(method string, meta *store.Meta, handoff Handoff) *store.Compaction 
 		FromPromptTokens: meta.LastPromptTokens,
 		HandoffTokens:    handoff.Tokens,
 	}
-}
-
-// continuedTitle marks a conversation as the continuation of one with a title, so a list
-// of conversations shows a long one as one conversation rather than two unrelated ones.
-func continuedTitle(title string) string {
-	if title == "" {
-		return ""
-	}
-	return title + " (continued)"
 }
 
 // lockConversation takes conversation's cut-over lock and returns the function that

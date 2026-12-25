@@ -246,8 +246,11 @@ func TestACutOverOpensAChildWithTheHandoffAndTheLineage(t *testing.T) {
 	if child.Model != s.parent.Model {
 		t.Errorf("model = %q, want the parent's %q", child.Model, s.parent.Model)
 	}
-	if child.Title == "" || !strings.Contains(child.Title, "Wire compaction") {
-		t.Errorf("title = %q, want the parent's title marked as continued", child.Title)
+	// The name survives the cut-over verbatim: the child is the same
+	// conversation in the list, not a renamed one — meta.continues is what
+	// says it follows another.
+	if child.Title != s.parent.Title {
+		t.Errorf("title = %q, want the parent's title kept as it was: %q", child.Title, s.parent.Title)
 	}
 
 	entries := mustRead(t, s.st, res.To)
