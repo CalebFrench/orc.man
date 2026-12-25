@@ -807,8 +807,8 @@ func entryTextProblem(e Entry) string {
 }
 
 // metaTextProblem is entryTextProblem for meta.json: the same rule, because the same
-// encode sits in front of it. Deliveries are checked in id order so a meta with several
-// unusable strings names the same one every time.
+// encode sits in front of it. Deliveries and session aliases are each checked in key
+// order, so a meta with several unusable strings names the same one every time.
 func metaTextProblem(m *Meta) string {
 	fields := []textProblem{
 		{"id", m.ID},
@@ -823,6 +823,21 @@ func metaTextProblem(m *Meta) string {
 	if m.Compaction != nil {
 		fields = append(fields, textProblem{"compaction.method", m.Compaction.Method})
 	}
+	// Session aliases are two strings each and are checked in key order for the same
+	// reason: a re-point is the only writer, and what it copies are keys a source typed,
+	// so the store should not be the place that silently replaces half of one.
+	aliases := make([]string, 0, len(m.SourceAliases))
+	for alias := range m.SourceAliases {
+		aliases = append(aliases, alias)
+	}
+	slices.Sort(aliases)
+	for _, alias := range aliases {
+		fields = append(fields,
+			textProblem{"source_aliases key", alias},
+			textProblem{fmt.Sprintf("source_aliases[%s]", alias), m.SourceAliases[alias]},
+		)
+	}
+
 	offers := make([]string, 0, len(m.Deliveries))
 	for offer := range m.Deliveries {
 		offers = append(offers, offer)

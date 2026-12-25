@@ -750,6 +750,8 @@ func TestCreateAndUpdateMetaRefuseTextJsonCannotHold(t *testing.T) {
 		{"continues", func(mm *Meta) { mm.Continues = bad }, "continues"},
 		{"continued_by", func(mm *Meta) { mm.ContinuedBy = bad }, "continued_by"},
 		{"compaction.method", func(mm *Meta) { mm.Compaction = &Compaction{Method: bad} }, "compaction.method"},
+		{"source_alias key", func(mm *Meta) { mm.SourceAliases = map[string]string{bad: "run"} }, "source_aliases key"},
+		{"source_alias value", func(mm *Meta) { mm.SourceAliases = map[string]string{"run": bad} }, "source_aliases[run]"},
 	} {
 		err := st.UpdateMeta(m.ID, func(mm *Meta) error { tc.fn(mm); return nil })
 		if !errors.Is(err, ErrInvalidEntry) {

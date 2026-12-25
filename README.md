@@ -39,8 +39,29 @@ notification needs; the model gets an ordinary transcript.
 - A source names its conversations with its own session key rather than with an internal id, so
   it never has to remember ours. The pair `(token, session)` is the address `POST
   /v1/sources/events` resolves, and two tokens posting the same key get two conversations: the
-  key is what one harness calls its run, not something global. Re-pointing a key when a source's
-  own id changes is still pending; internal ids stay put meanwhile.
+  key is what one harness calls its run, not something global.
+- A source's own id for a conversation can change under it — an orc.ai run renamed, a task
+  re-keyed — and its history does not move with it. `POST /v1/sources/sessions/repoint` with
+  `{from, to}` moves the key to the new string: one `meta.json` rewrite, the same conversation id,
+  and the log untouched byte for byte, because a log is not about the string its source calls it
+  by. **When a source's own id changes it re-points the old string at the new one and posts under
+  the new string from then on. Anything still arriving under the old one is answered by the same
+  conversation, so a rename is something a source can do in the middle of a run rather than only
+  between two.** `from` is looked up in the presenting token's own namespace, so a string another
+  token holds is the same 404 a string nobody ever opened is — the API never says a key belongs to
+  somebody else — and re-pointing onto a string the same token already answers with is 409 naming
+  both conversation ids: two conversations behind one key would leave the next event landing in
+  whichever a scan reached first, with no rule anywhere for which that is. A re-point onto the
+  string it already is (`from` equal to `to`) is answered as the no-op it is, which is what a retry
+  of a rename whose response was lost needs.
+- The retired key keeps resolving, and `aliased: true` in the reply is the server saying so. Each
+  string a conversation answered to before a re-point is recorded in `meta.source_aliases` against
+  the key that replaced it, and resolution consults that map *after* the live key: a live key is a
+  claim, an alias is the trace of one, so where the two disagree the live one answers. Within one
+  token's namespace a string therefore addresses at most one conversation however it is held —
+  which is what the 409 protects, not just the live keys. Re-pointing twice (`a→b`, then `b→c`)
+  rewrites every alias to follow the move, leaving exactly one live key and a flat record rather
+  than a chain that resolves back to a string the conversation gave up.
 - `POST /v1/sources/events` is where an offer comes from, and its kinds are the two there are.
   `choice` is an offer — a `prompt` and one to eight `options`, each `{id, name, detail?}`
   with the ids the source picks — and `outcome` reports what became of an offer the person
@@ -318,9 +339,10 @@ handoff, and the cut-over that writes what comes after it. `internal/server` dec
   somebody else made.
 - **A source keeps appending to the old conversation.** `compacted_into` is a report, not a
   redirect, and `conversation` in the same response names whichever conversation the entry being
-  handed back was stored in; neither changes where the next request goes. There is no repoint
-  endpoint in this version, so a source holding an id keeps posting to the conversation it has — it
-  is answered from the old log and stored there, next to the entries the handoff summarised — and
+  handed back was stored in; neither changes where the next request goes. Re-pointing a session key
+  renames the conversation that already holds it and moves no source anywhere, so a source holding
+  an id keeps posting to the conversation it has — it is answered from the old log and stored
+  there, next to the entries the handoff summarised — and
   when that log overflows there is nothing left to do with it, because that conversation already has
   its one child and the refusal says so. The lineage is on both metas precisely so a later ticket
   can move a source; who moves, and when, and what the source is told, is that ticket's decision.
@@ -423,8 +445,10 @@ lists rows `{id, title, updated, last}` newest-touched first, `GET /v1/conversat
 replies to it — `author` set by the server to `app`, never taken from the body. `POST
 /v1/conversations/{id}/answers` is the person's other write and carries the two ids of a choice.
 `POST /v1/sources/events` is a source's, and carries the event protocol of `choice` and `outcome`.
-`POST /v1/sources/conversations` and `POST /v1/sources/conversations/{id}/messages` are the same
-two writes as the person's behind a bearer token, with owner and author `token:<name>` from the
+`POST /v1/sources/sessions/repoint` is a source renaming its own key for one of its conversations
+(see "Sources"). `POST /v1/sources/conversations` and
+`POST /v1/sources/conversations/{id}/messages` are the same two writes as the person's, behind a
+bearer token, with owner and author `token:<name>` from the
 token that presented it instead of `app` (see "Sources" and "Choices"). Content is trimmed,
 non-empty, at most 32 KiB (413 names the limit) and stored raw: the front end escapes at render
 time, so an `<img src=x onerror=alert(1)>` round-trips byte-identical. The message and the reply

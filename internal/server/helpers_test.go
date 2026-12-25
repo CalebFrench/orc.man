@@ -65,7 +65,12 @@ type testServer struct {
 	// of it (storePartial's shape, say) rather than a request through the mux.
 	Server *Server
 
-	Store    *store.Store
+	Store *store.Store
+
+	// Dir is the data directory the store and the token table live in, for the
+	// tests that read what is actually on disk — a re-point, which must not touch
+	// a log, can only be proved that way by reading the file.
+	Dir      string
 	Tokens   *authz.Tokens
 	Warns    *warnings
 	Logs     *warnings
@@ -119,7 +124,7 @@ func newServed(t *testing.T, tune func(*model.Config)) *testServer {
 	// before the mux cleans it. Nothing a /v1 test sends has a dot segment, so
 	// this only ever stands between a static test and a served surprise.
 	return &testServer{
-		t: t, Server: srv, Store: st, Tokens: tokens, Warns: w, Logs: logs, Upstream: fake, Model: mc,
+		t: t, Server: srv, Store: st, Dir: dir, Tokens: tokens, Warns: w, Logs: logs, Upstream: fake, Model: mc,
 		handler: RejectDotSegments(mux),
 	}
 }
