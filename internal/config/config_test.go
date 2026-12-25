@@ -591,3 +591,68 @@ func TestDeliveryWindowHasAKeyAndADefault(t *testing.T) {
 			got.Delivery.Window, DefaultDeliveryWindow)
 	}
 }
+
+// auth.password in any shape — a value, an empty string, a bare key with
+// nothing after it — is refused, not ignored: a config that carries a clear
+// password has to be edited before the server starts, and a loader that said
+// nothing about the key would leave one sitting in a file its owner believes
+// is hashed. The refusal names all three keys and the tool, so the edit needed
+// is in the message.
+func TestAuthPasswordKeyIsRefusedInAnyShape(t *testing.T) {
+	clearEnv(t)
+
+	tests := map[string]string{
+		"a value":        "auth:\n  password: hunter2\n",
+		"an empty value": "auth:\n  password: \"\"\n",
+		"a bare key":     "auth:\n  password:\n",
+		"beside the hash": "auth:\n  password_hash: $2b$12$" +
+			"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqr\n  password: hunter2\n",
+	}
+	for name, body := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, body))
+			if err == nil {
+				t.Fatalf("Load of %q succeeded; auth.password must never load", body)
+			}
+			msg := err.Error()
+			for _, want := range []string{"auth.password", "auth.password_hash", "auth.password_hash_file", "orc.man passwd"} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("error %q does not name %q", msg, want)
+				}
+			}
+		})
+	}
+}
+
+// The two keys the login does take, and the proxy flag beside them: the hash
+// lands in the struct whether written inline or named by file — the file is
+// serve's to read, Load only carries the name — and trust_proxy_headers is
+// false until a file says true.
+func TestAuthHashKeysAndTrustProxyHeaders(t *testing.T) {
+	if d := Default(); d.Auth.PasswordHash != "" || d.Auth.PasswordHashFile != "" ||
+		d.Server.TrustProxyHeaders {
+		t.Errorf("the defaults carry a login: %+v", d.Auth)
+	}
+
+	clearEnv(t)
+	got, err := Load(writeConfig(t, "auth:\n  password_hash: $2b$12$xyz\n"))
+	if err != nil {
+		t.Fatalf("Load auth.password_hash: %v", err)
+	}
+	if got.Auth.PasswordHash != "$2b$12$xyz" {
+		t.Errorf("auth.password_hash = %q", got.Auth.PasswordHash)
+	}
+
+	clearEnv(t)
+	got, err = Load(writeConfig(t, "auth:\n  password_hash_file: /etc/orc.man/passwd.hash\n"+
+		"server:\n  trust_proxy_headers: true\n"))
+	if err != nil {
+		t.Fatalf("Load auth.password_hash_file: %v", err)
+	}
+	if got.Auth.PasswordHashFile != "/etc/orc.man/passwd.hash" {
+		t.Errorf("auth.password_hash_file = %q", got.Auth.PasswordHashFile)
+	}
+	if !got.Server.TrustProxyHeaders {
+		t.Error("server.trust_proxy_headers: true did not land")
+	}
+}

@@ -14,9 +14,10 @@
 //   GET /v1/conversations/{id} returned, plus while one turn is in flight the
 //   message typed into it and the reply arriving over it; a reload re-reads
 //   everything and the page asks for nothing else. The page uses the plain /v1
-//   endpoints, not /v1/sources/...: those carry no secret, which is sound while
-//   the default listen address is loopback and is single-user-login-e5a40d7f's
-//   to revisit when it is not.
+//   endpoints, not /v1/sources/...: the page holds no secret. Identity is the
+//   orcman_session cookie a login set, and every state-changing call below
+//   carries X-Requested-With: fetch — what a page on another origin cannot
+//   forge, cookie sent or not (single-user-login-e5a40d7f).
 // - Every piece of message text reaches the DOM through textContent, inside
 //   renderEntry and nowhere else. The API stores raw text on purpose — an
 //   "<img src=x onerror=alert(1)>" is held exactly as typed — so the renderer
@@ -488,10 +489,19 @@ function renderConversations() {
 // server's own words — error, and for a failed model call detail — because
 // those are what a person has to read; the status rides along for the one
 // case a caller branches on: a stored id whose conversation is gone.
+//
+// Every call carries X-Requested-With: fetch. The server demands it on its
+// state-changing endpoints: no HTML form can set that header, so a cross-site
+// page cannot answer an offer with the session this browser holds — the guard
+// is the pair the server's SameSite=Strict cookie cannot be alone, because a
+// guard that fails closed beats a promise a browser made. It rides GETs too,
+// where it costs nothing and keeps the rule one line.
 async function api(method, path, body) {
   const res = await fetch(path, {
     method,
-    headers: body === undefined ? {} : {"Content-Type": "application/json"},
+    headers: body === undefined
+      ? {"X-Requested-With": "fetch"}
+      : {"Content-Type": "application/json", "X-Requested-With": "fetch"},
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   let payload = null;
@@ -739,7 +749,7 @@ async function send() {
   try {
     res = await fetch("/v1/conversations/" + encodeURIComponent(conversation) + "/messages", {
       method: "POST",
-      headers: {"Content-Type": "application/json"},
+      headers: {"Content-Type": "application/json", "X-Requested-With": "fetch"},
       body: JSON.stringify({content: text, stream: true}),
     });
     if (!res.ok) throw await refusalOf(res);

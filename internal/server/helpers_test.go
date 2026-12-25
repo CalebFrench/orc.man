@@ -293,6 +293,15 @@ func (ts *testServer) request(method, path string, body any) *httptest.ResponseR
 	}
 
 	req := httptest.NewRequest(method, path, r)
+	// The state-changing half of the person's surface demands X-Requested-With:
+	// fetch (single-user-login-e5a40d7f), so the helper that walks the surface
+	// the page walks sends it — the way web/app.js does. The tests of the header
+	// itself build their request by hand rather than reaching this helper and
+	// subtracting the header, so "the guard refuses an ordinary request" stays
+	// the shape every other test means when it calls request().
+	if method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set("X-Requested-With", "fetch")
+	}
 	rec := httptest.NewRecorder()
 	ts.handler.ServeHTTP(rec, req)
 	return rec

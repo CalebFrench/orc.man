@@ -729,6 +729,7 @@ func TestACallerWhoHangsUpStopsTheModelCall(t *testing.T) {
 	go func() {
 		req := httptest.NewRequest(http.MethodPost, "/v1/conversations/"+conv.ID+"/messages",
 			strings.NewReader(`{"content":"hello"}`))
+		req.Header.Set("X-Requested-With", "fetch") // the page's header; this request is the page
 		req = req.WithContext(ctx)
 		rec := httptest.NewRecorder()
 		ts.handler.ServeHTTP(rec, req)

@@ -5,10 +5,13 @@ package server
 // hands over in Server.Web. They ride the same binary and the same mux as the
 // /v1 API, so there is one thing to start and nothing to deploy beside it;
 // every fact on the screen still comes from the endpoints this package
-// answers, over the plain /v1 surface the page can hold no secret on. That is
-// sound while the default listen address is loopback (config-and-data-dir-
-// 992652e) and is single-user-login-e5a40d7f's to front with an identity when
-// it stops being.
+// answers. The page holds no secret: the person's identity rides the
+// orcman_session cookie the login handler sets (see login.go), and a
+// state-changing call answers only with the X-Requested-With header app.js
+// adds — which is what a page an attacker sits on cannot forge cross-site,
+// cookie sent or not. With a login configured the whole site sits behind the
+// session check and an unauthenticated visitor is sent to /login, whose form
+// is served from this same embed.
 //
 // The static handler can serve nothing but the embed. One fs.Sub roots it on
 // the site directory, and a filesystem read is already a lookup inside a
@@ -63,13 +66,7 @@ const ManifestContentType = "application/manifest+json"
 // reach is a file the build embedded, and every other request is a miss it
 // answers 404.
 func (s *Server) handleSite() http.Handler {
-	site, err := fs.Sub(s.Web, SiteDir)
-	if err != nil {
-		// fs.Sub refuses a name io/fs will not accept as a directory, and
-		// SiteDir is a constant that is one: reaching this is an edit to this
-		// file, not a request, and there is no serving to do without a root.
-		panic("server: static site directory " + SiteDir + ": " + err.Error())
-	}
+	site := s.siteFS()
 	files := http.FileServer(http.FS(site))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/"+ManifestName {
@@ -93,6 +90,21 @@ func (s *Server) handleSite() http.Handler {
 			s.warnf("write the manifest: %v", err)
 		}
 	})
+}
+
+// siteFS roots the embed on SiteDir. One rooting, shared by the file server
+// here and by the handlers that answer a name by hand (the manifest above,
+// the login form in login.go): the longest path any of them can reach is a
+// file the build embedded.
+func (s *Server) siteFS() fs.FS {
+	site, err := fs.Sub(s.Web, SiteDir)
+	if err != nil {
+		// fs.Sub refuses a name io/fs will not accept as a directory, and
+		// SiteDir is a constant that is one: reaching this is an edit to this
+		// file, not a request, and there is no serving to do without a root.
+		panic("server: static site directory " + SiteDir + ": " + err.Error())
+	}
+	return site
 }
 
 // RejectDotSegments answers 404 to any request whose path carries a "." or

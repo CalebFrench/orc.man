@@ -1,9 +1,10 @@
 // Answering an offer: POST /v1/conversations/{id}/answers.
 //
 // The person's side of the source protocol. It lives here rather than in
-// internal/sources because it is the person talking, not a source — no token, the
-// same unauthenticated surface as the rest of /v1/conversations/* until
-// single-user-login-e5a40d7f — and because the offer it answers may have been asked by
+// internal/sources because it is the person talking, not a source — no token;
+// like the rest of /v1/conversations/* it carries the orcman_session cookie a
+// login handed out, and demands `X-Requested-With: fetch` on its POST (see
+// login.go) — and because the offer it answers may have been asked by
 // either: the model's own ask_user tool puts offers on the same screen as a source's.
 //
 // What lands is a user entry whose answer_to is the offer's id, whose option_id is the

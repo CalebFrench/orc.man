@@ -9,9 +9,13 @@
 #   listen: the built-in default is loopback, and a listener on the container's loopback
 #     reaches nothing outside the container. 0.0.0.0 inside a container is not the same
 #     exposure it is on a host: it is reachable only from the networks the container is on,
-#     and only where those are published. It still carries the server's own warning -
-#     orc.man has no login yet (ticket single-user-login-e5a40d7f) - so publish it to
-#     loopback (-p 127.0.0.1:8090:8090) and put the reverse proxy in front of that.
+#     and only where those are published. It is outside loopback all the same, and a server
+#     others can reach does not start without a password: the mounted config must resolve
+#     auth.password_hash (or the file auth.password_hash_file names) to a bcrypt hash -
+#     `orc.man passwd` reads a password on stdin and prints one - or the server refuses to
+#     start, naming those keys. This file carries none and none belongs in an image, so the
+#     stock image config is a starting point, not a running server. Publish to loopback
+#     (-p 127.0.0.1:8090:8090) and put the reverse proxy in front of that.
 
 #   data_dir: /data is the volume. There is no ORCMAN_DATA_DIR, which is the only reason
 #     this file exists: with no config at all the built-in data_dir is ./data, relative to
@@ -24,6 +28,11 @@ server:
 
 # Left at their defaults, deliberately:
 #
+#   server.trust_proxy_headers is false, so Forwarded and X-Forwarded-Proto are not read at
+#     all: the cookie's Secure flag, /health's scheme and the login throttle follow the
+#     connection, not a header. A deployment behind a reverse proxy sets it true so those
+#     three believe the proxy - and trust on its own counts as reachable under the refusal
+#     above, whatever listen binds, because the proxy is what puts the app on the internet.
 #   router.base_url is http://127.0.0.1:8000, and inside a container 127.0.0.1 is the
 #     container itself. The deployment names wherever local-router actually lives, in the
 #     file it mounts and points ORCMAN_CONFIG at. Model calls are ticket
@@ -31,4 +40,6 @@ server:
 #   model.default is the built-in Qwen3.8-Flash-Next.
 #
 # No secrets here, and none belongs in an image: a file mounted over this path lands in a
-# container, not in a layer.
+# container, not in a layer. The password hash is not the password, but it is still the
+# mounted file's to carry - auth.password_hash, or the file auth.password_hash_file names -
+# not the image's.

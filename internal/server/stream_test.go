@@ -62,6 +62,8 @@ func streamPost(t *testing.T, ts *testServer, live *httptest.Server, id, content
 		cancel()
 		t.Fatalf("build the streamed post: %v", err)
 	}
+	// The page sends it on every call; this hand-built request is the page.
+	req.Header.Set("X-Requested-With", "fetch")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		cancel()
@@ -688,6 +690,7 @@ func hangUpAsItCompletes(t *testing.T, ts *testServer, id, content string) *http
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/conversations/"+id+"/messages",
 		strings.NewReader(`{"content":`+jsonString(content)+`,"stream":true}`))
+	req.Header.Set("X-Requested-With", "fetch") // this hand-built request is the page
 	req = req.WithContext(ctx)
 	rec := httptest.NewRecorder()
 	ts.handler.ServeHTTP(rec, req)

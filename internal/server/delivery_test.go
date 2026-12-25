@@ -406,9 +406,21 @@ func TestRedeliverWhileAnotherAttemptRuns(t *testing.T) {
 	ts.holdDelivery(convID, offerID, 20, "dial tcp: connection refused")
 
 	base := ts.live()
+	// The click this test replays is the page's, so it carries the page's
+	// X-Requested-With: single-user-login-e5a40d7f made redeliver one of the
+	// state-changing calls that answer only with that header.
+	redeliver := func() (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodPost, base.URL+"/v1/offers/"+offerID+"/redeliver", nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("X-Requested-With", "fetch")
+		return http.DefaultClient.Do(req)
+	}
+
 	first := make(chan int, 1)
 	go func() {
-		resp, err := http.Post(base.URL+"/v1/offers/"+offerID+"/redeliver", "", nil)
+		resp, err := redeliver()
 		if err != nil {
 			t.Errorf("first redeliver: %v", err)
 			first <- 0
@@ -419,7 +431,7 @@ func TestRedeliverWhileAnotherAttemptRuns(t *testing.T) {
 	}()
 	<-arrived // the first attempt is in flight with the source
 
-	second, err := http.Post(base.URL+"/v1/offers/"+offerID+"/redeliver", "", nil)
+	second, err := redeliver()
 	if err != nil {
 		t.Fatalf("second redeliver: %v", err)
 	}

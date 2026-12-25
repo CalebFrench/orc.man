@@ -37,8 +37,10 @@ const (
 
 // Built-in defaults: enough to run with no config file at all.
 const (
-	// DefaultListen is loopback because there is no login yet; see ticket
-	// single-user-login-e5a40d7f.
+	// DefaultListen is loopback because loopback is the only address a server
+	// with no password may answer on: a bare start is one user at their own
+	// machine, and anything reachable wants auth.password_hash — the refusal
+	// main.go applies before binding (single-user-login-e5a40d7f).
 	DefaultListen = "127.0.0.1:8090"
 	// DefaultDataDir is relative to the working directory and gitignored.
 	DefaultDataDir = "./data"
@@ -84,6 +86,7 @@ const DefaultCompactionMethod = "tool"
 // Config is everything the server is told, in the shape of the YAML file.
 type Config struct {
 	Server     Server     `yaml:"server"`
+	Auth       Auth       `yaml:"auth"`
 	Router     Router     `yaml:"router"`
 	Model      Model      `yaml:"model"`
 	Compaction Compaction `yaml:"compaction"`
@@ -94,6 +97,43 @@ type Config struct {
 type Server struct {
 	Listen  string `yaml:"listen"`
 	DataDir string `yaml:"data_dir"`
+
+	// TrustProxyHeaders decides whether Forwarded and X-Forwarded-Proto are
+	// read at all: with it false a client talking plain http cannot claim to
+	// have arrived over https and get a Secure cookie or a scheme reported as
+	// https. It is true for the deployment behind a reverse proxy, where the
+	// proxy is the only writer of those headers and the bind address is
+	// loopback — and a server whose proxy says so is a server the public
+	// internet reaches, which is why trust without a password is refused at
+	// start like a non-loopback listen is.
+	//
+	// The zero value is the default false, and a file cannot turn it back off
+	// after another source turned it on: the loader's standing rule is that an
+	// empty value leaves the default, and here the default and the off answer
+	// are the same value.
+	TrustProxyHeaders bool `yaml:"trust_proxy_headers"`
+}
+
+// Auth is the login: one user, and the password only ever as a hash.
+//
+// There is deliberately no key for the password itself. A file that carries
+// `auth.password` is refused at start, naming the two keys below, so putting
+// the clear text in the config is a refusal to read rather than a quiet
+// mistake — `orc.man passwd` reads a password and prints the bcrypt hash to
+// paste into password_hash.
+type Auth struct {
+	// PasswordHash is the bcrypt hash of the one user's password. Empty means
+	// no login: the server stays as open as it was before this existed, which
+	// is sound only while nothing beyond loopback can reach it — reach it out
+	// of loopback, or turn on server.trust_proxy_headers, and the start is
+	// refused until one of the two keys here has a value.
+	PasswordHash string `yaml:"password_hash"`
+
+	// PasswordHashFile names a file holding the same hash and nothing else,
+	// for a deployment that keeps secrets out of the config file itself. The
+	// file is read at start; one that cannot be read or holds no hash refuses
+	// the start, naming it.
+	PasswordHashFile string `yaml:"password_hash_file"`
 }
 
 // Router is the OpenAI-compatible endpoint model calls go through.
@@ -149,6 +189,7 @@ type Delivery struct {
 func Default() Config {
 	return Config{
 		Server: Server{Listen: DefaultListen, DataDir: DefaultDataDir},
+		Auth:   Auth{},
 		Router: Router{BaseURL: DefaultRouterBaseURL},
 		Model: Model{
 			Default:          DefaultModel,
@@ -223,6 +264,13 @@ func (c *Config) mergeFile(path string) error {
 		return fmt.Errorf("config %s: %w", path, err)
 	}
 
+	// Before any of the file is taken in: a clear password is refused however
+	// the rest of it reads, and before KnownFields would report the key as
+	// merely unknown. See clearPasswordKeyError.
+	if err := clearPasswordKeyError(path, body); err != nil {
+		return err
+	}
+
 	dec := yaml.NewDecoder(bytes.NewReader(body))
 	dec.KnownFields(true)
 	for doc := 1; ; doc++ {
@@ -239,6 +287,37 @@ func (c *Config) mergeFile(path string) error {
 				path, doc)
 		}
 		c.merge(f)
+	}
+}
+
+// clearPasswordKeyError refuses a file that carries an auth.password key: a
+// password in the clear is not a configuration this server knows how to keep,
+// and the person who typed it needs to hear that in the key names, with the
+// tool that turns the password into the accepted value. The scan reads the
+// document tree rather than a decoded struct because a key is refused for
+// being there at all — `password:` with no value after it is still someone
+// reaching for the key that must never work — and a decoded field would make
+// the null spelling mean "unset", like every other empty value here.
+//
+// A file that does not parse is not this check's to explain: the decode loop
+// below reports the damage in its own words, so a scan failure passes quietly
+// to it.
+func clearPasswordKeyError(path string, body []byte) error {
+	dec := yaml.NewDecoder(bytes.NewReader(body))
+	for {
+		var doc struct {
+			Auth struct {
+				Password yaml.Node `yaml:"password"`
+			} `yaml:"auth"`
+		}
+		if err := dec.Decode(&doc); err != nil {
+			return nil
+		}
+		if doc.Auth.Password.Kind != 0 {
+			return fmt.Errorf("config %s: auth.password is a password in the clear, which this server never reads; "+
+				"put its bcrypt hash in auth.password_hash, or in the file auth.password_hash_file names "+
+				"(`orc.man passwd` reads a password and prints the hash)", path)
+		}
 	}
 }
 
@@ -259,6 +338,15 @@ func (c *Config) merge(f Config) {
 	}
 	if f.Server.DataDir != "" {
 		c.Server.DataDir = f.Server.DataDir
+	}
+	if f.Server.TrustProxyHeaders {
+		c.Server.TrustProxyHeaders = true
+	}
+	if f.Auth.PasswordHash != "" {
+		c.Auth.PasswordHash = f.Auth.PasswordHash
+	}
+	if f.Auth.PasswordHashFile != "" {
+		c.Auth.PasswordHashFile = f.Auth.PasswordHashFile
 	}
 	if f.Router.BaseURL != "" {
 		c.Router.BaseURL = f.Router.BaseURL
