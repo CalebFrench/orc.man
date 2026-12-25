@@ -73,7 +73,7 @@ model:
 compaction:
   method: text
 delivery:
-  window: 30m
+  attempts: 3
 `)
 
 	got, err := Load(path)
@@ -90,7 +90,7 @@ delivery:
 			MaxContextTokens: 8000,
 		},
 		Compaction: Compaction{Method: "text"},
-		Delivery:   Delivery{Window: Duration(30 * time.Minute)},
+		Delivery:   Delivery{Attempts: AttemptsOf(3)},
 	}
 	if got != want {
 		t.Errorf("Load gave %+v, want %+v", got, want)
@@ -143,6 +143,10 @@ func TestUnknownKeyIsAnErrorNamingTheKey(t *testing.T) {
 		"model":      {"model:\n  defualt: Qwen3.8-Flash-Next\n", "defualt"},
 		"router":     {"router:\n  baseurl: http://localhost:8000\n", "baseurl"},
 		"newer keys": {"server:\n  listen: 127.0.0.1:9000\nfeature_flags:\n  push: true\n", "feature_flags"},
+		// The retry window this config used to have is gone rather than repurposed, so
+		// a file that still sets it meets the fate of every other key nobody knows:
+		// named, and the server does not start on a setting it is not reading.
+		"the window that is gone": {"delivery:\n  window: 15m\n", "window"},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -385,9 +389,13 @@ func TestTheDefaultsAreWhatTheApplicationStartsWith(t *testing.T) {
 		// A conversation that outgrows its window is carried on, and by default the
 		// handoff is asked for as one forced tool call rather than as prose.
 		{"compaction.method", got.Compaction.Method, DefaultCompactionMethod},
-		// An answered offer keeps trying its way back to the source for a quarter
-		// of an hour's ladder before the delivery holds for a manual retry.
-		{"delivery.window", got.Delivery.Window.Std(), DefaultDeliveryWindow.Std()},
+		// An answered offer gets six retries after its immediate first attempt — the
+		// ladder of 15s, 30s, 60s, 120s, 240s and 480s — and then holds for a manual
+		// retry.
+		{"delivery.attempts", got.Delivery.Attempts.Retries(), DefaultDeliveryAttempts},
+		// And the count is spelled as a count: a default that loaded as "unset" would
+		// be a wiring guessing at it later.
+		{"delivery.attempts named", got.Delivery.Attempts.Written(), true},
 		// The key is the one value that is a secret, so the default is that
 		// there is none: no header, no credential in a file nobody wrote.
 		{"router.api_key", got.Router.APIKey, ""},
@@ -558,37 +566,104 @@ func TestCompactionMethodHasAKeyAndADefault(t *testing.T) {
 	}
 }
 
-// delivery.window is spelled the same way the compaction default is: a key, a
-// default written in this package, and the package that acts on the value holding
-// its own copy of the same number — internal/delivery is the one that runs the
-// ladder, and this test is what keeps "about fifteen minutes" meaning one thing
-// in both. A file can lengthen the window or shorten it; an empty value leaves
-// the default standing, like every other key.
-func TestDeliveryWindowHasAKeyAndADefault(t *testing.T) {
-	if Default().Delivery.Window.Std() != delivery.DefaultWindow {
-		t.Errorf("delivery.window default = %v, want the notifier's own %v",
-			Default().Delivery.Window.Std(), delivery.DefaultWindow)
+// delivery.attempts is spelled the way the compaction default is: a key, a default
+// written in this package, and the package that acts on the value holding its own copy
+// of the same number — internal/delivery runs the ladder, and this test is what keeps
+// "six retries" meaning seven attempts in both. A file can shorten the ladder or lengthen
+// it, and one empty value leaves the default standing like every other key's.
+//
+// What it does not do is treat a written 0 as an empty value, because here 0 is a thing
+// to say: one immediate attempt and then held. See Attempts for the arithmetic that
+// keeps that promise without a pointer.
+func TestDeliveryAttemptsHasAKeyAndADefault(t *testing.T) {
+	if Default().Delivery.Attempts.Retries() != delivery.DefaultAttempts {
+		t.Errorf("delivery.attempts default = %d, want the notifier's own %d",
+			Default().Delivery.Attempts.Retries(), delivery.DefaultAttempts)
+	}
+	if got := Default().Delivery.Attempts; !got.Written() {
+		t.Errorf("delivery.attempts default = %q, want the default count itself rather than a wiring guessing it later", got)
 	}
 
 	clearEnv(t)
-	got, err := Load(writeConfig(t, "delivery:\n  window: 1h\n"))
+	got, err := Load(writeConfig(t, "delivery:\n  attempts: 2\n"))
 	if err != nil {
-		t.Fatalf("Load delivery.window: %v", err)
+		t.Fatalf("Load delivery.attempts: %v", err)
 	}
-	if got.Delivery.Window.Std() != time.Hour {
-		t.Errorf("delivery.window = %v, want 1h", got.Delivery.Window.Std())
+	if got.Delivery.Attempts.Retries() != 2 || !got.Delivery.Attempts.Written() {
+		t.Errorf("delivery.attempts = %q, want the two retries the file wrote", got.Delivery.Attempts)
 	}
 
-	// Zero, not the empty string: a Duration writes "unset" as 0 (duration.go),
-	// and a written-out empty string is a value no timeout parses.
+	// The empty value, which is what every other key of this loader calls no value:
+	// the built-in six stays.
 	clearEnv(t)
-	got, err = Load(writeConfig(t, "delivery:\n  window: 0\n"))
+	got, err = Load(writeConfig(t, "delivery:\n  attempts:\n"))
 	if err != nil {
-		t.Fatalf("Load delivery.window 0: %v", err)
+		t.Fatalf("Load an empty delivery.attempts: %v", err)
 	}
-	if got.Delivery.Window != DefaultDeliveryWindow {
-		t.Errorf("delivery.window = %v, want the built-in %v to stand: a zero duration is no duration",
-			got.Delivery.Window, DefaultDeliveryWindow)
+	if got.Delivery.Attempts.Retries() != DefaultDeliveryAttempts {
+		t.Errorf("delivery.attempts = %q, want the built-in %d to stand: an empty value is no value",
+			got.Delivery.Attempts, DefaultDeliveryAttempts)
+	}
+
+	// And the number zero is not that: it is the shortest ladder there is.
+	clearEnv(t)
+	got, err = Load(writeConfig(t, "delivery:\n  attempts: 0\n"))
+	if err != nil {
+		t.Fatalf("Load delivery.attempts 0: %v", err)
+	}
+	if got.Delivery.Attempts.Retries() != 0 || !got.Delivery.Attempts.Written() {
+		t.Errorf("delivery.attempts = %q, want 0 and written: no retries is a thing a file can ask for",
+			got.Delivery.Attempts)
+	}
+	if got.Delivery.Attempts.RetriesOrDefault() != 0 {
+		t.Errorf("RetriesOrDefault = %d, want the 0 the file wrote rather than the default",
+			got.Delivery.Attempts.RetriesOrDefault())
+	}
+
+	// A file whose entire content is that zero still counts as a file that said
+	// something — mergeFile refuses a document equal to the zero Config, and an int
+	// field would have made this one look empty (attempts.go).
+	clearEnv(t)
+	got, err = Load(writeConfig(t, "delivery:\n  attempts: 0\n---\ndelivery:\n  attempts: 1\n"))
+	if err == nil {
+		t.Errorf("a second document that sets attempts loaded as nothing: %v", got)
+	}
+
+	// A count that is not a count is named, key and value, the way a timeout that is
+	// not a timeout is: six retries and no retries are far enough apart that nobody
+	// should find out which one they wrote from a delivery that never happens.
+	for _, body := range []string{
+		"delivery:\n  attempts: -1\n",
+		"delivery:\n  attempts: soon\n",
+		"delivery:\n  attempts: 1.5\n",
+	} {
+		clearEnv(t)
+		_, err := Load(writeConfig(t, body))
+		if err == nil {
+			t.Fatalf("Load %q succeeded; want it refused", body)
+		}
+		if !strings.Contains(err.Error(), "delivery.attempts") {
+			t.Errorf("Load %q gave %q, want the message to name delivery.attempts", body, err)
+		}
+	}
+	// The negative names its value as well, since that is the part a person has to
+	// go and change.
+	clearEnv(t)
+	if _, err := Load(writeConfig(t, "delivery:\n  attempts: -3\n")); err == nil ||
+		!strings.Contains(err.Error(), "-3") {
+		t.Errorf("a negative count gave %v, want a message naming -3", err)
+	}
+
+	// How large a count the ladder will run is internal/delivery's bound and serve's
+	// refusal, not this package's opinion — the same division as compaction.method, so
+	// a big count loads here untouched and is refused where it is acted on.
+	clearEnv(t)
+	got, err = Load(writeConfig(t, "delivery:\n  attempts: 500\n"))
+	if err != nil {
+		t.Fatalf("Load a large delivery.attempts: %v", err)
+	}
+	if got.Delivery.Attempts.Retries() != 500 {
+		t.Errorf("delivery.attempts = %q, want 500 reported as written, for startup to refuse", got.Delivery.Attempts)
 	}
 }
 

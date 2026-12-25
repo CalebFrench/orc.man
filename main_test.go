@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"orc.man/internal/authz"
 	"orc.man/internal/compact"
 	"orc.man/internal/config"
+	"orc.man/internal/delivery"
 )
 
 // clearEnv leaves no source of configuration but the one a test names.
@@ -229,10 +231,10 @@ func TestConfigFromFlags(t *testing.T) {
 			// application was written with, which is the difference between a deployment that
 			// chose `text` and one that has never thought about it.
 			Compaction: config.Compaction{Method: config.DefaultCompactionMethod},
-			// And so delivery.window: the file that never mentions it gets the fifteen
-			// minutes the retry ladder is cut to, held after which a person can force
-			// another attempt.
-			Delivery: config.Delivery{Window: config.DefaultDeliveryWindow},
+			// And so delivery.attempts: the file that never mentions it gets the six
+			// retries the ladder is written with — seven attempts, the last of them at
+			// 945 seconds after the answer — held after which a person can force another.
+			Delivery: config.Delivery{Attempts: config.AttemptsOf(config.DefaultDeliveryAttempts)},
 		}
 		if got != want {
 			t.Errorf("config = %+v, want %+v", got, want)
@@ -910,6 +912,90 @@ func TestServeRefusesAnUnrecognisedCompactionMethod(t *testing.T) {
 			cfg.Router.BaseURL = fake.URL + "/v1"
 			cfg.Model.Default = startupModel
 			cfg.Compaction.Method = method
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- serve(ctx, cfg) }()
+
+			if body := awaitHealth(t, cfg.Server.Listen, done); !strings.Contains(body, "model="+startupModel) {
+				t.Errorf("/health said %q, wanting the server up on %s", body, startupModel)
+			}
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("serve: %v", err)
+			}
+		})
+	}
+}
+
+// delivery.attempts is refused the same way and for the same reason, and here the two
+// bounds are worth their own refusal: a negative count is not a ladder at all, and a
+// count past the ceiling is a schedule of days that doubling would otherwise have run
+// quietly, attempt by attempt, for weeks. What it does not refuse is 0, which is a
+// thing a file can ask for — the immediate try and then held — and MaxAttempts itself,
+// which is the ceiling rather than past it. As with the other keys, the data dir is not
+// made and no port is opened: this is a mistake in a file, not a router that is down.
+func TestServeRefusesAnAttemptCountItWillNotRun(t *testing.T) {
+	clearEnv(t)
+
+	for _, tc := range []struct {
+		name  string
+		count int
+		want  []string
+	}{
+		{
+			name:  "a count below the first retry",
+			count: -1,
+			want:  []string{"delivery.attempts", "-1"},
+		},
+		{
+			name:  "a count one past the ceiling",
+			count: delivery.MaxAttempts + 1,
+			want:  []string{"delivery.attempts", strconv.Itoa(delivery.MaxAttempts + 1)},
+		},
+		{
+			// The count the ticket names as the reason for a ceiling: doubling from 15s
+			// twenty-odd times is a ladder whose last wait is longer than a working week.
+			name:  "a count whose ladder would outlast the deployment",
+			count: 300,
+			want:  []string{"delivery.attempts", "300"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.Server.Listen = freeAddr(t)
+			cfg.Server.DataDir = filepath.Join(t.TempDir(), "data")
+			cfg.Delivery.Attempts = config.AttemptsOf(tc.count)
+
+			err := serve(context.Background(), cfg)
+			if err == nil {
+				t.Fatalf("serve started with delivery.attempts %d", tc.count)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %s", err, want)
+				}
+			}
+			if _, err := os.Stat(cfg.Server.DataDir); !os.IsNotExist(err) {
+				t.Errorf("a start that refused still made the data dir: %v", err)
+			}
+		})
+	}
+
+	// The bounds themselves start. 0 is the one that could have been lost by a wiring
+	// reading an unset count out of an int, and MaxAttempts is the last count the ladder
+	// will run, so refusing it would refuse the ceiling rather than what is past it.
+	for _, count := range []int{0, 1, delivery.DefaultAttempts, delivery.MaxAttempts} {
+		t.Run(fmt.Sprintf("it starts on %d", count), func(t *testing.T) {
+			fake := httptest.NewServer(modelListOnly(t))
+			defer fake.Close()
+
+			cfg := config.Default()
+			cfg.Server.Listen = freeAddr(t)
+			cfg.Server.DataDir = filepath.Join(t.TempDir(), "data")
+			cfg.Router.BaseURL = fake.URL + "/v1"
+			cfg.Model.Default = startupModel
+			cfg.Delivery.Attempts = config.AttemptsOf(count)
 
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)

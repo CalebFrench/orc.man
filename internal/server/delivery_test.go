@@ -256,7 +256,12 @@ func TestUnreachableDeliverToStillAnswersAndOnlyTheRecordKnows(t *testing.T) {
 
 	// And the same once the loop does try, and fail, and be seen failing: the
 	// failure is the record's and the operator's, never the conversation's.
-	ts.Deliver.Window = 2 * time.Second // a short ladder, held within the test
+	// The ladder set to its shortest: one immediate attempt, and the failure is the
+	// end of it. What this test is about is a delivery seen failing from the outside,
+	// which needs a held record rather than a wait — a real rung of the ladder would
+	// have cost fifteen seconds of the clock for the same assertion, and
+	// internal/delivery walks those rungs by the second.
+	ts.Deliver.Attempts = 0
 	ts.startDelivery()
 	deadline := time.Now().Add(20 * time.Second)
 	for {
@@ -267,7 +272,7 @@ func TestUnreachableDeliverToStillAnswersAndOnlyTheRecordKnows(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if state.Status != delivery.StatusHeld {
-		t.Fatalf("after a short window the record = %+v, want held", state)
+		t.Fatalf("after the ladder ran out the record = %+v, want held", state)
 	}
 	if state.LastError == "" {
 		t.Errorf("held with no last_error")
@@ -319,15 +324,19 @@ func TestRedeliverEndpoint(t *testing.T) {
 	}
 
 	// Held, and the source is back: 200, delivered, attempted, and the source
-	// saw the answer with the offer id as its idempotency key.
-	ts.holdDelivery(convID, offerID, 20, "dial tcp: connection refused")
+	// saw the answer with the offer id as its idempotency key. The count it is held
+	// at is the ladder's end, so a forced attempt is one past the ladder rather than a
+	// resumption of it.
+	ts.holdDelivery(convID, offerID, delivery.DefaultAttempts+1, "dial tcp: connection refused")
 	rec = ts.request(http.MethodPost, "/v1/offers/"+offerID+"/redeliver", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("redeliver a held delivery = %d %s, want 200", rec.Code, rec.Body)
 	}
 	mustDecode(t, rec, &out)
-	if !out.Attempted || out.Status != delivery.StatusDelivered || out.Attempts != 21 || out.ConversationID != convID {
-		t.Errorf("forced held: outcome = %+v, want delivered as attempt 21 in %s", out, convID)
+	if !out.Attempted || out.Status != delivery.StatusDelivered ||
+		out.Attempts != delivery.DefaultAttempts+2 || out.ConversationID != convID {
+		t.Errorf("forced held: outcome = %+v, want delivered as attempt %d in %s",
+			out, delivery.DefaultAttempts+2, convID)
 	}
 	mu.Lock()
 	n = hits
@@ -355,7 +364,7 @@ func TestRedeliverEndpoint(t *testing.T) {
 	// Held again, and the source is still down: 200 with the outcome reported —
 	// still held, one more counted attempt, the reason fresh — and no warning
 	// swallowed: the failed forced attempt is on the server's log.
-	ts.holdDelivery(convID, offerID, 21, "dial tcp: connection refused")
+	ts.holdDelivery(convID, offerID, delivery.DefaultAttempts+2, "dial tcp: connection refused")
 	broken := newLiveSource(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 	})
@@ -363,7 +372,7 @@ func TestRedeliverEndpoint(t *testing.T) {
 	offerB := reply.OfferID
 	convB := reply.ConversationID
 	ts.mustAnswer(convB, offerB, "merge")
-	ts.holdDelivery(convB, offerB, 20, "gateway refused")
+	ts.holdDelivery(convB, offerB, delivery.DefaultAttempts+1, "gateway refused")
 	ts.Warns.reset()
 
 	rec = ts.request(http.MethodPost, "/v1/offers/"+offerB+"/redeliver", nil)
@@ -371,8 +380,10 @@ func TestRedeliverEndpoint(t *testing.T) {
 		t.Fatalf("forced attempt that fails = %d %s, want 200 with the outcome", rec.Code, rec.Body)
 	}
 	mustDecode(t, rec, &out)
-	if !out.Attempted || out.Status != delivery.StatusHeld || out.Attempts != 21 || out.LastError == "" {
-		t.Errorf("failed forced attempt: %+v, want held as attempt 21 with a reason", out)
+	if !out.Attempted || out.Status != delivery.StatusHeld ||
+		out.Attempts != delivery.DefaultAttempts+2 || out.LastError == "" {
+		t.Errorf("failed forced attempt: %+v, want held as attempt %d with a reason",
+			out, delivery.DefaultAttempts+2)
 	}
 	if !strings.Contains(ts.Warns.joined(), "redelivery of offer "+offerB) {
 		t.Errorf("the failed forced attempt left no log line: %q", ts.Warns.joined())
@@ -403,7 +414,7 @@ func TestRedeliverWhileAnotherAttemptRuns(t *testing.T) {
 	offerID := reply.OfferID
 	convID := reply.ConversationID
 	ts.mustAnswer(convID, offerID, "merge")
-	ts.holdDelivery(convID, offerID, 20, "dial tcp: connection refused")
+	ts.holdDelivery(convID, offerID, delivery.DefaultAttempts+1, "dial tcp: connection refused")
 
 	base := ts.live()
 	// The click this test replays is the page's, so it carries the page's

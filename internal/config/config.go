@@ -58,14 +58,16 @@ const (
 	DefaultTimeout = Duration(60 * time.Second)
 )
 
-// DefaultDeliveryWindow is delivery.window: how long an answer keeps trying its
-// way back to the source before the delivery rests in `held`. The ladder's own
-// shape — 1s, 2s, 4s, 8s, 16s, then 60s — is not a config value; the window is
-// the knob. The number mirrors delivery.DefaultWindow on purpose and a test keeps
-// the two from drifting (config_test.go), the way the compaction default is kept
-// against compact's own list: this package names defaults and does not reach into
-// the packages that act on them.
-const DefaultDeliveryWindow = Duration(15 * time.Minute)
+// DefaultDeliveryAttempts is delivery.attempts: how many times an answered offer is
+// retried back at its source after the immediate first attempt, so the default of 6
+// is internal/delivery's seven-attempt ladder and 0 is one try and then `held`. The
+// ladder's own shape — 15s, doubling, no wait over ten minutes — is not a config
+// value; the count is the knob, and it is the knob a person reaches for when they want
+// a failure to stop being chased sooner. The number mirrors delivery.DefaultAttempts on
+// purpose and a test keeps the two from drifting (config_test.go), the way the
+// compaction default is kept against compact's own list: this package names defaults
+// and does not reach into the packages that act on them.
+const DefaultDeliveryAttempts = 6
 
 // DefaultMaxContextTokens is 0, which says there is no working window: a
 // conversation gets the whole context the router reports for its model until
@@ -174,14 +176,20 @@ type Compaction struct {
 	Method string `yaml:"method"`
 }
 
-// Delivery is how long an answered offer's answer keeps being retried back at the
-// source's deliver_to. The retry loop itself is internal/delivery; this is the one
-// number a deployment might want to change.
+// Delivery is how an answered offer's answer is retried back at the source's
+// deliver_to. The retry loop and the shape of its ladder are internal/delivery's; the
+// one thing a deployment gets to say is how many tries an answer gets.
 type Delivery struct {
-	// Window is the total retry window: the ladder runs until the wait scheduled
-	// for the next attempt reaches it, and then the delivery holds for a manual
-	// retry. 0 leaves the default standing, the way every other key does.
-	Window Duration `yaml:"window"`
+	// Attempts is the count of retries after the immediate first attempt: 6 is the
+	// ladder of 15s, 30s, 60s, 120s, 240s and 480s waits, and 0 is one immediate try
+	// and then `held`. A count outside what the ladder will run — negative, or past
+	// internal/delivery's MaxAttempts, where doubling has the loop poking an endpoint
+	// that refused every attempt for hours on end — is refused at startup
+	// naming this key and the value it was given (delivery.CheckAttempts, called by
+	// serve), the way a compaction.method nobody wrote is, rather than running a
+	// shorter ladder than the file asked for. See the type for why a written 0 means
+	// 0 here and nowhere else in this loader.
+	Attempts Attempts `yaml:"attempts"`
 }
 
 // Default is the built-in configuration: what Load returns when no source
@@ -197,7 +205,7 @@ func Default() Config {
 			MaxContextTokens: DefaultMaxContextTokens,
 		},
 		Compaction: Compaction{Method: DefaultCompactionMethod},
-		Delivery:   Delivery{Window: DefaultDeliveryWindow},
+		Delivery:   Delivery{Attempts: AttemptsOf(DefaultDeliveryAttempts)},
 	}
 }
 
@@ -369,7 +377,9 @@ func (c *Config) merge(f Config) {
 	if f.Compaction.Method != "" {
 		c.Compaction.Method = f.Compaction.Method
 	}
-	if f.Delivery.Window != 0 {
-		c.Delivery.Window = f.Delivery.Window
+	// The one key whose written zero is a value rather than an empty value, so the
+	// test here is whether the document named it and not whether it came out nonzero.
+	if f.Delivery.Attempts.Written() {
+		c.Delivery.Attempts = f.Delivery.Attempts
 	}
 }

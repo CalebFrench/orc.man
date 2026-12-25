@@ -327,6 +327,16 @@ func serve(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 
+	// And so is delivery.attempts, which is now the whole of how long a delivery is
+	// retried: a count outside its bounds is a mistake in a file, and either one —
+	// negative, or past the ceiling the doubling needs a ceiling for — is refused
+	// naming the key and the value rather than run as a shorter ladder than the one
+	// that was written. Same place, same reason as the two above: before the data dir
+	// is opened and before the router is asked anything.
+	if err := delivery.CheckAttempts(cfg.Delivery.Attempts.RetriesOrDefault()); err != nil {
+		return err
+	}
+
 	// And if the router is there to be asked, it is asked whether it carries the
 	// default model with a context length on its entry. A router that does not
 	// answer at boot is not a mistake in a file — it may be restarting after this
@@ -619,7 +629,7 @@ func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.T
 	mux := http.NewServeMux()
 	st := store.New(dataDir)
 	notifier := delivery.New(st)
-	notifier.Window = cfg.Delivery.Window.Std()
+	notifier.Attempts = cfg.Delivery.Attempts.RetriesOrDefault()
 	srv := server.New(st, mc)
 	srv.Tokens = tokens
 	srv.Web = webFS
