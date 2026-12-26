@@ -41,7 +41,11 @@ checks:
 agent:
   logDir: ./logs
 
+# The mailbox lives beside this repository rather than inside it, in the tickets-orc.man repo under
+# orc.dev: the queue is the record of the work, not part of the work, and a clone of the code should
+# not have to carry finished tickets with it. Paths are measured against this project's own directory
+# — what -C and the server both use — so they read the same wherever the root is checked out.
 mailbox:
-  blocked: ./tickets/blocked
-  active: ./tickets/active
-  complete: ./tickets/complete
+  blocked: ../tickets/orc.man/blocked
+  active: ../tickets/orc.man/active
+  complete: ../tickets/orc.man/complete
