@@ -82,6 +82,7 @@ import (
 	"sync"
 	"time"
 
+	"orc.man/internal/timers"
 	"orc.man/internal/transcript"
 )
 
@@ -1298,6 +1299,7 @@ func AskUserTool() Tool { return askUserTool }
 // moment its result is back — so they live here, beside the declarations.
 const (
 	SetTimer    = "set_timer"
+	SetReminder = "set_reminder"
 	CancelTimer = "cancel_timer"
 	ListTimers  = "list_timers"
 
@@ -1307,9 +1309,25 @@ const (
 	// checks; TestTheToolSecondBoundIsTheSchedulersBound reads both and keeps
 	// them equal.
 	MaxTimerSeconds = 24 * 60 * 60
+
+	// MaxReminderHorizonDays is the farthest out a reminder may be set — 365
+	// days, in the unit a date is counted in. The tool description states it,
+	// the scheduler refuses past it (internal/timers' MaxReminderHorizon is
+	// the same bound as a duration; TestTheReminderBoundsAreTheSchedulersBounds
+	// reads both), and a request beyond it is refused, not truncated.
+	MaxReminderHorizonDays = 365
+
+	// ReminderGraceMinutes is how far in the past a resolved reminder instant
+	// may sit and still be accepted as "the next occurrence": the system
+	// prompt's clock moves by the whole minute, so a reminder meant for right
+	// now can arrive a minute or two late through nobody's error. Past it the
+	// refusal sends the model back to ask. internal/timers' ReminderPastGrace
+	// is the same bound the door compares, and the test beside this file keeps
+	// the two and the description stating it.
+	ReminderGraceMinutes = 5
 )
 
-// setTimerTool and its two siblings are the timer half of the contract,
+// setTimerTool and its siblings are the schedule half of the contract,
 // built once and byte-identical on every call, like ask_user.
 //
 // The descriptions carry the bounds in the unit the argument speaks, because
@@ -1341,17 +1359,59 @@ var (
 		},
 	}
 
+	setReminderTool = Tool{
+		Type: "function",
+		Function: ToolFunction{
+			Name: SetReminder,
+			Description: "Set a reminder for a named local date and time — a deadline the person " +
+				"gave, not a duration: \"remind me on the 27th at 09:00 to file the expense report\" " +
+				"is at 2026-11-27T09:00 with label \"file the expense report\". Send the wall-clock " +
+				"time the person said (shape 2026-11-27T09:00, seconds optional) with no UTC offset: " +
+				"the server resolves the instant, and one smuggled in through an offset is refused. " +
+				"Leave out zone to read the time in the person's device timezone — the zone their own " +
+				"browser reports with their messages, and the right default; pass zone (an IANA name " +
+				"like Asia/Tokyo) only when the conversation makes another place right, as \"my flight " +
+				"lands in Tokyo, remind me 9am there\" does, and say out loud which zone you read the " +
+				"time in. The result names the resolved absolute UTC deadline, the zone it was " +
+				"interpreted in, and that zone's source — the person's device, your override, or UTC " +
+				"because no device zone was ever recorded, in which case confirm the time with the " +
+				"person. Repeat the deadline and the zone back to them. A time already past is refused " +
+				"naming the instant (only " + strconv.Itoa(ReminderGraceMinutes) + " minutes of lateness " +
+				"still rings as the next occurrence), and so is anything more than " +
+				strconv.Itoa(MaxReminderHorizonDays) + " days out — refused, never truncated. When the " +
+				"date or the time is uncertain — a bare weekday, a bare hour, a zone you are not sure " +
+				"of — ask the person before setting.",
+			Parameters: Schema{
+				Type:        "object",
+				Description: "the local date and time to ring at, optionally the zone to read it in, and what to call it",
+				Properties: map[string]Schema{
+					"at": {
+						Type:        "string",
+						Description: `the local date and time the person named, e.g. "2026-11-27T09:00" or "2026-11-27T09:00:30"; never an instant — no Z, no UTC offset`,
+					},
+					"zone": {
+						Type:        "string",
+						Description: `the IANA timezone to read at in, e.g. "Asia/Tokyo": an override, for when the conversation says a different place than the person's device; leave it out to use the device zone recorded from their messages`,
+					},
+					"label": {Type: "string", Description: `a short name for what is being remembered, e.g. "file the expense report"; it appears in the fired line and in the notification`},
+				},
+				Required: []string{"at", "label"},
+			},
+		},
+	}
+
 	cancelTimerTool = Tool{
 		Type: "function",
 		Function: ToolFunction{
 			Name: CancelTimer,
-			Description: "Cancel a pending timer by the id set_timer returned. An id that has already " +
-				"fired, or was never set, is refused by name — check list_timers when in doubt.",
+			Description: "Cancel a pending timer or reminder by the id set_timer or set_reminder " +
+				"returned. An id that has already fired, or was never set, is refused by name — " +
+				"check list_timers when in doubt.",
 			Parameters: Schema{
 				Type:        "object",
-				Description: "which timer to stop",
+				Description: "which timer or reminder to stop",
 				Properties: map[string]Schema{
-					"timer_id": {Type: "string", Description: "the id set_timer returned"},
+					"timer_id": {Type: "string", Description: "the id set_timer or set_reminder returned"},
 				},
 				Required: []string{"timer_id"},
 			},
@@ -1362,8 +1422,9 @@ var (
 		Type: "function",
 		Function: ToolFunction{
 			Name: ListTimers,
-			Description: "List this conversation's pending timers: id, label, and absolute UTC " +
-				"deadline, soonest first. Fired and cancelled timers are not on the list.",
+			Description: "List this conversation's pending timers and reminders: id, kind " +
+				"(timer or reminder), label, absolute UTC deadline, and for a reminder the zone " +
+				"it was set in, soonest first. Fired and cancelled entries are not on the list.",
 			Parameters: Schema{
 				Type:        "object",
 				Description: "no arguments",
@@ -1373,20 +1434,52 @@ var (
 )
 
 // TurnTools is the tools array of every ordinary model request: the offer
-// tool first, then the three timer tools, in this order on every call so the
+// tool first, then the schedule tools — set_timer, set_reminder,
+// cancel_timer and list_timers — in this order on every call so the
 // serialized array stays the byte-identical stable prefix a prompt cache
 // wants. Compaction's own request is built by its caller through Chat and
 // never asks for these: its tool method declares one function, compact, and
 // forces that call; its text method declares no tools at all. Adding the
-// three timer tools changed neither.
+// timer tools changed neither.
 func TurnTools() []Tool {
-	return []Tool{askUserTool, setTimerTool, cancelTimerTool, listTimersTool}
+	return []Tool{askUserTool, setTimerTool, setReminderTool, cancelTimerTool, listTimersTool}
 }
 
-// IsTimerTool reports whether a tool call names one of the three timer
-// tools. The server dispatches on this rather than re-spelling the names.
+// IsTimerTool reports whether a tool call names one of the server-run
+// schedule tools — the two that arm something and the two that speak about
+// what is armed. The server dispatches on this rather than re-spelling the
+// names; reminders belong to this family exactly because cancel_timer and
+// list_timers cover them without a second pair of tools.
 func IsTimerTool(name string) bool {
-	return name == SetTimer || name == CancelTimer || name == ListTimers
+	return name == SetTimer || name == SetReminder || name == CancelTimer || name == ListTimers
+}
+
+// ParseSetReminder reads a set_reminder call into the wall-clock time, the
+// optional zone override and the label it asks for — fields, never an
+// instant: resolving (wall-clock, zone) is internal/timers' ResolveLocal
+// and the zone precedence is ResolveZone, so this package deliberately never
+// consults a *time.Location here. The argument must be the wall-clock shape
+// with no offset; a "Z" or a "+02:00" is refused rather than honoured,
+// because an instant smuggled in through an offset is the model's arithmetic
+// where the server's rule is supposed to be. A malformed call is refused
+// before anything reaches the store.
+func ParseSetReminder(call transcript.ToolCall) (wall time.Time, zone string, label string, err error) {
+	var a struct {
+		At    string `json:"at"`
+		Zone  string `json:"zone"`
+		Label string `json:"label"`
+	}
+	if err := json.Unmarshal([]byte(call.Function.Arguments), &a); err != nil {
+		return time.Time{}, "", "", fmt.Errorf("set_reminder: malformed arguments: %w", err)
+	}
+	wall, err = timers.ParseReminderWallClock(a.At)
+	if err != nil {
+		return time.Time{}, "", "", err
+	}
+	if a.Label == "" {
+		return time.Time{}, "", "", fmt.Errorf("set_reminder: a reminder needs a label to ring with")
+	}
+	return wall, strings.TrimSpace(a.Zone), a.Label, nil
 }
 
 // ParseSetTimer reads a set_timer call into the duration and label it asks

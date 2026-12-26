@@ -1,8 +1,9 @@
-// Timer tools in a turn: set_timer, cancel_timer and list_timers are calls
-// the model makes at the server, not offers to the person, so the turn that
-// makes one has to get its answers back to the model before it can end. This
-// file is that round — the loop, the three executors, and the tool results
-// they hand back — and the one store rule it leans on:
+// Timer tools in a turn: set_timer, set_reminder, cancel_timer and
+// list_timers are calls the model makes at the server, not offers to the
+// person, so the turn that makes one has to get its answers back to the
+// model before it can end. This file is that round — the loop, the four
+// executors, and the tool results they hand back — and the one store rule it
+// leans on:
 //
 // A timer tool exchange never lands in the log. The log records the turn as
 // it ended — the person's message and the assistant's final words — because
@@ -47,6 +48,7 @@ import (
 	"time"
 
 	"orc.man/internal/model"
+	"orc.man/internal/timers"
 	"orc.man/internal/transcript"
 )
 
@@ -78,7 +80,11 @@ const maxTimerToolRounds = 4
 // the caller's existing failure handling (upstream refusal, hung-up stream,
 // commit refusal) is already shaped for a model call failing, and a timer
 // round is exactly that.
-func (s *Server) resolveTimerCalls(ctx context.Context, conversation string,
+// deviceZone is the conversation's recorded browser zone, carried in from
+// the meta the turn already read: a set_reminder with no zone named in the
+// call resolves against it, and with nothing at all it falls back to UTC —
+// never to the server's own machine zone. Empty is "the browser never said".
+func (s *Server) resolveTimerCalls(ctx context.Context, conversation, deviceZone string,
 	messages []transcript.Message, reply *model.Reply,
 	again func(context.Context, []transcript.Message) (*model.Reply, error),
 ) (*model.Reply, error) {
@@ -132,7 +138,7 @@ func (s *Server) resolveTimerCalls(ctx context.Context, conversation string,
 		for _, call := range reply.ToolCalls {
 			roundMsgs = append(roundMsgs, transcript.Message{
 				Role:       "tool",
-				Content:    s.runTimerTool(conversation, call),
+				Content:    s.runTimerTool(conversation, deviceZone, call),
 				ToolCallID: call.ID,
 				Name:       call.Function.Name,
 			})
@@ -161,7 +167,7 @@ func (s *Server) resolveTimerCalls(ctx context.Context, conversation string,
 // refused set_timer is a turn that says "that duration is past the 24-hour
 // limit", and the endpoint never sees a failure it could act on better than
 // the assistant can.
-func (s *Server) runTimerTool(conversation string, call transcript.ToolCall) string {
+func (s *Server) runTimerTool(conversation, deviceZone string, call transcript.ToolCall) string {
 	switch call.Function.Name {
 	case model.SetTimer:
 		d, label, err := model.ParseSetTimer(call)
@@ -175,6 +181,57 @@ func (s *Server) runTimerTool(conversation string, call transcript.ToolCall) str
 		return fmt.Sprintf("timer set: id %s, label %q, rings at %s UTC. Tell the person both the id and the deadline.",
 			t.ID, t.Label, t.Deadline.UTC().Format(time.RFC3339))
 
+	case model.SetReminder:
+		// The whole precedence runs here and nowhere else: the zone named in
+		// the call, else the device zone on the conversation's meta, else UTC
+		// named as UTC — and the wall time resolves to one absolute instant,
+		// once, at this moment. Nothing later re-reads the zone to move the
+		// deadline; the stored zone says only how to show the instant it
+		// became (see internal/timers/reminder.go for the rules and the
+		// daylight-saving decisions this delegates to).
+		wall, zoneArg, label, err := model.ParseSetReminder(call)
+		if err != nil {
+			return err.Error()
+		}
+		loc, zoneName, src, err := timers.ResolveZone(zoneArg, deviceZone)
+		if err != nil {
+			return err.Error()
+		}
+		r := timers.ResolveLocal(loc, wall)
+		t, err := s.Timers.SetReminder(conversation, label, r.Instant, zoneName, src)
+		if err != nil {
+			return err.Error()
+		}
+		out := fmt.Sprintf("reminder set: id %s, label %q, rings at %s UTC — %s in %s (zone from %s).",
+			t.ID, t.Label, t.Deadline.UTC().Format(time.RFC3339),
+			t.Deadline.In(loc).Format("Mon 2006-01-02 15:04"), zoneName, zoneSourceSaid(src))
+		switch r.Edge {
+		case timers.EdgeAmbiguous:
+			// The person gets the bell when their clock reaches that time the
+			// first time; ringing early on a repeated hour costs less than
+			// ringing an hour late.
+			out += " That local time happens twice in that zone — the clock fell back over it — and this rings at the first occurrence."
+		case timers.EdgeNonexistent:
+			out += fmt.Sprintf(" That local time does not exist in that zone — the clock jumped past it — so it rings at %s local, just after the jump.",
+				t.Deadline.In(loc).Format("15:04"))
+		}
+		if src == timers.ZoneFromUTC {
+			// Two roads lead to the fallback and the sentence has to tell them
+			// apart: a conversation a browser never spoke to, and one whose
+			// recorded zone this server can no longer load — a tzdata fact moved
+			// under a stored preference, since only loadable zones are ever
+			// recorded. Saying "no device zone was recorded" about the second
+			// one would be untrue, and untrue in the one sentence whose whole
+			// job is to be checked.
+			if strings.TrimSpace(deviceZone) != "" {
+				out += fmt.Sprintf(" The device zone on record (%q) could not be read by this server and none was named, so the time was read as UTC: tell the person which zone you read it in and confirm the moment.", deviceZone)
+			} else {
+				out += " No device zone was recorded and none was named, so the time was read as UTC: tell the person which zone you read it in and confirm the moment."
+			}
+		}
+		out += " Tell the person the id and when it rings for them."
+		return out
+
 	case model.CancelTimer:
 		id, err := model.ParseCancelTimer(call)
 		if err != nil {
@@ -184,8 +241,8 @@ func (s *Server) runTimerTool(conversation string, call transcript.ToolCall) str
 		if err != nil {
 			return err.Error()
 		}
-		return fmt.Sprintf("timer %s cancelled: it had been set to ring at %s UTC with label %q.",
-			t.ID, t.Deadline.UTC().Format(time.RFC3339), t.Label)
+		return fmt.Sprintf("%s %s cancelled: it had been set to ring at %s UTC with label %q.",
+			kindWord(t.Kind), t.ID, t.Deadline.UTC().Format(time.RFC3339), t.Label)
 
 	case model.ListTimers:
 		if err := model.ParseListTimers(call); err != nil {
@@ -194,11 +251,20 @@ func (s *Server) runTimerTool(conversation string, call transcript.ToolCall) str
 		listed := s.Timers.List(conversation)
 		out := make([]listedTimer, 0, len(listed))
 		for _, t := range listed {
-			out = append(out, listedTimer{
+			row := listedTimer{
 				ID:          t.ID,
 				Label:       t.Label,
 				DeadlineUTC: t.Deadline.UTC().Format(time.RFC3339),
-			})
+				Kind:        kindWord(t.Kind),
+			}
+			if t.Kind == timers.KindReminder {
+				// The zone a reminder was read in, and who supplied it — the
+				// two facts that let the model say "your 9 pm Berlin" instead
+				// of quoting a UTC instant at a person who never mentioned UTC.
+				row.Zone = t.Zone
+				row.ZoneSource = string(t.ZoneSource)
+			}
+			out = append(out, row)
 		}
 		b, err := json.Marshal(struct {
 			Timers []listedTimer `json:"timers"`
@@ -216,13 +282,51 @@ func (s *Server) runTimerTool(conversation string, call transcript.ToolCall) str
 	return fmt.Sprintf("%s: this server cannot run that call", call.Function.Name)
 }
 
-// listedTimer is one entry of list_timers' answer: the three facts a model
-// needs to speak about a pending timer, with the deadline in the same shape
-// set_timer returned it.
+// listedTimer is one entry of list_timers' answer: the facts a model needs
+// to speak about a pending row, with the deadline in the same shape
+// set_timer and set_reminder returned it. Kind names which tool armed it;
+// Zone and ZoneSource ride only on reminders, because a countdown was read
+// in no zone and naming one for it would be a fact the tool never had.
 type listedTimer struct {
 	ID          string `json:"id"`
 	Label       string `json:"label"`
 	DeadlineUTC string `json:"deadline_utc"`
+	Kind        string `json:"kind"`
+
+	Zone       string `json:"zone,omitempty"`
+	ZoneSource string `json:"zone_source,omitempty"`
+}
+
+// kindWord names a row for a tool result: "reminder" for one the reminder
+// tool armed, "timer" for every other row — which is every row a pre-kind
+// file ever held, so an old timer cancelled today is cancelled in the words
+// it was set in.
+func kindWord(kind string) string {
+	if kind == timers.KindReminder {
+		return "reminder"
+	}
+	return "timer"
+}
+
+// zoneSourceSaid phrases where the zone came from for the model, because
+// "device" and "utc" as bare words would have the model tell the person
+// about fields of a tool result rather than about the place the time is
+// right in.
+func zoneSourceSaid(src timers.ZoneSource) string {
+	switch src {
+	case timers.ZoneFromCall:
+		return "the zone you named, in place of the device's"
+	case timers.ZoneFromDevice:
+		return "the person's own device"
+	case timers.ZoneFromUTC:
+		// Spelled out rather than left as "nowhere": read straight, "(zone
+		// from nowhere)" looks like a bug report, and the one sentence that
+		// lets a person catch a wrong zone has to read like a decision — the
+		// fallback, named, with what was assumed beside it.
+		return "no zone at all — UTC was assumed"
+	default:
+		return "nowhere"
+	}
 }
 
 // allTimerCalls reports whether every call names a timer tool and there is

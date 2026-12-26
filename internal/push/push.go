@@ -1,7 +1,8 @@
 // Package push is Web Push: the browser subscriptions a person's PWA leaves
 // with this server, the VAPID key pair that signs requests to push services,
 // and the fan-out of one notification per offer — and one per fired timer,
-// whose body says so (see KindTimer) so a phone can tell the two apart.
+// whose body says so (see KindTimer and KindReminder) so a phone can tell
+// the three apart.
 //
 // The shape follows what the browser half can actually do. A service worker
 // subscribes with the VAPID public key, the browser hands back an endpoint at
@@ -95,13 +96,22 @@ type Payload struct {
 // waiting.
 const KindTimer = "timer"
 
-// TimerPayload is what one fired-timer notification carries. Its prompt is
-// the fired entry's own line — `timer-up: "<label>"` — so the notification
-// and the transcript say the same sentence, and a person reading a phone
-// screen can tell a rung timer from a waiting offer by the body alone, not
-// only by the kind field. timer_id is the notification's tag in place of
-// offer_id: a redelivered timer replaces its own earlier notification, and
-// a timer notification never stacks on, or replaces, an offer's.
+// KindReminder is what a fired reminder's kind field holds. It is the one
+// field a phone reads to tell a bell that names a place and a person's own
+// wall-clock time (whose prompt carries the zone it was set in, and how late
+// it rang) from a plain countdown; the ids are minted apart either way, so
+// the tag already keeps them from stacking on each other.
+const KindReminder = "reminder"
+
+// TimerPayload is what one fired-row notification carries — timer or
+// reminder, the kind field saying which. Its prompt is the fired entry's own
+// line — `timer-up: "<label>"`, or the reminder-up line naming the zone and
+// any lateness — so the notification and the transcript say the same
+// sentence, and a person reading a phone screen can tell a rung bell from a
+// waiting offer by the body alone, not only by the kind field. timer_id is
+// the notification's tag in place of offer_id: a redelivered row replaces
+// its own earlier notification, and a fired-row notification never stacks
+// on, or replaces, an offer's.
 type TimerPayload struct {
 	Kind           string `json:"kind"`
 	Title          string `json:"title"`
@@ -133,14 +143,18 @@ type offer struct {
 	offerID        string
 }
 
-// timerNote names one fired timer by its conversation, its id, and the line
-// the scheduler already appended to the log. The text travels with the note
-// rather than being re-read: the entry is the scheduler's, the notification
-// is its echo, and one string written by the code that appended them both is
-// the only way the two provably say the same thing.
+// timerNote names one fired row by its conversation, its id, its kind, and
+// the line the scheduler already appended to the log. The text travels with
+// the note rather than being re-read: the entry is the scheduler's, the
+// notification is its echo, and one string written by the code that appended
+// them both is the only way the two provably say the same thing. The kind
+// travels the same way for the same reason: the scheduler's row is what says
+// whether this was a countdown or a reminder, and the payload stamps that
+// rather than guessing it from the wording.
 type timerNote struct {
 	conversationID string
 	timerID        string
+	kind           string
 	text           string
 }
 
@@ -237,18 +251,21 @@ func (n *Notifier) NotifyOffer(conversationID, offerID string) {
 	}
 }
 
-// NotifyTimer hands one fired timer to the queue and returns without waiting
-// for any network, exactly as NotifyOffer does its offers. The text is the
-// line the scheduler appended to the conversation (`timer-up: "<label>"`),
-// which the payload passes through as the notification body so the phone
-// and the log say the same sentence.
+// NotifyTimer hands one fired row — timer or reminder — to the queue and
+// returns without waiting for any network, exactly as NotifyOffer does its
+// offers. The text is the line the scheduler appended to the conversation
+// (`timer-up: "<label>"`, or the reminder-up line naming the zone), which
+// the payload passes through as the notification body so the phone and the
+// log say the same sentence. The kind is the scheduler row's own, handed
+// over rather than guessed here: this queue stamps the payload's kind field
+// with whatever it is given, and the scheduler guarantees one.
 //
 // A full queue drops the notification with a warning. The fired entry is
-// safe in the conversation either way — the timer has already rung where it
+// safe in the conversation either way — the bell has already rung where it
 // matters — and the line in the log says which one.
-func (n *Notifier) NotifyTimer(conversationID, timerID, text string) {
+func (n *Notifier) NotifyTimer(conversationID, timerID, kind, text string) {
 	select {
-	case n.timerQueue <- timerNote{conversationID: conversationID, timerID: timerID, text: text}:
+	case n.timerQueue <- timerNote{conversationID: conversationID, timerID: timerID, kind: kind, text: text}:
 	default:
 		n.warnf("push of timer %s in conversation %s dropped: the push queue is full",
 			timerID, conversationID)
@@ -414,7 +431,7 @@ func (n *Notifier) timerBody(t timerNote) ([]byte, error) {
 		return nil, fmt.Errorf("read conversation %s: %w", t.conversationID, err)
 	}
 	return json.Marshal(TimerPayload{
-		Kind:           KindTimer,
+		Kind:           t.kind,
 		Title:          meta.Title,
 		Prompt:         t.text,
 		ConversationID: t.conversationID,

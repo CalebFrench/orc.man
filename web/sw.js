@@ -44,12 +44,14 @@ self.addEventListener("activate", (event) => {
 // rendered from while the server is away.
 self.addEventListener("fetch", () => {});
 
-// A wake-up from the push service. Two payloads reach this listener and the
-// worker tells them apart without being told: an offer's carries
-// conversation_id and offer_id and no kind; a fired timer's (kind "timer")
-// carries conversation_id and timer_id, and its prompt is the transcript's
-// own fired line — `timer-up: "<label>"` — so the body of a bell that rang
-// reads nothing like the question an offer asks. Both bodies are what
+// A wake-up from the push service. Two payload shapes reach this listener and
+// the worker tells them apart without being told: an offer's carries
+// conversation_id and offer_id and no kind; a fired row's carries
+// conversation_id and timer_id and a kind that says which bell rang —
+// "timer" for a countdown, "reminder" for a dated one whose line names the
+// zone it was set in — and its prompt is the transcript's own fired line
+// (`timer-up: "<label>"` or the reminder-up line), so the body of a bell that
+// rang reads nothing like the question an offer asks. Both bodies are what
 // internal/push read off the store at delivery time, not a paraphrase, and
 // one wake-up is one notification either way: the server sends exactly one
 // push per offer and one per timer, and the tag is that offer's or timer's

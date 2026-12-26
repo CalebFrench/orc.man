@@ -105,7 +105,7 @@ func TestTimerNotificationReachesEverySubscriptionOnce(t *testing.T) {
 	st, convID, _ := offerConversation(t)
 	h := timerNotifier(t, st, nil, nil)
 
-	h.notifier.NotifyTimer(convID, "tim_abc12345", `timer-up: "kettle"`)
+	h.notifier.NotifyTimer(convID, "tim_abc12345", KindTimer, `timer-up: "kettle"`)
 
 	deadline := time.Now().Add(3 * time.Second)
 	for h.pusher.count() < 2 && time.Now().Before(deadline) {
@@ -141,6 +141,43 @@ func TestTimerNotificationReachesEverySubscriptionOnce(t *testing.T) {
 	// Both subscriptions got the same body, once each: two phones, one event.
 	if len(bodies) != 1 {
 		t.Errorf("the two subscriptions got different bodies: %v", bodies)
+	}
+}
+
+// A fired reminder wakes the phone with kind reminder and the zone-bearing
+// line the log kept. The phone tells it from a countdown by the field — a
+// different field value, not a different payload shape, because one queue
+// fans out both kinds and a second shape would be a second path to audit —
+// and the person tells it from a waiting offer by the sentence alone.
+func TestReminderNotificationSaysReminderAndCarriesItsZone(t *testing.T) {
+	st, convID, _ := offerConversation(t)
+	h := timerNotifier(t, st, nil, nil)
+
+	line := `reminder-up: "call the vet" (set for 2026-11-27 09:00 Europe/Berlin)`
+	h.notifier.NotifyTimer(convID, "tim_rem00001", KindReminder, line)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for h.pusher.count() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := h.pusher.count(); got != 2 {
+		t.Fatalf("%d pushes for one fired reminder with two subscriptions, want 2", got)
+	}
+	for _, raw := range h.pusher.all() {
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+			t.Fatalf("payload: %v", err)
+		}
+		if payload["kind"] != KindReminder {
+			t.Errorf("payload kind = %v, want %q: a phone cannot tell a reminder from a countdown without it",
+				payload["kind"], KindReminder)
+		}
+		if payload["prompt"] != line {
+			t.Errorf("payload prompt = %v, want the zone-bearing line the transcript kept", payload["prompt"])
+		}
+		if payload["timer_id"] != "tim_rem00001" {
+			t.Errorf("payload timer_id = %v: a reminder is tagged by its own id, not a second field", payload["timer_id"])
+		}
 	}
 }
 
@@ -187,7 +224,7 @@ func TestNotifyTimerDoesNotWaitAndDoesNotShareTheOfferQueue(t *testing.T) {
 	// The pusher is now holding the offer; the timer must not queue behind it.
 	h.notifier.NotifyOffer(convID, offerID)
 	start := time.Now()
-	h.notifier.NotifyTimer(convID, "tim_now12345", `timer-up: "kettle"`)
+	h.notifier.NotifyTimer(convID, "tim_now12345", KindTimer, `timer-up: "kettle"`)
 	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
 		t.Errorf("NotifyTimer took %s against a 250ms push service: it waited for delivery", elapsed)
 	}
@@ -228,7 +265,7 @@ func TestTimerDeliveryPrunesGoneAndDoesNotRetryErrors(t *testing.T) {
 	}
 	h := timerNotifier(t, st, endpoints, statuses)
 
-	h.notifier.NotifyTimer(convID, "tim_multi001", `timer-up: "kettle"`)
+	h.notifier.NotifyTimer(convID, "tim_multi001", KindTimer, `timer-up: "kettle"`)
 
 	deadline := time.Now().Add(3 * time.Second)
 	for h.pusher.count() < 3 && time.Now().Before(deadline) {
@@ -274,7 +311,7 @@ func TestTimerNotificationWithNoSubscribersStaysSilent(t *testing.T) {
 	t.Cleanup(cancel)
 	go n.Run(ctx)
 
-	n.NotifyTimer(convID, "tim_lonely01", `timer-up: "kettle"`)
+	n.NotifyTimer(convID, "tim_lonely01", KindTimer, `timer-up: "kettle"`)
 
 	time.Sleep(200 * time.Millisecond)
 	if rec.count() != 0 {
@@ -294,7 +331,7 @@ func TestTimerNotificationIntoADeletedConversationIsSilent(t *testing.T) {
 	if err := st.Delete(convID); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	h.notifier.NotifyTimer(convID, "tim_orphan01", `timer-up: "kettle"`)
+	h.notifier.NotifyTimer(convID, "tim_orphan01", KindTimer, `timer-up: "kettle"`)
 
 	time.Sleep(200 * time.Millisecond)
 	if h.pusher.count() != 0 {

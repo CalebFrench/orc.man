@@ -1064,6 +1064,19 @@ async function refusalOf(res) {
 // it matches the store either way — and the failure gets its own line. The
 // page never goes quiet, and nobody loses what they typed when the loss was
 // the page's to prevent.
+// deviceTimezone names the place this browser's clock reads, as an IANA
+// zone. Every message carries it so a reminder's "9 pm" resolves against
+// the clock on the person's own wrist rather than the server's machine:
+// resolvedOptions() answers "UTC" when the browser has nothing better, and
+// a browser that throws at Intl sends nothing and is answered all the same.
+function deviceTimezone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  } catch (_) {
+    return "";
+  }
+}
+
 async function send() {
   if (state.sending) return;
   const text = input.value.trim();
@@ -1091,7 +1104,7 @@ async function send() {
     res = await fetch("/v1/conversations/" + encodeURIComponent(conversation) + "/messages", {
       method: "POST",
       headers: {"Content-Type": "application/json", "X-Requested-With": "fetch"},
-      body: JSON.stringify({content: text, stream: true}),
+      body: JSON.stringify({content: text, stream: true, timezone: deviceTimezone()}),
     });
     if (!res.ok) throw await refusalOf(res);
     if (!res.body) throw new Error("the reply stream had no body to read");

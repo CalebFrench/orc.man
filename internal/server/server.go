@@ -742,6 +742,16 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, author stri
 		// down to its bytes; a source's post may ask for it too, since it is
 		// the same shared turn.
 		Stream bool `json:"stream"`
+		// Timezone is the IANA zone the poster's browser clock reads — the
+		// page's Intl-resolved answer, sent with every message so a reminder's
+		// "9 pm" is read against the clock the person actually wears. It is
+		// recorded on the conversation (store.Meta.DeviceZone) and never
+		// decides anything on its own: set_reminder resolves against it only
+		// when the call names no zone. Absent, empty, or not a zone this
+		// binary can load, the previous record stands — a message is answered
+		// on its content whatever its clock claims, and the server's own
+		// machine zone is never the fallback (see internal/timers.ResolveZone).
+		Timezone string `json:"timezone"`
 	}
 	if err := decodeBody(w, r, &body, maxMessageBodyBytes); err != nil {
 		// A body past the read cap cannot hold content under the 32 KiB limit
@@ -791,6 +801,35 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, author stri
 		s.replyStoreError(w, "post message to conversation", id, err)
 		return
 	}
+
+	// The zone the page reported is recorded before the turn runs, so a
+	// reminder set by this very message resolves against the clock the person
+	// was holding while they typed — not against the zone some earlier message
+	// left behind. A zone that cannot be loaded is refused with a log line
+	// and the old record stands: the field is the browser's claim about its
+	// clock, and a claim the tz database does not know is worth one line and
+	// no more.
+	if z := strings.TrimSpace(body.Timezone); z != "" && z != meta.DeviceZone {
+		// Storing a name the scheduler cannot resolve would put a zone on the
+		// meta that every later reminder has to explain away, so the gate is
+		// the scheduler's own rule — "Local" and unloadable names included
+		// in the no.
+		if !timers.ZoneIsLoadable(z) {
+			s.warnf("post message to conversation %s: the reported zone %q is not a zone this server can load; %q stands",
+				id, z, meta.DeviceZone)
+		} else if err := s.Store.UpdateMeta(id, func(m *store.Meta) error {
+			m.DeviceZone = z
+			return nil
+		}); err != nil {
+			// The turn answers anyway: a reminder this turn reads the zone
+			// meta still holds, and the next message gets another chance to
+			// record the one the browser is on now.
+			s.warnf("post message to conversation %s: could not record the device zone %q: %v", id, z, err)
+		} else {
+			meta.DeviceZone = z
+		}
+	}
+
 	entries, err := s.Store.Read(id)
 	if err != nil {
 		s.replyStoreError(w, "post message to conversation", id, err)
@@ -871,7 +910,7 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, author stri
 	// turn that made it (see internal/server/timers.go for the rules, and for
 	// the failure half: a turn that dies after arming a timer leaves that
 	// timer pending, unheard-of by the log).
-	reply, err = s.resolveTimerCalls(r.Context(), conversation, messages, reply,
+	reply, err = s.resolveTimerCalls(r.Context(), conversation, meta.DeviceZone, messages, reply,
 		func(ctx context.Context, msgs []transcript.Message) (*model.Reply, error) {
 			return s.Model.Complete(ctx, model.Request{Model: meta.Model, Conversation: conversation, Messages: msgs})
 		})

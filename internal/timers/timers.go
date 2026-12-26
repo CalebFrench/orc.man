@@ -9,9 +9,13 @@
 // those files have it: the file is the server's memory of timers nobody has
 // rung yet, and a torn write there must not become a timer that fires twice
 // or never. One element of the array is a Timer, documented at its type:
-// id, conversation, deadline, label, fired. A file that does not parse is
-// damage, not a locked door — the schedule starts empty with one warning,
-// the bargain sessions.json and push_subscriptions.json already strike.
+// id, conversation, deadline, label, fired, kind, and — for a reminder —
+// the zone its local time was read in and where that zone came from.
+// Timers and reminders share this one file and one schedule: one list, one
+// cancel, one fan-out, each row carrying which kind it is. A file that does
+// not parse is damage, not a locked door — the schedule starts empty with
+// one warning, the bargain sessions.json and push_subscriptions.json
+// already strike.
 //
 // # Why a timer is marked before anything is sent
 //
@@ -106,18 +110,33 @@ const (
 //     the file at the first chance — load drops fired entries and a clean
 //     fire prunes its own row — so `fired: true` on disk means a crash
 //     between the mark and the prune, and says "do not ring this again".
+//   - kind: "timer" or "reminder". One schedule holds both — one list, one
+//     cancel, one fan-out — and the fired row has to know which wording it
+//     rings in. Empty reads as KindTimer: rows written before reminders
+//     existed carry no kind, and a reminder is never stored without one.
+//   - zone, zone_source: for a reminder, the zone its local time was read
+//     in and where that zone came from (device, override, utc). Stored for
+//     display and audit only — the deadline was resolved at creation and
+//     nothing re-reads these to re-derive it; the fired line converts the
+//     stored instant into this zone for showing, which cannot move it. A
+//     plain timer has neither.
 type Timer struct {
-	ID           string    `json:"id"`
-	Conversation string    `json:"conversation"`
-	Deadline     time.Time `json:"deadline"`
-	Label        string    `json:"label"`
-	Fired        bool      `json:"fired"`
+	ID           string     `json:"id"`
+	Conversation string     `json:"conversation"`
+	Deadline     time.Time  `json:"deadline"`
+	Label        string     `json:"label"`
+	Fired        bool       `json:"fired"`
+	Kind         string     `json:"kind,omitempty"`
+	Zone         string     `json:"zone,omitempty"`
+	ZoneSource   ZoneSource `json:"zone_source,omitempty"`
 }
 
 // EntryText is what a fired timer appends to its conversation: one ordinary
 // assistant line naming the label with the transcript's own "timer-up"
-// wording. One function owns the wording so the log, the notification and
-// the tests cannot describe the same event three ways.
+// wording. Reminders ring in ReminderEntryText instead, and EntryTextFor
+// picks between the two by the row's kind — one pair of functions owns both
+// wordings so the log, the notification and the tests cannot describe the
+// same event three ways.
 func EntryText(label string) string {
 	return fmt.Sprintf("timer-up: %q", label)
 }
@@ -147,11 +166,14 @@ type Scheduler struct {
 	Warn func(format string, v ...any)
 
 	// Notify is the push handoff: called on the scheduler's goroutine, once
-	// per fired timer, after the entry is in the log. main wires it to
+	// per fired row, after the entry is in the log. kind is the fired row's
+	// Kind — KindTimer or KindReminder — and it rides along because a push
+	// payload must say which kind woke the phone, and parsing that out of the
+	// entry's wording would make a sentence a contract. main wires it to
 	// push.Notifier.NotifyTimer, which returns without waiting for any
 	// network. It may be nil, which is a deployment with no browser push at
 	// all: the entry is the promise, and this is its echo.
-	Notify func(conversationID, timerID, text string)
+	Notify func(conversationID, timerID, kind, text string)
 
 	path string // <data_dir>/timers.json
 
@@ -212,8 +234,16 @@ func (s *Scheduler) Set(conversationID, label string, d time.Duration) (Timer, e
 		Conversation: conversationID,
 		Deadline:     s.now().UTC().Add(d).Truncate(time.Millisecond),
 		Label:        label,
+		Kind:         KindTimer,
 	}
+	return s.arm(t)
+}
 
+// arm appends an already-built row and puts it on disk, taking the row back
+// out of memory if the write fails: what the tool result promised is either
+// scheduled everywhere or nowhere. Set and SetReminder both end here, so
+// the two kinds cannot drift on how a row lands.
+func (s *Scheduler) arm(t Timer) (Timer, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.load()
@@ -340,7 +370,7 @@ func (s *Scheduler) fire(t Timer) {
 		return
 	}
 
-	text := EntryText(t.Label)
+	text := EntryTextFor(t, s.now())
 	if _, err := s.Store.Append(t.Conversation, store.Entry{
 		Role:    store.RoleAssistant,
 		Author:  store.AuthorApp,
@@ -363,7 +393,7 @@ func (s *Scheduler) fire(t Timer) {
 	}
 
 	if s.Notify != nil {
-		s.Notify(t.Conversation, t.ID, text)
+		s.Notify(t.Conversation, t.ID, t.Kind, text)
 	}
 
 	if err := s.prune(t.ID); err != nil {
@@ -479,6 +509,18 @@ func (s *Scheduler) load() {
 	for i, t := range all {
 		if t.ID == "" || t.Conversation == "" || t.Deadline.IsZero() {
 			s.warnf("start over on %s: entry %d is not a whole timer", s.path, i)
+			s.timers = nil
+			return
+		}
+		switch t.Kind {
+		case KindReminder:
+			// A reminder keeps its kind, zone and source as written.
+		case "", KindTimer:
+			// "" is a row written before reminders existed: a timer, and it
+			// stays one — the pre-reminder file is not damage.
+			t.Kind = KindTimer
+		default:
+			s.warnf("start over on %s: entry %d is of kind %q, which is neither timer nor reminder", s.path, i, t.Kind)
 			s.timers = nil
 			return
 		}
