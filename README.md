@@ -322,20 +322,28 @@ schedule would quietly take that away, and nothing on the push service's side wo
   services working, which is one place it differs from a distro Chromium built without them. Safari
   and iOS fail at the subscribe call itself, for the reason in the paragraph above.
 
-## Timers
+## Timers and reminders
 
 The model can make an appointment with itself. `set_timer` asks the server to ring a label after
-a duration, and when the deadline arrives the server appends one line to the conversation log and
-notifies the phones. A timer is a server-side schedule, not a shell `sleep`: the deadlines live in
-a file, they survive the restart, and a timer can be cancelled by id.
+a duration; `set_reminder` asks it to ring at a named local date and time. When a deadline arrives
+the server appends one line to the conversation log and notifies the phones. Both are the same
+server-side schedule, not a shell `sleep`: the deadlines live in one file, they survive the
+restart, and either can be cancelled by id — one list, one cancel path, one fan-out for both.
 
-- **The three tools.** `set_timer` takes `{seconds, label}` with `seconds` in `(0, 86400]` — a
-  positive duration to the farthest point out the server will schedule, one day — and answers the
-  model with a minted id and the absolute UTC deadline, which is the pair the model is told to
-  quote back. `cancel_timer` takes `{timer_id}` and answers with what it took out, or refuses an
+- **The four tools.** `set_timer` takes `{seconds, label}` with `seconds` in `(0, 86400]` — a
+  positive duration to the farthest point out the server will schedule a countdown, one day — and
+  answers the model with a minted id and the absolute UTC deadline, which is the pair the model is
+  told to quote back. `set_reminder` takes `{at, label, zone?}`: `at` is the wall-clock time the
+  person said (`2026-11-27T09:00`, seconds optional) and never an instant — an offset or a `Z` in
+  it is refused, because resolving "their 9 am" into UTC is the server's rule to apply, not the
+  model's arithmetic to guess. The resolved instant must land within `365 days` ahead of now and
+  no more than `5 minutes` behind it: a past time is refused naming the instant, and anything
+  beyond the horizon is refused naming 365 days — never truncated. The result names the resolved
+  UTC deadline, the zone the time was read in, and where that zone came from. `cancel_timer` takes
+  `{timer_id}` and answers with what it took out — saying *timer* or *reminder* — or refuses an
   id that never was or already fired — naming the id and which. `list_timers` takes nothing and
-  answers with the conversation's pending timers, soonest first, each with its id, label and UTC
-  deadline. These run at the server: the calls, their results and the follow-up model call happen
+  answers with the conversation's pending timers and reminders, soonest first, each with its id,
+  kind, label and UTC deadline, and with the zone and its source on a reminder. These run at the server: the calls, their results and the follow-up model call happen
   inside the turn, the endpoint sees only the final answer, and the exchange stays out of the log
   — the log holds the person's message and the assistant's final words, the same two entries an
   unhindered turn makes. A refusal — zero seconds, one hundred thousand seconds, an id nobody is
@@ -347,17 +355,51 @@ a file, they survive the restart, and a timer can be cancelled by id.
   second round still sees the first timer's id and deadline, so it can name both and has no
   reason to set the same bell twice. An `ask_user` mixed in with timer calls outranks them: the offer is made exactly
   as it always was, the timers are not run, and the log names what was left unrun.
-- **Ringing.** A fired timer appends an ordinary assistant entry through the store's locking
-  path: `timer-up: "<label>"`. That one wording is the log line and the push body's `prompt` —
-  the same function's output, so the two cannot drift. The push body carries `{"kind": "timer",
-  "title", "prompt", "conversation_id", "timer_id"}`: `kind` is how a phone distinguishes it from
-  an offer, whose body has none, and no offer field rides along. One notification per
+- **Zones, in one order.** A reminder's wall-clock time means nothing until a zone says which
+  9 pm, and the precedence is fixed: a `zone` named in the call first — the override, for when the
+  conversation makes another place right ("my flight lands in Tokyo, remind me 9am there") and
+  reported in the result as the override it is; then the conversation's *device zone*, the IANA
+  zone the person's browser reports with every message it posts (`timezone` in the body, read off
+  `Intl.DateTimeFormat().resolvedOptions().timeZone`, recorded on the conversation's meta whenever
+  it changes and is a zone the server can load); then UTC — named as UTC in the result, with the
+  model told to confirm the moment with the person. The server's own machine `TZ` is never a
+  candidate, and neither is `time.Local`, refused in both the override and the stored position. An
+  override that does not load is refused by name rather than quietly resolved against the device;
+  a device zone that stops loading (a tzdata fact changing underneath it) falls back to UTC, the
+  fallback's own named route. The `(wall clock, zone)` pair resolves to the instant **once, at
+  creation**; the stored zone is display after that — a later travel, a renamed zone, or a moved
+  `TZ` never recomputes a stored deadline.
+- **Daylight-saving edges, by rule.** A local time the fall-back clock shows twice (ambiguous)
+  rings at the **earlier** occurrence — a bell a person has already heard cannot ring again, and
+  the wrong-direction cost of ringing early is less than ringing an hour late; the result says so.
+  A local time the spring-forward skipped (nonexistent) rings at the first instant after the
+  jump, which is a minute their clock did show. In 2026: `America/New_York` `2026-11-01 01:30`
+  happens twice — it resolves to `05:30 UTC` (EDT), not `06:30 UTC`; `Europe/Berlin`
+  `2026-03-29 02:30` never happened — it resolves to `01:30 UTC`, which Berlin's clock read as
+  `03:30`. The resolution scans the zone's real transitions; no synthetic offsets are involved,
+  and the tests pin both examples plus `Europe/London` `2026-10-25 01:30` → `00:30 UTC` and
+  `America/New_York` `2026-03-08 02:30` → `07:30 UTC`.
+- **Ringing.** A fired row appends an ordinary assistant entry through the store's locking path:
+  `timer-up: "<label>"` for a countdown, or
+  `reminder-up: "<label>" (set for 2026-11-27 09:00 Europe/Berlin)` for a reminder — the wall time
+  shown in the zone the person set it in, with `, fired 2h10m late` appended when a reminder rings
+  more than a minute after its instant (the restarted scheduler ringing an elapsed row says how
+  late it is rather than pretending to be on time). That one wording is the log line and the push
+  body's `prompt` — the same function's output, so the two cannot drift. The push body carries
+  `{"kind": "timer" | "reminder", "title", "prompt", "conversation_id", "timer_id"}`: `kind` is
+  how a phone distinguishes the two bells from each other and from an offer, whose body has no
+  `kind` at all, and no offer field rides along. One notification per
   subscription; a subscription answering 404 or 410 is pruned, a failing one is left alone and
-  not retried — a timer is one event, and a later re-send would ring it twice. With nobody
+  not retried — a bell is one event, and a later re-send would ring it twice. With nobody
   subscribed the log line still lands and the push path says nothing.
 - **Persistence.** `<data_dir>/timers.json` — mode 0600, rewritten atomically through a temp
-  file and rename, the push registry's discipline — holds one row per timer: `id`,
-  `conversation`, `deadline` (UTC), `label`, `fired`. A restart resumes against the stored
+  file and rename, the push registry's discipline — holds one row per timer or reminder: `id`,
+  `conversation`, `deadline` (UTC), `label`, `fired`, `kind` (`timer` or `reminder`; a row
+  written before reminders existed carries no `kind` and reads as a timer, and a row of no kind
+  this server cannot name starts the schedule empty with a warning, like any other damage), and on
+  a reminder row also `zone` and `zone_source` — the zone the instant was read in and whether the
+  call, the device, or the UTC fallback supplied it, stored for display and audit and never
+  re-applied. A restart resumes against the stored
   deadlines, not fresh durations: two minutes spent of a five-minute timer before the crash are
   two minutes gone after it; a deadline that passed while the server was down fires as the
   scheduler starts, once; and a `fired: true` row is dropped at the load and never rings. The
@@ -447,9 +489,10 @@ error, so a conversation on its own model is never reported against the deployme
   the line rides on the end of it; with no prompt configured it is the whole system message —
   the time is never withheld, because a deployment with no prompt is exactly the one where a
   timer would otherwise be anchored to the model's memory of a training date.
-- An ordinary turn declares four function tools, in this fixed order — `ask_user`
-  (`{prompt, options: [{name, detail?}]}`) and the three timer tools of "Timers" above,
-  `set_timer`, `cancel_timer` and `list_timers` — with `tool_choice: "auto"`, and declares no
+- An ordinary turn declares five function tools, in this fixed order — `ask_user`
+  (`{prompt, options: [{name, detail?}]}`) and the four timer tools of "Timers and reminders"
+  above, `set_timer`, `set_reminder`, `cancel_timer` and `list_timers` — with
+  `tool_choice: "auto"`, and declares no
   `reply` knob: a model able to answer a question has no reason to ask one. The fixed order is
   the prompt cache's: a reshuffled declaration invalidates every conversation's prefix. A reply
   with `finish_reason: "tool_calls"` naming `ask_user` (alone or beside a timer call) becomes a
@@ -749,7 +792,12 @@ like any other title and never regenerated; a `title` the caller brings stays au
 `app`), `GET /v1/conversations`
 lists rows `{id, title, updated, last}` newest-touched first, `GET /v1/conversations/{id}` returns
 `{meta, entries}` in `seq` order, and `POST /v1/conversations/{id}/messages` appends a message and
-replies to it — `author` set by the server to `app`, never taken from the body. `POST
+replies to it — `author` set by the server to `app`, never taken from the body. The body may also
+carry `timezone`: the IANA zone the poster's clock reads, which the page reads off `Intl` and sends
+with every message. A zone this server can load is recorded on the conversation
+(`meta.device_zone`) as the zone `set_reminder` resolves against when its call names none; a name
+it cannot load is refused with a log line and the previous record stands, and the message is
+answered either way. `POST
 /v1/conversations/{id}/answers` is the person's other write and carries the two ids of a choice;
 `POST /v1/offers/{id}/redeliver` is the held delivery's manual retry, named by its offer id alone.
 `DELETE /v1/conversations/{id}` throws one conversation away for good: 204 with no body — there is
@@ -937,13 +985,16 @@ docker run -d --name orc.man -p 127.0.0.1:8090:8090 -v orc-man-data:/data orc-ma
 Two stages. The first is `golang:<go.mod's version>` and runs `./scripts/check` — the same file
 `devenv shell check` runs — so a tree that does not build, vet, format and test clean has no
 image; then it links the binary with `CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags "-s -w"`.
-The second is `FROM scratch` and holds four paths: `/orc.man`, the CA bundle (outbound calls may
-be https, and a certificate the image cannot verify is a failed delivery), `/etc/orc.man/config.yaml`
-and an empty `/data`. Nothing else: no shell, no package manager, no toolchain. Measured on
-linux/amd64 with the Go version `go.mod` pins: the stripped static binary is 8,806,560 bytes — a
-test rebuilds it with the Dockerfile's own build line and holds this sentence near the result — and
-the builder's CA bundle and the shipped config add a little under 0.2 MiB between them, so the
-final stage is about 8.5 MiB uncompressed and nearer 3.5 MiB once gzipped. docker is not installed
+The second is `FROM scratch` and holds five paths: `/orc.man`, the CA bundle (outbound calls may
+be https, and a certificate the image cannot verify is a failed delivery), the zone database as
+the zip the Go distribution carries — with `ZONEINFO` pointing at it, because scratch has no
+`/usr/share/zoneinfo` of its own and a reminder for `Europe/Berlin` resolves through
+`time.LoadLocation` — `/etc/orc.man/config.yaml` and an empty `/data`. Nothing else: no shell, no
+package manager, no toolchain. Measured on linux/amd64 with the Go version `go.mod` pins: the
+stripped static binary is 8,806,560 bytes — a test rebuilds it with the Dockerfile's own build
+line and holds this sentence near the result — and the builder's CA bundle, the 408,467-byte
+zoneinfo zip and the shipped config add around 0.6 MiB between them; the final stage is about 9.1 MiB uncompressed
+and nearer 3.9 MiB once gzipped — a zip inside a layer does not compress again. docker is not installed
 where the gate runs, so those are measured files rather than a `docker image ls` line: the first
 number is the files plus their tar headers, the second an idea of what a registry reports for a
 layer. Replace both with the docker line the first time you have one.

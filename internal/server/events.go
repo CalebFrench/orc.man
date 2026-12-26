@@ -216,7 +216,7 @@ func (s *Server) runSourceTurn(convID string, res sources.Result) {
 	// the same tools declared, and a set_timer here is the same exchange with
 	// the same answer-back. The context is the background one this turn runs
 	// on by design — the configured model timeout bounds each call.
-	reply, err = s.resolveTimerCalls(context.Background(), convID, messages, reply,
+	reply, err = s.resolveTimerCalls(context.Background(), convID, meta.DeviceZone, messages, reply,
 		func(ctx context.Context, msgs []transcript.Message) (*model.Reply, error) {
 			return s.Model.Complete(ctx, model.Request{Model: meta.Model, Conversation: convID, Messages: msgs})
 		})

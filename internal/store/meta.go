@@ -31,6 +31,17 @@ type Meta struct {
 	// Model overrides the configured default model for this conversation.
 	Model string `json:"model,omitempty"`
 
+	// DeviceZone is the IANA zone the person's browser clock reads — sent with
+	// every posted message and stored here so a reminder can be resolved
+	// against the clock the person actually wears. It records what the browser
+	// last said, which means it is the freshest zone the server has and not a
+	// promise about the present: a person who travels updates it by sending
+	// any message. Storage only keeps the value (a browser zone that cannot
+	// load is not stored; see internal/server's reminder tool round, which
+	// treats an unloadable value as absent); who interprets it is
+	// internal/timers.ResolveZone.
+	DeviceZone string `json:"device_zone,omitempty"`
+
 	// Continues is the id of the conversation this one was compacted from. It is set
 	// on a conversation a compaction created and on nothing else: the handoff that
 	// opens such a conversation is text someone wrote and this is what says so — see

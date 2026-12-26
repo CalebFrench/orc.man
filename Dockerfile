@@ -81,6 +81,16 @@ FROM scratch
 # enters the picture.
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
+# The zone database, as the zip the Go distribution itself carries, and the
+# ZONEINFO line that points at it. Scratch has no /usr/share/zoneinfo, and
+# a reminder set for "09:00 Europe/Berlin" resolves — at creation, once —
+# through time.LoadLocation: without a zone database every named zone would
+# refuse and every reminder would fall back to UTC. The zip from the builder
+# is the same database the tests resolved against, ships at one-sixth the
+# size of the unpacked directory, and needs no package manager.
+COPY --from=build /usr/local/go/lib/time/zoneinfo.zip /usr/share/zoneinfo/zoneinfo.zip
+ENV ZONEINFO=/usr/share/zoneinfo/zoneinfo.zip
+
 COPY --from=build /out/orc.man /orc.man
 
 # 0700 and uid 65532, as made above. The conversations live here and nowhere else.

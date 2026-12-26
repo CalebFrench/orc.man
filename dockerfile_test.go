@@ -423,13 +423,16 @@ func nixCheckScript(t *testing.T, nix string) string {
 }
 
 // Nothing but the binary ships: the criterion is one binary and a data directory, and every
-// extra path is one more thing an image update has to be audited for. The CA bundle is the
-// deliberate exception, because an outbound https call needs a chain the image can verify.
+// extra path is one more thing an image update has to be audited for. The CA bundle and the
+// zone database zip are the deliberate exceptions: an outbound https call needs a chain the
+// image can verify, and a reminder for "09:00 Europe/Berlin" needs a zone database the
+// image can resolve — neither is recoverable at run time inside scratch.
 func TestFinalStageShipsTheBinaryAndNothingElse(t *testing.T) {
 	final := finalStage(dockerfile(t))
 
 	allowed := []string{
 		"/etc/ssl/certs/ca-certificates.crt", // outbound https
+		"/usr/share/zoneinfo/zoneinfo.zip",   // the zones reminders resolve in
 		"/orc.man",                           // the server
 		"/data",                              // the empty, owned data dir
 		"/etc/orc.man/config.yaml",           // the default config
@@ -450,6 +453,32 @@ func TestFinalStageShipsTheBinaryAndNothingElse(t *testing.T) {
 	if _, ok := copyTo(final, "/etc/ssl/certs/ca-certificates.crt"); !ok {
 		t.Error("no CA bundle: a deliver_to or a router on https would fail on a certificate the " +
 			"image cannot verify")
+	}
+	if _, ok := copyTo(final, "/usr/share/zoneinfo/zoneinfo.zip"); !ok {
+		t.Error("no zone database: LoadLocation(\"Europe/Berlin\") would fail in the container, " +
+			"and every reminder would fall back to UTC for everyone, not just for the person " +
+			"whose zone was never recorded")
+	}
+}
+
+// The zone database travels as one zip and one ENV line: the zip the Go
+// distribution itself carries — the same the build's own tests resolve
+// against — and ZONEINFO pointing the binary at it, because inside scratch
+// there is no GOROOT to fall back to and no /usr/share/zoneinfo for
+// LoadLocation to walk. A missing line here is not a smaller image; it is a
+// server whose reminders all ring in UTC while telling the person they were
+// set in Berlin.
+func TestImagePointsTheBinaryAtTheZoneDatabase(t *testing.T) {
+	final := finalStage(dockerfile(t))
+
+	zoneinfo := ""
+	for _, in := range withCmd(final, "ENV") {
+		if k, v, ok := strings.Cut(in.args, "="); ok && strings.TrimSpace(k) == "ZONEINFO" {
+			zoneinfo = strings.TrimSpace(v)
+		}
+	}
+	if zoneinfo != "/usr/share/zoneinfo/zoneinfo.zip" {
+		t.Errorf("ZONEINFO = %q, want the shipped zip: the binary finds the zones through it and nothing else", zoneinfo)
 	}
 }
 
@@ -781,13 +810,14 @@ func TestReadMeStatesTheSizeOfWhatTheImageShips(t *testing.T) {
 	}
 	const mib = 1 << 20
 	binaryMiB := float64(size) / mib
-	// The other three paths are a CA bundle, a config file and an empty directory: well under
-	// a third of a megabyte between them. A stated total below the binary alone, or that far
-	// above it, is a total about something else.
-	if statedMiB < binaryMiB || statedMiB > binaryMiB+0.35 {
+	// The other paths are a CA bundle, the zoneinfo zip the Go distribution carries (about
+	// 0.4 MiB — reminders resolve their named zones through it, see the zone-database test), a
+	// config file and an empty directory: well under a megabyte between them. A stated total
+	// below the binary alone, or that far above it, is a total about something else.
+	if statedMiB < binaryMiB || statedMiB > binaryMiB+0.9 {
 		t.Errorf("README.md says the final stage is about %.1f MiB, but the binary alone is %.2f MiB and "+
-			"everything else in the image adds less than 0.35: the total belongs in %.2f..%.2f",
-			statedMiB, binaryMiB, binaryMiB, binaryMiB+0.35)
+			"everything else in the image adds less than 0.9: the total belongs in %.2f..%.2f",
+			statedMiB, binaryMiB, binaryMiB, binaryMiB+0.9)
 	}
 }
 

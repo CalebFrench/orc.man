@@ -142,12 +142,29 @@ func TestChatPageWiresTheShell(t *testing.T) {
 	for _, want := range []string{
 		`register("/sw.js"`, // the root name: its default scope is "/"
 		`{scope: "/"}`,
-		`stream: true`, // the turn arrives as ndjson, not as a waited whole
-		`getReader`,    // read off response.body as the chunks land
+		`stream: true`,               // the turn arrives as ndjson, not as a waited whole
+		`getReader`,                  // read off response.body as the chunks land
+		`timezone: deviceTimezone()`, // and the message says where its clock reads
 	} {
 		if !strings.Contains(string(app), want) {
 			t.Errorf("app.js does not contain %q", want)
 		}
+	}
+}
+
+// The page tells the server where its clock reads. The zone is the browser's
+// own answer through Intl — guarded, because a page that throws on Intl is a
+// page that must still send messages — and it rides on every message, because
+// a reminder's "9 pm" names nothing until a zone says which 9 pm, and the
+// zone that decides must be the one on the person's wrist, never the one on
+// the machine that answers.
+func TestPageSendsItsClockZoneWithEveryMessage(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+	if !strings.Contains(app, `Intl.DateTimeFormat().resolvedOptions().timeZone`) {
+		t.Error("app.js does not read the browser's zone through Intl: the server would resolve reminders in the zone nobody is wearing")
+	}
+	if !strings.Contains(app, "function deviceTimezone() {") {
+		t.Error("app.js has no function deviceTimezone; the zone is read in it and nowhere else")
 	}
 }
 

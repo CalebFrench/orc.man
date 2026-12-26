@@ -964,9 +964,12 @@ func TestAskUserToolDeclaresOnlyTheQuestion(t *testing.T) {
 	}
 }
 
-// The turn's four tools, in the order they are declared: the order is the
+// The turn's five tools, in the order they are declared: the order is the
 // prompt-cache contract, and a reshuffle invalidates every conversation's
-// prefix for no reason a reader of the array would thank.
+// prefix for no reason a reader of the array would thank. offer first, then
+// the schedule tools — set_timer, set_reminder, cancel_timer, list_timers —
+// and reminders share the cancel and list tools rather than growing a pair
+// of their own, which is why the list has five names and not six.
 func TestTurnToolsIsOfferFirstThenTimers(t *testing.T) {
 	tools := TurnTools()
 	var names []string
@@ -976,15 +979,140 @@ func TestTurnToolsIsOfferFirstThenTimers(t *testing.T) {
 		}
 		names = append(names, tool.Function.Name)
 	}
-	want := []string{transcript.AskUser, SetTimer, CancelTimer, ListTimers}
+	want := []string{transcript.AskUser, SetTimer, SetReminder, CancelTimer, ListTimers}
 	if !slices.Equal(names, want) {
 		t.Errorf("TurnTools = %v, want %v", names, want)
 	}
-	if !IsTimerTool(SetTimer) || !IsTimerTool(CancelTimer) || !IsTimerTool(ListTimers) {
-		t.Error("a timer tool is not an IsTimerTool")
+	for _, name := range []string{SetTimer, SetReminder, CancelTimer, ListTimers} {
+		if !IsTimerTool(name) {
+			t.Errorf("IsTimerTool(%q) = false; the schedule family must dispatch through the same server path", name)
+		}
 	}
-	if IsTimerTool(transcript.AskUser) || IsTimerTool("carry_out") || IsTimerTool("") {
-		t.Error("something that is not a timer tool answered IsTimerTool")
+	if IsTimerTool(transcript.AskUser) || IsTimerTool("carry_out") || IsTimerTool("compact") || IsTimerTool("") {
+		t.Error("something that is not a schedule tool answered IsTimerTool")
+	}
+}
+
+// TestTheReminderBoundsAreTheSchedulersBounds is the same read-both rule for
+// reminders: the horizon and the past-grace named in set_reminder's
+// description are the numbers the server actually compares, taken from both
+// packages. The ticket wants the horizon stated in the description and
+// enforced by the server, and the past refusal to carry a stated grace — a
+// number living in only one of those places is exactly the drift this
+// catches.
+func TestTheReminderBoundsAreTheSchedulersBounds(t *testing.T) {
+	if got := int64(timers.MaxReminderHorizon / (24 * time.Hour)); got != MaxReminderHorizonDays {
+		t.Errorf("the tool declares %d days but the scheduler accepts %s: the description, "+
+			"the refusal and the door have to name one horizon", MaxReminderHorizonDays, timers.MaxReminderHorizon)
+	}
+	if got := int64(timers.ReminderPastGrace / time.Minute); got != ReminderGraceMinutes {
+		t.Errorf("the tool declares %d minutes of past grace but the scheduler accepts %s",
+			ReminderGraceMinutes, timers.ReminderPastGrace)
+	}
+	var reminder Tool
+	for _, tool := range TurnTools() {
+		if tool.Function.Name == SetReminder {
+			reminder = tool
+		}
+	}
+	if reminder.Function.Description == "" {
+		t.Fatal("set_reminder is not among the turn tools")
+	}
+	for _, bound := range []string{strconv.Itoa(MaxReminderHorizonDays), strconv.Itoa(ReminderGraceMinutes)} {
+		if !strings.Contains(reminder.Function.Description, bound) {
+			t.Errorf("set_reminder description does not state %s; a model cannot respect a bound it cannot read:\n%s",
+				bound, reminder.Function.Description)
+		}
+	}
+}
+
+// TestParseSetReminderReadsFieldsNotAnInstant pins the parsing contract: a
+// wall-clock time with or without seconds, the optional zone trimmed
+// through, and the refusal of everything that is not the shape — the
+// instant shapes (Z, offsets) in particular are refused rather than
+// honoured, because an offset-bearing instant is the model's arithmetic
+// where the server's zone rule is supposed to be.
+func TestParseSetReminderReadsFieldsNotAnInstant(t *testing.T) {
+	reminderCall := func(arguments string) transcript.ToolCall {
+		return transcript.ToolCall{
+			ID:       "call_reminder",
+			Type:     "function",
+			Function: transcript.Function{Name: SetReminder, Arguments: arguments},
+		}
+	}
+
+	wall, zone, label, err := ParseSetReminder(reminderCall(
+		`{"at":"2026-11-27T09:00","zone":"  Asia/Tokyo ","label":"standup notes"}`))
+	if err != nil {
+		t.Fatalf("a well-formed call refused: %v", err)
+	}
+	if want := time.Date(2026, 11, 27, 9, 0, 0, 0, time.UTC); !wall.Equal(want) {
+		t.Errorf("wall = %v, want %v (wall fields, no location of its own)", wall, want)
+	}
+	if zone != "Asia/Tokyo" {
+		t.Errorf("zone = %q, want %q (trimmed)", zone, "Asia/Tokyo")
+	}
+	if label != "standup notes" {
+		t.Errorf("label = %q", label)
+	}
+
+	w2, z2, _, err := ParseSetReminder(reminderCall(`{"at":"2026-11-27T09:00:30","label":"x"}`))
+	if err != nil {
+		t.Fatalf("seconds rejected: %v", err)
+	}
+	if w2.Second() != 30 || z2 != "" {
+		t.Errorf("seconds or zone misread: wall=%v zone=%q", w2, z2)
+	}
+
+	for name, arguments := range map[string]string{
+		"missing at":       `{"label":"x"}`,
+		"empty at":         `{"at":"","label":"x"}`,
+		"instant with Z":   `{"at":"2026-11-27T09:00:00Z","label":"x"}`,
+		"instant offset":   `{"at":"2026-11-27T09:00+01:00","label":"x"}`,
+		"date only":        `{"at":"2026-11-27","label":"x"}`,
+		"time only":        `{"at":"09:00","label":"x"}`,
+		"space separator":  `{"at":"2026-11-27 09:00","label":"x"}`,
+		"missing label":    `{"at":"2026-11-27T09:00"}`,
+		"empty label":      `{"at":"2026-11-27T09:00","label":""}`,
+		"malformed":        `{"at":`,
+		"non-string at":    `{"at":123,"label":"x"}`,
+		"non-string label": `{"at":"2026-11-27T09:00","label":7}`,
+	} {
+		if _, _, _, err := ParseSetReminder(reminderCall(arguments)); err == nil {
+			t.Errorf("%s: accepted (%s)", name, arguments)
+		} else if !strings.HasPrefix(err.Error(), "set_reminder:") {
+			t.Errorf("%s: error does not name the tool: %v", name, err)
+		}
+	}
+}
+
+// TestReminderWordingPointsAtTheTools keeps the sentences that must agree
+// about the shared schedule honest from this side: list_timers tells the
+// model it lists reminders too (one list, not a second pair of tools), and
+// set_reminder's description names the device default without ever offering
+// the server's own machine zone as an option.
+func TestReminderWordingPointsAtTheTools(t *testing.T) {
+	var reminder, list Tool
+	for _, tool := range TurnTools() {
+		switch tool.Function.Name {
+		case SetReminder:
+			reminder = tool
+		case ListTimers:
+			list = tool
+		}
+	}
+	if reminder.Function.Description == "" || list.Function.Description == "" {
+		t.Fatal("set_reminder and list_timers must both be turn tools")
+	}
+	if !strings.Contains(list.Function.Description, "reminder") {
+		t.Errorf("list_timers does not mention reminders; the one-list rule is invisible to the model:\n%s", list.Function.Description)
+	}
+	if !strings.Contains(reminder.Function.Description, "device") {
+		t.Errorf("set_reminder does not name the device default:\n%s", reminder.Function.Description)
+	}
+	if strings.Contains(reminder.Function.Description, "server's machine") ||
+		strings.Contains(reminder.Function.Description, "this server's own") {
+		t.Errorf("set_reminder must never offer the server's own zone:\n%s", reminder.Function.Description)
 	}
 }
 

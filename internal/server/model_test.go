@@ -244,8 +244,8 @@ func TestNothingInTheRequestSpeaksOfWhatComesNext(t *testing.T) {
 	}
 }
 
-// The tools declaration is four functions: ask_user first, then the three timer
-// tools — set_timer, cancel_timer, list_timers. ask_user keeps the shape the offer
+// The tools declaration is five functions: ask_user first, then the four timer
+// tools — set_timer, set_reminder, cancel_timer, list_timers. ask_user keeps the shape the offer
 // takes: a prompt and a list of options each carrying a name and an optional
 // detail, and no reply knob — an assistant that can reply directly has no reason to
 // offer anything, and a schema that says so is how a model ends up calling a tool
@@ -255,7 +255,7 @@ func TestNothingInTheRequestSpeaksOfWhatComesNext(t *testing.T) {
 // The order is asserted because it is the prompt-cache contract: the tools array
 // must be byte-identical turn after turn, which fixes the order as much as the
 // declarations.
-func TestTheToolsDeclarationOffersTheFourTurnTools(t *testing.T) {
+func TestTheToolsDeclarationOffersTheFiveTurnTools(t *testing.T) {
 	ts := newTestServer(t)
 	conv := open(t, ts)
 
@@ -280,8 +280,8 @@ func TestTheToolsDeclarationOffersTheFourTurnTools(t *testing.T) {
 	if err := json.Unmarshal(req.Tools, &tools); err != nil {
 		t.Fatalf("tools is not a declaration of functions: %v\n%s", err, req.Tools)
 	}
-	if len(tools) != 4 {
-		t.Fatalf("tools declares %d functions, want the offer tool and the three timer tools: %s", len(tools), req.Tools)
+	if len(tools) != 5 {
+		t.Fatalf("tools declares %d functions, want the offer tool and the four timer tools: %s", len(tools), req.Tools)
 	}
 	var names []string
 	for _, tool := range tools {
@@ -290,8 +290,8 @@ func TestTheToolsDeclarationOffersTheFourTurnTools(t *testing.T) {
 		}
 		names = append(names, tool.Function.Name)
 	}
-	if strings.Join(names, ",") != "ask_user,set_timer,cancel_timer,list_timers" {
-		t.Errorf("tools declare %v, want ask_user, set_timer, cancel_timer, list_timers in that order", names)
+	if strings.Join(names, ",") != "ask_user,set_timer,set_reminder,cancel_timer,list_timers" {
+		t.Errorf("tools declare %v, want ask_user, set_timer, set_reminder, cancel_timer, list_timers in that order", names)
 	}
 	fn := tools[0].Function
 	if tools[0].Type != "function" || fn.Name != "ask_user" {
