@@ -1336,6 +1336,19 @@ const (
 // anyway. Checking the bounds is the scheduler's job (internal/timers refuses
 // there too, for callers that skipped this package); reading the call is
 // this package's.
+//
+// The rule saying which of the two arming tools a request belongs to is stated
+// in both descriptions rather than once, because the two descriptions are the
+// model's only routing table and a model reads the description of the tool it
+// already leaned toward and skips the rest: a rule written only in set_reminder
+// never reaches a model that went for set_timer, and a rule written only in
+// set_timer never reaches the reverse. Read together, in the operator's order,
+// they say: a duration is set_timer's whatever verb came with it, the word
+// timer is set_timer's wherever else the phrasing goes, and anything left — a
+// named date or clock time, or a duration landing past MaxTimerSeconds — is
+// set_reminder's, that far duration resolved against the current UTC time the
+// system prompt carries. The tests beside these declarations grep for those
+// sentences, so tidying one into vagueness fails rather than quietly rerouting.
 var (
 	setTimerTool = Tool{
 		Type: "function",
@@ -1343,10 +1356,16 @@ var (
 			Name: SetTimer,
 			Description: "Set a timer that rings in this conversation after the given number of " +
 				"seconds. When it rings, an assistant line naming the label appears in the " +
-				"conversation and a notification goes out. The duration must be greater than 0 " +
-				"and at most " + strconv.Itoa(MaxTimerSeconds) + " seconds (24 hours); anything " +
-				"else is refused. The result carries the timer's id and its absolute UTC " +
-				"deadline — tell the person both.",
+				"conversation and a notification goes out. Any duration is this tool, whatever " +
+				"verb it came with: \"remind me in 1h\" and \"in 20 minutes\" are timers, and the " +
+				"word timer always means this tool, even beside a date. The duration must be greater " +
+				"than 0 and at most " + strconv.Itoa(MaxTimerSeconds) + " seconds (24 hours); anything " +
+				"else is refused. Anything that lands past those " +
+				strconv.Itoa(MaxTimerSeconds) + " seconds is not a failure to report: read the " +
+				"current UTC time in the system prompt, work out the instant it lands on, and set " +
+				"that with set_reminder. A named date or clock time that carries no duration and " +
+				"does not say the word timer is set_reminder's too. The result carries the timer's " +
+				"id and its absolute UTC deadline — tell the person both.",
 			Parameters: Schema{
 				Type:        "object",
 				Description: "how long from now the timer rings, and what to call it",
@@ -1363,11 +1382,19 @@ var (
 		Type: "function",
 		Function: ToolFunction{
 			Name: SetReminder,
-			Description: "Set a reminder for a named local date and time — a deadline the person " +
-				"gave, not a duration: \"remind me on the 27th at 09:00 to file the expense report\" " +
-				"is at 2026-11-27T09:00 with label \"file the expense report\". Send the wall-clock " +
-				"time the person said (shape 2026-11-27T09:00, seconds optional) with no UTC offset: " +
-				"the server resolves the instant, and one smuggled in through an offset is refused. " +
+			Description: "Set a reminder for a named local date and time — a deadline read off the " +
+				"person's calendar rather than counted down: \"remind me on the 27th at 09:00 to file " +
+				"the expense report\" is at 2026-11-27T09:00 with label \"file the expense report\". " +
+				"Use this tool when the person names a date or a clock time — \"tonight at 9\", \"the " +
+				"27th at 09:00\" — and also when a duration lands beyond set_timer's reach of " +
+				strconv.Itoa(MaxTimerSeconds) + " seconds (24 hours): \"in 3 days\" is that case, so " +
+				"read the current UTC time in the system prompt, resolve the duration against it, " +
+				"and set a reminder for the instant it lands on instead of reporting that a timer " +
+				"cannot stretch that far. A duration that lands inside those " +
+				strconv.Itoa(MaxTimerSeconds) + " seconds is set_timer's, whatever verb it came with, " +
+				"and so is any request that says the word timer. Send the wall-clock time the person " +
+				"said (shape 2026-11-27T09:00, seconds optional) with no UTC offset: the server " +
+				"resolves the instant, and one smuggled in through an offset is refused. " +
 				"Leave out zone to read the time in the person's device timezone — the zone their own " +
 				"browser reports with their messages, and the right default; pass zone (an IANA name " +
 				"like Asia/Tokyo) only when the conversation makes another place right, as \"my flight " +
