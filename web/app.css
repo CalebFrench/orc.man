@@ -289,6 +289,32 @@ body.drawer-open #drawer {
   margin-bottom: 0.15rem;
 }
 
+/* A timer event is a moment that happened, not a turn anybody spoke: the card
+   says which moment (set, rang, cancelled), to which label, at which instant —
+   the entry's envelope, drawn rather than quoted. It sits apart from the two
+   bubbles like the offer does, quieter: an inset edge, no fill of its own, the
+   fired one carrying a heavier left edge because "rang" is the news. */
+.entry.timer {
+  border-left: 3px solid var(--line);
+  background: var(--bg);
+}
+
+.entry.timer--rang {
+  border-left-color: var(--muted);
+}
+
+.entry.timer .timer-label {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.entry.timer .timer-when {
+  margin: 0.15rem 0 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
 /* An offer is a question somebody asked, not a turn the person spoke, so it reads
    apart from both of the coloured bubbles: a squared, accent-edged block holding the
    prompt and its buttons. The source's name rides as a badge rather than being woven

@@ -22,10 +22,28 @@
 //
 // The agent asks the human, the human's answer is the tool result, the agent acts on it,
 // and the source's report is the second result. Nothing is left open, so a model reading
-// the transcript has no live question to re-handle. ask_user and carry_out are the only
-// two names ever emitted (see AskUser and CarryOut), and every pair is built by one
+// the transcript has no live question to re-handle. ask_user, carry_out and the timer
+// names (see AskUser, CarryOut, SetTimer, SetReminder and CancelTimer) are the only
+// names ever emitted, and every pair is built by one
 // helper (complete), so the four-message episode cannot drift and no tool_calls message
 // can be emitted without the result that closes it.
+//
+// A timer is in the log the same way a choice is: the set entry is the call and the
+// rang entry is what completes it, joined by timer_id the way an answer joins its offer
+// by offer_id.
+//
+//	assistant  tool_call set_timer  {label:"kettle",deadline_utc:"2026-03-27T09:00:00Z"}
+//	tool       timer-up: "kettle"
+//
+// A timer that has not rung yet is a closed call whose result is what the scheduler
+// answered when it armed the bell ("timer set: id … rings at …"), emitted where the set
+// landed — so a pending timer still reads to the model, and to compaction, from the log
+// alone. Once it rings, the round-trip moves to the rang entry's position and its
+// result becomes the fired line, the way an ask_user's result is the answer. A cancelled
+// timer reads as its own call: the cancel_timer the model really made, closed by the
+// scheduler's answer stored beside it. A fired line stored before this schema — an
+// ordinary assistant "timer-up:" turn with no set entry behind it — reads on unchanged
+// as the assistant text it is.
 //
 // The three cases an offer can be in, and what each contributes:
 //
@@ -48,16 +66,21 @@
 //
 // # What an entry is to the projection
 //
-// An entry is exactly one of four things, checked in this order:
+// An entry is exactly one of these things, checked in this order:
 //
 //   - a choice entry is an offer, named by its offer_id;
+//   - a timer entry is a timer event, named by its timer_id — the set, the rang or the
+//     cancelled moment of one timer (see store.RoleTimer);
 //   - an entry with answer_to is the answer to that offer;
 //   - an entry with offer_id and any other role is the source's outcome — its report on
 //     what became of the choice. This is the only way the schema can express one: the
 //     answer has already used up answer_to for that offer, since storage accepts one
 //     answer per offer (see store.ErrAlreadyAnswered);
 //   - anything else is an ordinary turn, passed through in log order, with an
-//     incomplete assistant entry reading as ordinary assistant text.
+//     incomplete assistant entry reading as ordinary assistant text. A timer entry the
+//     log cannot complete — a rang with no set half, a second set or rang for one id —
+//     reads as assistant text too: its words still reach the model, and one timer never
+//     yields two calls with the same id.
 //
 // Storage enforces the envelope and one-answer-per-offer, and nothing about linkage
 // beyond it, so a log edited by hand can hold a second answer or a second outcome for
@@ -68,8 +91,9 @@
 // # Errors
 //
 // The log is the input, and a log that does not say what it means is refused rather than
-// guessed at: a role outside the three, an offer with no offer_id to name it by, an id
-// used by two offers, an answer_to or offer_id naming no offer in the log, and an
+// guessed at: a role outside the four, an offer with no offer_id to name it by, an id
+// used by two offers, a timer entry with no timer_id or with an event outside set, rang
+// and cancelled, an answer_to or offer_id naming no offer in the log, and an
 // outcome reporting on an offer nobody answered — inventing a "(no answer)" answer just
 // so a report has something to report on would be exactly the fabrication the constant
 // above exists to avoid. Each error names the entry by id and seq, and the offer id it
@@ -96,7 +120,22 @@ const (
 	AskUser = "ask_user"
 	// CarryOut is the call that acts on the option picked.
 	CarryOut = "carry_out"
+	// SetTimer, SetReminder and CancelTimer are the timer calls a set or cancel entry
+	// is rendered as. They are the same names internal/model declares the tools under —
+	// it takes them from here rather than spelling them again, so the call a projected
+	// timer shows cannot drift from the tool the model was offered. list_timers is not
+	// among them because a read leaves no entry to project.
+	SetTimer    = "set_timer"
+	SetReminder = "set_reminder"
+	CancelTimer = "cancel_timer"
 )
+
+// timerKindReminder is the reminder word of a timer entry's timer_kind — the same
+// string timers.KindReminder stores (a transcript test pins the two together, since
+// this package reads the log and may not reach into the scheduler). A set entry of
+// this kind renders as set_reminder and carries its zone; anything else — including
+// the empty kind of a row predating reminders — renders as set_timer.
+const timerKindReminder = "reminder"
 
 // noAnswer is the result of an ask_user whose offer was superseded without ever being
 // answered. One constant, one wording: it says the question was asked and nobody
@@ -113,12 +152,17 @@ const (
 // callTypeFunction is the only kind of tool call OpenAI's shape defines.
 const callTypeFunction = "function"
 
-// The id prefixes of the two calls of an offer. An offer id is unique in its log, so
-// call_<offer> and carry_<offer> are unique too, and the ids say which offer a
-// round-trip came from when read on their own.
+// The id prefixes of the calls an offer or a timer makes. An offer id is unique in its
+// log, so call_<offer> and carry_<offer> are unique too, and the ids say which offer a
+// round-trip came from when read on their own. A timer id is unique the same way —
+// one id per armed row, store.NewID's shape — so timer_<timer> names the set round-trip
+// and cancel_<timer> the cancel of that same timer; the prefixes keep the two apart for
+// a timer cancelled after it was set, and keep either apart from every offer.
 const (
-	askCallIDPrefix   = "call_"
-	carryCallIDPrefix = "carry_"
+	askCallIDPrefix    = "call_"
+	carryCallIDPrefix  = "carry_"
+	timerCallIDPrefix  = "timer_"
+	cancelCallIDPrefix = "cancel_"
 )
 
 // Function is the called half of a ToolCall: the name and the arguments as compact
@@ -186,6 +230,26 @@ type carryArguments struct {
 	Choice string `json:"choice"`
 }
 
+// setTimerArguments is what a set entry renders as the call's arguments. The original
+// set_timer call spoke a duration ("in 10 minutes") and set_reminder a wall-clock time;
+// neither survives the turn — what survives is the one instant the scheduler armed, so
+// the projected call states that instant. It is the durable truth of what was asked:
+// "rings at 2026-03-27T09:00:00Z" says the same thing as "in 10 minutes" said then, and
+// unlike the duration it still says it correctly read a year later. Zone and zone_source
+// ride only on a reminder's arguments — a countdown was read in no zone, and naming one
+// for it would be a fact the call never had.
+type setTimerArguments struct {
+	Label       string `json:"label"`
+	DeadlineUTC string `json:"deadline_utc"`
+	Zone        string `json:"zone,omitempty"`
+	ZoneSource  string `json:"zone_source,omitempty"`
+}
+
+// cancelTimerArguments is cancel_timer's arguments: the id of the entry it removed.
+type cancelTimerArguments struct {
+	TimerID string `json:"timer_id"`
+}
+
 // Project turns a conversation log into the messages of one model call.
 //
 // Entries are taken in the order the log holds them — for anything store.Append wrote
@@ -228,8 +292,28 @@ func Project(entries []store.Entry) ([]Message, error) {
 			out = append(out, askPair(l.offer, pick(l.offer))...)
 		case kindOutcome:
 			out = append(out, carryPair(l.offer)...)
+		case kindTimerSet:
+			// A set with no rang is the pending case: the call closed the moment the
+			// scheduler armed it, and its result is what the scheduler answered then.
+			// A set with a rang contributes here nothing — the round-trip is emitted at
+			// the rang entry's position, the way an answered offer's is emitted at the
+			// answer's.
+			if l.timer.rang == nil {
+				out = append(out, timerPair(l.timer, l.timer.set.Content)...)
+			}
+		case kindTimerRang:
+			out = append(out, timerPair(l.timer, entries[i].Content)...)
+		case kindTimerCancel:
+			out = append(out, complete(cancelCallIDPrefix+entries[i].TimerID, CancelTimer,
+				encodeArgs(cancelTimerArguments{TimerID: entries[i].TimerID}), entries[i].Content)...)
 		case kindTurn:
-			out = append(out, Message{Role: entries[i].Role, Content: entries[i].Content})
+			// A timer entry the log cannot complete reads as the assistant text it
+			// quotes; every other turn passes through as its own role.
+			role := entries[i].Role
+			if role == store.RoleTimer {
+				role = roleAssistant
+			}
+			out = append(out, Message{Role: role, Content: entries[i].Content})
 		}
 	}
 	return out, nil
@@ -262,6 +346,28 @@ func askPair(o *offer, result string) []Message {
 func carryPair(o *offer) []Message {
 	return complete(carryCallIDPrefix+o.id, CarryOut,
 		encodeArgs(carryArguments{Choice: o.answer.OptionID}), o.outcome.Content)
+}
+
+// timerPair is a timer's round-trip: the set entry makes the call — set_reminder for a
+// reminder, set_timer for every other row, the words a pre-kind log always used — and
+// result closes it: what the scheduler answered when it armed the bell while the timer
+// is pending, or the fired line once it has rung. The arguments come from the set entry
+// because that is where the deadline and the zone are; a reminder's zone and zone source
+// ride along so the model can say "your 9 pm Berlin" of a pending reminder rather than
+// quote a UTC instant at a person who never mentioned UTC.
+func timerPair(te *timerEvent, result string) []Message {
+	set := te.set
+	args := setTimerArguments{
+		Label:       set.TimerLabel,
+		DeadlineUTC: set.TimerDeadline,
+	}
+	name := SetTimer
+	if set.TimerKind == timerKindReminder {
+		name = SetReminder
+		args.Zone = set.TimerZone
+		args.ZoneSource = set.TimerZoneSource
+	}
+	return complete(timerCallIDPrefix+te.id, name, encodeArgs(args), result)
 }
 
 // askArgs reads an offer's question out of its entry. The options keep the log's order,
@@ -335,6 +441,15 @@ const (
 	kindAnswer
 	// kindOutcome is the entry that completes an offer's carry_out round-trip.
 	kindOutcome
+	// kindTimerSet is a timer entry that set a timer: the round-trip is emitted here
+	// while no rang for that id exists, and nowhere here once one does.
+	kindTimerSet
+	// kindTimerRang is a timer entry whose rang completes the set's round-trip; the
+	// pair is emitted at this entry's position with the fired line as the result.
+	kindTimerRang
+	// kindTimerCancel is a cancel entry: its own round-trip, the cancel_timer call the
+	// model really made and the scheduler's answer beside it.
+	kindTimerCancel
 )
 
 // entryLink is what one entry turned out to be, plus the offer it is or belongs to. The
@@ -343,6 +458,16 @@ const (
 type entryLink struct {
 	kind  entryKind
 	offer *offer
+	timer *timerEvent
+}
+
+// timerEvent is one timer's history as the log holds it: the set entry and the rang
+// entry sharing a timer_id, either side nil when the log holds no such line. A cancel
+// needs no join — it renders from its own entry — so it is not here.
+type timerEvent struct {
+	id   string
+	set  *store.Entry
+	rang *store.Entry
 }
 
 // offer is one choice entry plus the two entries the log holds about it.
@@ -372,15 +497,50 @@ func (o *offer) answered() bool { return o.answer != nil }
 func link(entries []store.Entry) ([]entryLink, error) {
 	offers := make([]*offer, 0, len(entries))
 	byID := make(map[string]*offer, len(entries))
+	timers := make(map[string]*timerEvent)
 
-	// Offers first, because every reference is answered by them: an answer pointing at an
-	// offer further down the log is only resolvable once the whole log has been read.
-	for _, e := range entries {
+	// Offers and timers first, because every reference is answered by them: an answer
+	// pointing at an offer further down the log, and a rang joined to a set further up
+	// or down, are only resolvable once the whole log has been read.
+	for i := range entries {
+		e := &entries[i]
 		switch e.Role {
-		case store.RoleUser, store.RoleAssistant, store.RoleChoice:
+		case store.RoleUser, store.RoleAssistant, store.RoleChoice, store.RoleTimer:
 		default:
-			return nil, fmt.Errorf("transcript: entry %q (seq %d): role %q is not one of %s, %s, %s",
-				e.ID, e.Seq, e.Role, store.RoleUser, store.RoleAssistant, store.RoleChoice)
+			return nil, fmt.Errorf("transcript: entry %q (seq %d): role %q is not one of %s, %s, %s, %s",
+				e.ID, e.Seq, e.Role, store.RoleUser, store.RoleAssistant, store.RoleChoice, store.RoleTimer)
+		}
+		if e.Role == store.RoleTimer {
+			// The envelope storage already enforces; a log that does not carry it was
+			// edited by hand, and a timer line that names no timer or an event outside
+			// set, rang and cancelled is a line whose meaning cannot be read, so the
+			// log is refused rather than guessed at.
+			if !e.TimerEvent.Valid() {
+				return nil, fmt.Errorf("transcript: entry %q (seq %d): a timer entry names event %q, "+
+					"which is not one of set, rang or cancelled", e.ID, e.Seq, string(e.TimerEvent))
+			}
+			if e.TimerID == "" {
+				return nil, fmt.Errorf("transcript: entry %q (seq %d): a timer entry with no timer_id "+
+					"names no timer, so nothing can join its set and its rang", e.ID, e.Seq)
+			}
+			te := timers[e.TimerID]
+			if te == nil {
+				te = &timerEvent{id: e.TimerID}
+				timers[e.TimerID] = te
+			}
+			switch e.TimerEvent {
+			case store.TimerSet:
+				if te.set == nil {
+					te.set = e
+				}
+			case store.TimerRang:
+				if te.rang == nil {
+					te.rang = e
+				}
+			case store.TimerCancelled:
+				// Renders from its own entry; nothing to join.
+			}
+			continue
 		}
 		if e.Role != store.RoleChoice {
 			continue
@@ -393,7 +553,7 @@ func link(entries []store.Entry) ([]entryLink, error) {
 			return nil, fmt.Errorf("transcript: entry %q (seq %d): offer_id %q is already the offer at seq %d",
 				e.ID, e.Seq, e.OfferID, prev.entry.Seq)
 		}
-		o := &offer{id: e.OfferID, entry: e}
+		o := &offer{id: e.OfferID, entry: *e}
 		offers = append(offers, o)
 		byID[e.OfferID] = o
 	}
@@ -411,6 +571,23 @@ func link(entries []store.Entry) ([]entryLink, error) {
 		switch {
 		case e.Role == store.RoleChoice:
 			links[i] = entryLink{kind: kindOffer, offer: byID[e.OfferID]}
+
+		case e.Role == store.RoleTimer:
+			te := timers[e.TimerID]
+			switch {
+			case e.TimerEvent == store.TimerSet && te != nil && te.set == &entries[i]:
+				links[i] = entryLink{kind: kindTimerSet, timer: te}
+			case e.TimerEvent == store.TimerRang && te != nil && te.set != nil && te.rang == &entries[i]:
+				links[i] = entryLink{kind: kindTimerRang, timer: te}
+			case e.TimerEvent == store.TimerCancelled:
+				links[i] = entryLink{kind: kindTimerCancel}
+			default:
+				// A rang with no set half to call — a fired line from before this
+				// schema joined to nothing, or a second set or rang a log Append
+				// cannot produce. Its words still reach the model, as the assistant
+				// text they are, and one timer yields one round-trip.
+				links[i] = entryLink{kind: kindTurn}
+			}
 
 		case e.AnswerTo != "":
 			o := byID[e.AnswerTo]

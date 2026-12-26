@@ -10,7 +10,7 @@ import (
 const SchemaVersion = 1
 
 // Roles. The set is open: Append stores whatever role it is given, and Read gives it
-// back unchanged, so an entry written by a newer build still reads here. The three
+// back unchanged, so an entry written by a newer build still reads here. The four
 // below are the ones this version defines.
 const (
 	// RoleUser is a turn from the person, or a source's answer to an offer.
@@ -19,7 +19,46 @@ const (
 	RoleAssistant = "assistant"
 	// RoleChoice is an offer: a question with options a source contributed.
 	RoleChoice = "choice"
+	// RoleTimer is a timer event: one moment in a timer's history — set, rang,
+	// cancelled — as it is in the log. It is a turn of the log like any other,
+	// and its Content says the event in words; what separates it from a plain
+	// assistant entry is the timer envelope below, which is what lets the
+	// projection close the round-trip and the front end draw an event card
+	// instead of a reply.
+	RoleTimer = "timer"
 )
+
+// TimerEvent is the kind of timer event a RoleTimer entry carries.
+type TimerEvent string
+
+const (
+	// TimerSet is the moment a timer was set: it repeats the call that did it,
+	// so the projection can render the round-trip and compaction can still see
+	// a pending deadline. One set belongs to one timer id; moving a deadline is
+	// a cancel and a fresh set under a fresh id, never a second set here.
+	TimerSet TimerEvent = "set"
+	// TimerRang is the moment the deadline passed: the fired event, stored with
+	// its own role so the front end can tell it apart from what the assistant
+	// types. A fired timer with no set half — an entry from before this schema,
+	// or a set lost to an old turn — still reads, as its content.
+	TimerRang TimerEvent = "rang"
+	// TimerCancelled is a pending entry removed before it fired: a note in the
+	// log, not a round-trip — the cancellation answers the model inside the
+	// turn it happened, and the log records that it happened.
+	TimerCancelled TimerEvent = "cancelled"
+)
+
+// Valid says whether a TimerEvent is one of the three this schema holds. Append
+// refuses a timer entry without one, the way it refuses an answer whose envelope
+// does not add up; transcript.Project refuses a log whose timer entry names a
+// fourth.
+func (ev TimerEvent) Valid() bool {
+	switch ev {
+	case TimerSet, TimerRang, TimerCancelled:
+		return true
+	}
+	return false
+}
 
 // Authors. "app" is the person using the app; a source is "token:<name>", which is
 // also how it owns a conversation (see Meta.Owner).
@@ -107,6 +146,22 @@ type Entry struct {
 	Options   []Option `json:"options,omitempty"`
 	Reply     bool     `json:"reply,omitempty"`
 	DeliverTo string   `json:"deliver_to,omitempty"`
+
+	// The timer event itself, set on a role timer entry (RoleTimer) and empty
+	// on every other. TimerEvent says which moment this is and TimerID is the
+	// timer it happened to — the join a set entry and its rang entry share, the
+	// way AnswerTo and OfferID are the join of an answer and its offer. The
+	// rest re-state what the set call said, so a reader — the projection,
+	// compaction's summariser, the front end — can tell a pending timer and its
+	// deadline from the log alone; a rang entry carries them too, so one reads
+	// on its own. A cancelled entry carries what the entry it named said then.
+	TimerEvent      TimerEvent `json:"timer_event,omitempty"`
+	TimerID         string     `json:"timer_id,omitempty"`
+	TimerKind       string     `json:"timer_kind,omitempty"` // "timer" or "reminder"
+	TimerLabel      string     `json:"timer_label,omitempty"`
+	TimerDeadline   string     `json:"timer_deadline,omitempty"` // RFC 3339 UTC
+	TimerZone       string     `json:"timer_zone,omitempty"`     // IANA zone; reminders only
+	TimerZoneSource string     `json:"timer_zone_source,omitempty"`
 }
 
 // NewID returns a short unguessable id: 10 characters from crypto/rand over a

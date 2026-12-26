@@ -904,13 +904,16 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, author stri
 
 	// A reply that called the timer tools is a turn not yet finished: the
 	// calls are run, the results go back, and the answer that ends the turn is
-	// whatever comes back after. This happens before either entry lands, so
-	// the log holds the turn as it ended — the person's message and the
-	// assistant's final words — and the tool exchange stays private to the
-	// turn that made it (see internal/server/timers.go for the rules, and for
+	// whatever comes back after. This happens before either entry lands; the
+	// entries the successful calls produced are buffered (tl) and land right
+	// after the person's message, so the log reads person, timer events,
+	// answer — the exchange is in the log now, and closed there the way a
+	// answered offer is (see internal/server/timers.go for the rules, and for
 	// the failure half: a turn that dies after arming a timer leaves that
-	// timer pending, unheard-of by the log).
-	reply, err = s.resolveTimerCalls(r.Context(), conversation, meta.DeviceZone, messages, reply,
+	// timer pending, unheard-of by the log, because a buffer nobody flushes
+	// goes where the errored turn goes).
+	tl := &timerRounds{}
+	reply, err = s.resolveTimerCalls(r.Context(), conversation, meta.DeviceZone, tl, messages, reply,
 		func(ctx context.Context, msgs []transcript.Message) (*model.Reply, error) {
 			return s.Model.Complete(ctx, model.Request{Model: meta.Model, Conversation: conversation, Messages: msgs})
 		})
@@ -925,6 +928,10 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, author stri
 		Content: content,
 	}); err != nil {
 		s.replyStoreError(w, "post message to conversation", conversation, err)
+		return
+	}
+	if err := tl.flush(s.Store, conversation); err != nil {
+		s.replyStoreError(w, "store the timer events of conversation", conversation, err)
 		return
 	}
 

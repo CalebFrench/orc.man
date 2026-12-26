@@ -514,8 +514,11 @@ func (s *Store) UpdateMeta(id string, fn func(*Meta) error) error {
 // The per-conversation lock is held across the meta read, the log write, the answer
 // check and the meta rewrite. An entry whose AnswerTo names an offer already
 // answered in this conversation is refused with ErrAlreadyAnswered; the first answer
-// wins. Nothing is written when the meta cannot be read, so an entry never lands in
-// a log whose counter is unreadable.
+// wins. A role timer entry is held to its envelope here too: an event outside set,
+// rang and cancelled, or no timer id to join on, is refused with ErrInvalidEntry —
+// storage will not hold a timer line whose readers would each have to interpret it
+// on their own. Nothing is written when the meta cannot be read, so an entry never
+// lands in a log whose counter is unreadable.
 //
 // When the log ends in the half-written line a crash left, the meta counter is moved
 // past the seq that line carried before the line is cut away. Cutting first and dying
@@ -541,6 +544,21 @@ func (s *Store) Append(id string, e Entry) (Entry, error) {
 	}
 	if strings.TrimSpace(e.Role) == "" {
 		return Entry{}, fmt.Errorf("%w: conversation %s: role is required", ErrInvalidEntry, id)
+	}
+	// A timer entry is only a moment in the history if it can be joined and
+	// drawn: the event names which one it is and the id is the join, so an
+	// entry missing either is refused where it stands — the same ErrInvalidEntry
+	// the UTF-8 rule returns, and for the same reason: storage would otherwise
+	// accept a line whose readers each invent their own reading of it.
+	if e.Role == RoleTimer {
+		if !e.TimerEvent.Valid() {
+			return Entry{}, fmt.Errorf("%w: conversation %s: a timer entry needs event set, rang or cancelled, not %q",
+				ErrInvalidEntry, id, string(e.TimerEvent))
+		}
+		if strings.TrimSpace(e.TimerID) == "" {
+			return Entry{}, fmt.Errorf("%w: conversation %s: a timer entry needs the timer id its halves join on",
+				ErrInvalidEntry, id)
+		}
 	}
 	if bad := entryTextProblem(e); bad != "" {
 		return Entry{}, badTextError(id, bad)
@@ -843,6 +861,13 @@ func entryTextProblem(e Entry) string {
 		{"offer_id", e.OfferID},
 		{"prompt", e.Prompt},
 		{"deliver_to", e.DeliverTo},
+		{"timer_event", string(e.TimerEvent)},
+		{"timer_id", e.TimerID},
+		{"timer_kind", e.TimerKind},
+		{"timer_label", e.TimerLabel},
+		{"timer_deadline", e.TimerDeadline},
+		{"timer_zone", e.TimerZone},
+		{"timer_zone_source", e.TimerZoneSource},
 	}
 	for i, o := range e.Options {
 		fields = append(fields,

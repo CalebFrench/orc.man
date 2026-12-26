@@ -168,6 +168,29 @@ func TestPageSendsItsClockZoneWithEveryMessage(t *testing.T) {
 	}
 }
 
+// A timer event is drawn as a card of its own, not as a bubble the assistant
+// typed: app.js branches on the store's timer role, builds the card from the
+// entry's envelope — the event word, the label, and the deadline read through
+// Intl in the zone a reminder was set to be read in — and takes every piece of
+// it into the DOM through textContent, which the innerHTML gate in
+// scripts/check holds for the whole of web/. The branch on the role is also
+// what keeps old logs honest: their plain "timer-up:" assistant lines carry no
+// timer role and still render as the ordinary text they always were.
+func TestTimerEventsRenderAsCardsNotBubbles(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+	for _, want := range []string{
+		`if (entry.role === "timer") return renderTimerEvent(entry);`,
+		"function renderTimerEvent(entry) {",
+		"function timerWhen(entry) {",
+		"entry.timer_zone",
+		"entry.timer_zone_source",
+	} {
+		if !strings.Contains(app, want) {
+			t.Errorf("app.js does not contain %q", want)
+		}
+	}
+}
+
 // TestConversationOpensYieldToTheLatestOne pins the page's own rule about its
 // screen — the conversation shown is the one asked for last — onto both of the
 // opens that can write it: the switch's GET and the new chat's POST. Each must
