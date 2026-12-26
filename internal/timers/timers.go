@@ -19,9 +19,14 @@
 //
 // # Why a timer is marked before anything is sent
 //
-// Firing appends one ordinary assistant entry to the conversation — the
-// transcript vocabulary, the "timer-up" line naming the label — and then
-// hands one notification to the push handoff. The timer is marked fired, and
+// Firing appends one timer entry to the conversation — role timer, event
+// rang, joined by its id to the set entry the turn that armed it left
+// behind, and carrying the "timer-up" line naming the label as its content,
+// so the entry reads as prose and separates from what the assistant types
+// the way the offer separates from what the person types — and then hands
+// one notification to the push handoff. A log written before this schema
+// holds fired lines as ordinary assistant entries with no set half; they
+// read on as the text they are. The timer is marked fired, and
 // that mark is on disk, before either happens. A crash after the mark can
 // therefore lose a notification; it cannot send a second one, because a
 // restart reads fired timers out of the file and never schedules them again.
@@ -131,12 +136,12 @@ type Timer struct {
 	ZoneSource   ZoneSource `json:"zone_source,omitempty"`
 }
 
-// EntryText is what a fired timer appends to its conversation: one ordinary
-// assistant line naming the label with the transcript's own "timer-up"
-// wording. Reminders ring in ReminderEntryText instead, and EntryTextFor
-// picks between the two by the row's kind — one pair of functions owns both
-// wordings so the log, the notification and the tests cannot describe the
-// same event three ways.
+// EntryText is the fired timer's line: the label named with the
+// transcript's own "timer-up" wording, carried as the content of the rang
+// entry and as the body of the notification. Reminders ring in
+// ReminderEntryText instead, and EntryTextFor picks between the two by the
+// row's kind — one pair of functions owns both wordings so the log, the
+// notification and the tests cannot describe the same event three ways.
 func EntryText(label string) string {
 	return fmt.Sprintf("timer-up: %q", label)
 }
@@ -372,9 +377,22 @@ func (s *Scheduler) fire(t Timer) {
 
 	text := EntryTextFor(t, s.now())
 	if _, err := s.Store.Append(t.Conversation, store.Entry{
-		Role:    store.RoleAssistant,
-		Author:  store.AuthorApp,
-		Content: text,
+		// The fired moment is a timer event, not something the assistant
+		// typed: the role and envelope are what the front end reads to draw
+		// an event card and what joins this line to the set entry the timer
+		// call left in the log. The content stays the human-readable fired
+		// line — the same words the notification carries — so an old client
+		// or a person reading the raw log loses nothing.
+		Role:            store.RoleTimer,
+		Author:          store.AuthorApp,
+		Content:         text,
+		TimerEvent:      store.TimerRang,
+		TimerID:         t.ID,
+		TimerKind:       t.Kind,
+		TimerLabel:      t.Label,
+		TimerDeadline:   t.Deadline.UTC().Format(time.RFC3339),
+		TimerZone:       t.Zone,
+		TimerZoneSource: string(t.ZoneSource),
 	}); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			// The conversation was deleted between the deadline and this

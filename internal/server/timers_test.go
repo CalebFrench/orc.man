@@ -1,8 +1,8 @@
 // The timer tools as a person meets them: a turn that calls set_timer comes
 // back as the assistant's answer after hearing the result, not as the call;
-// the log holds the person's message and the final words and nothing of the
-// exchange; a fired timer lands in the log and on every phone exactly once;
-// and none of it disturbs an offer.
+// the log holds the person's message, the timer event the call changed, and
+// the final words, in that order; a fired timer lands in the log and on every
+// phone exactly once; and none of it disturbs an offer.
 //
 // The clock the scheduler reads is the test's, so "fired" is an Advance and
 // a Tick — no test here sleeps toward a deadline. Waits exist only for the
@@ -85,6 +85,20 @@ func toolResultsOf(req fakeUpstreamRequest) []string {
 	return out
 }
 
+// continuationResult is the tool answer a continuation request ends with:
+// the reply to the call made a moment ago. The fakes used to spot a
+// continuation by “the request carries any tool result”, which was true only
+// of continuations while the exchange lived in memory alone; now a stored
+// timer round-trip is projected into every later request, so the tell is
+// where the request ends — mid-round on a tool message, or fresh on the
+// person's.
+func continuationResult(req fakeUpstreamRequest) (string, bool) {
+	if n := len(req.Messages); n > 0 && req.Messages[n-1].Role == "tool" {
+		return req.Messages[n-1].Content, true
+	}
+	return "", false
+}
+
 // calledOnceWithSetTimer answers the first request with a set_timer call and
 // every later one with text, capturing the continuation request whole.
 func (ts *testServer) setTimerThen(text, args string) *[]fakeUpstreamRequest {
@@ -104,11 +118,13 @@ func (ts *testServer) setTimerThen(text, args string) *[]fakeUpstreamRequest {
 }
 
 // A set_timer turn ends where a turn ends: with the assistant's sentence.
-// The call and its result travel to the model and no further — the log is
-// the person's message plus the final words, and the result the model heard
-// carries the id and the absolute UTC deadline, which is the whole tool
-// contract in one string.
-func TestSetTimerTurnAnswersAfterTheResultAndStoresNoExchange(t *testing.T) {
+// The call and its result travel to the model and land in the log between
+// the person's message and that sentence — a timer event entry carrying the
+// result as its content, with the id, kind, label and deadline in the
+// envelope — so the exchange is part of the conversation now, the way an
+// answered offer is, and the result the model heard carries the id and the
+// absolute UTC deadline, which is the whole tool contract in one string.
+func TestSetTimerTurnAnswersAfterTheResultAndStoresTheExchange(t *testing.T) {
 	ts := newTestServer(t)
 	sched, _ := ts.withTimers()
 	seen := ts.setTimerThen("Done — the kettle timer is running.", `{"seconds":300,"label":"kettle"}`)
@@ -158,19 +174,35 @@ func TestSetTimerTurnAnswersAfterTheResultAndStoresNoExchange(t *testing.T) {
 		t.Errorf("the result = %q, want the UTC deadline", tool.Content)
 	}
 
-	// The log: two entries. The exchange stays private to the turn.
+	// The log: three entries, in causal order — the person's message, the
+	// timer event, the final words. The event entry is the round-trip's
+	// other half: a fired line can join to it, Project can close the call
+	// against it, and compaction can read the pending deadline from it.
 	entries := ts.entries(conv.ID)
-	if len(entries) != 2 {
-		t.Fatalf("%d entries, want the person's message and the final words: %+v", len(entries), entries)
+	if len(entries) != 3 {
+		t.Fatalf("%d entries, want the person's message, the timer event and the final words: %+v", len(entries), entries)
 	}
-	for _, e := range entries {
-		if strings.Contains(e.Content, "timer set: id") {
-			t.Errorf("the tool exchange leaked into the log: %+v", e)
-		}
+	if entries[0].Role != store.RoleUser || entries[2].Role != store.RoleAssistant {
+		t.Fatalf("the turn's entries are %q…%q, want the person's message first and the answer last",
+			entries[0].Role, entries[2].Role)
+	}
+	set := entries[1]
+	if set.Role != store.RoleTimer || set.Author != store.AuthorApp ||
+		set.TimerEvent != store.TimerSet || set.TimerKind != "timer" || set.TimerLabel != "kettle" {
+		t.Fatalf("the middle entry = %+v, want an app-authored timer set event", set)
+	}
+	list := sched.List(conv.ID)
+	if set.TimerID != list[0].ID || set.TimerDeadline != "2026-02-11T09:35:00Z" {
+		t.Errorf("the set entry carries %q / %s, want the scheduled timer %s at 2026-02-11T09:35:00Z",
+			set.TimerID, set.TimerDeadline, list[0].ID)
+	}
+	if set.Content != tool.Content {
+		t.Errorf("the log says %q while the model heard %q; one round must not get two sentences",
+			set.Content, tool.Content)
 	}
 
 	// And the timer is really scheduled, against the scheduler's clock.
-	list := sched.List(conv.ID)
+	list = sched.List(conv.ID)
 	if len(list) != 1 || list[0].Label != "kettle" {
 		t.Fatalf("pending timers = %+v, want the kettle", list)
 	}
@@ -276,8 +308,8 @@ func TestTimerToolRefusalsComeBackAsToolResultsNamingTheirBound(t *testing.T) {
 
 			var result string
 			ts.Upstream.Reply = func(req fakeUpstreamRequest) (int, string) {
-				if tr := toolResultsOf(req); len(tr) > 0 {
-					result = tr[0]
+				if tr, ok := continuationResult(req); ok {
+					result = tr
 					return http.StatusOK, completionBody(`{"role":"assistant","content":"I cannot do that."}`, "stop", testPromptTokens)
 				}
 				return http.StatusOK, toolCallReply("call_refused", tc.tool, tc.args)
@@ -313,14 +345,24 @@ func TestListAndCancelTimerTools(t *testing.T) {
 	var results []string
 	var calls int
 	ts.Upstream.Reply = func(req fakeUpstreamRequest) (int, string) {
-		if tr := toolResultsOf(req); len(tr) > 0 {
-			results = tr
+		if tr, ok := continuationResult(req); ok {
+			results = []string{tr}
 			return http.StatusOK, completionBody(`{"role":"assistant","content":"One timer running."}`, "stop", testPromptTokens)
 		}
 		calls++
 		return http.StatusOK, toolCallReply("call_list", "list_timers", `{}`)
 	}
+	// The criterion is that a list turn adds no entries beyond the reply it
+	// produced, which is a statement about the total count: any entry the
+	// read wrongly left behind — a set, a rang, a stray line of assistant
+	// text — shows up here even if it names nothing the sets/cancels tally
+	// below counts.
+	beforeList := len(ts.entries(conv.ID))
 	ts.mustPost(conv.ID, "anything still running?")
+	if got := len(ts.entries(conv.ID)); got != beforeList+2 {
+		t.Errorf("%d entries after the list turn, want exactly the two of message and answer — a read logs nothing of its own",
+			got)
+	}
 
 	if len(results) != 1 {
 		t.Fatalf("%d tool results, want list_timers' one: %v", len(results), results)
@@ -344,8 +386,8 @@ func TestListAndCancelTimerTools(t *testing.T) {
 	listedID := listed.Timers[0].ID
 	results, calls = nil, 0
 	ts.Upstream.Reply = func(req fakeUpstreamRequest) (int, string) {
-		if tr := toolResultsOf(req); len(tr) > 0 {
-			results = tr
+		if tr, ok := continuationResult(req); ok {
+			results = []string{tr}
 			return http.StatusOK, completionBody(`{"role":"assistant","content":"Stopped."}`, "stop", testPromptTokens)
 		}
 		calls++
@@ -358,20 +400,46 @@ func TestListAndCancelTimerTools(t *testing.T) {
 	if len(sched.List(conv.ID)) != 0 {
 		t.Error("the cancelled timer is still pending")
 	}
+	// The cancel is an event in the log; the list, a read, left no event at
+	// all: the log is pasta-set (direct, not a tool turn), list-free, cancel
+	// recorded, and the two sentences around them.
+	var sets, cancels int
+	for _, e := range ts.entries(conv.ID) {
+		switch {
+		case e.Role == store.RoleTimer && e.TimerEvent == store.TimerSet:
+			sets++
+		case e.Role == store.RoleTimer && e.TimerEvent == store.TimerCancelled:
+			cancels++
+			if e.TimerID != listedID {
+				t.Errorf("the cancel entry names timer %q, want %q", e.TimerID, listedID)
+			}
+		}
+	}
+	if sets != 0 || cancels != 1 {
+		t.Errorf("%d set and %d cancel entries, want none from a scheduler-direct set and exactly one cancel — a read changes nothing and logs nothing",
+			sets, cancels)
+	}
 
-	// Cancel the same id again: refused, naming the id, turn continues.
+	// Cancel the same id again: refused, naming the id, turn continues — and
+	// the refusal, like every refused call, adds no entry: the log records
+	// what happened, not what was asked.
 	results = nil
 	ts.Upstream.Reply = func(req fakeUpstreamRequest) (int, string) {
-		if tr := toolResultsOf(req); len(tr) > 0 {
-			results = tr
+		if tr, ok := continuationResult(req); ok {
+			results = []string{tr}
 			return http.StatusOK, completionBody(`{"role":"assistant","content":"It was already gone."}`, "stop", testPromptTokens)
 		}
 		return http.StatusOK, toolCallReply("call_cancel2", "cancel_timer", `{"timer_id":`+strconv.Quote(listedID)+`}`)
 	}
+	before := len(ts.entries(conv.ID))
 	ts.mustPost(conv.ID, "cancel it again")
 	if len(results) != 1 || !strings.Contains(results[0], listedID) ||
 		!strings.Contains(results[0], "no pending timer") {
 		t.Fatalf("the second cancel = %v, want a refusal naming %q", results, listedID)
+	}
+	if got := len(ts.entries(conv.ID)); got != before+2 {
+		t.Errorf("%d entries after the refused cancel, want the two of message and answer — a refused call logs nothing",
+			got)
 	}
 }
 
@@ -477,9 +545,10 @@ func TestDeletingAConversationRemovesItsPendingTimers(t *testing.T) {
 	}
 }
 
-// The timer, fired: an ordinary assistant entry through the store's locking
-// path naming the label in the timer-up form, and one push per subscribed
-// phone whose body says timer and carries that same line. Then never again.
+// The timer, fired: one timer event through the store's locking path —
+// event rang, joined by id to the set entry, naming the label in the
+// timer-up form as its content — and one push per subscribed phone whose
+// body says timer and carries that same line. Then never again.
 func TestFiredTimerAppendsOnceAndPushesOncePerSubscription(t *testing.T) {
 	ts := newTestServer(t)
 	rec := ts.withPush()
@@ -532,8 +601,12 @@ func TestFiredTimerAppendsOnceAndPushesOncePerSubscription(t *testing.T) {
 
 	entries := ts.entries(conv.ID)
 	last := entries[len(entries)-1]
-	if last.Role != "assistant" || last.Author != "app" || last.Content != `timer-up: "kettle"` {
-		t.Errorf("the fired entry = %+v, want an app-authored assistant timer-up line", last)
+	if last.Role != store.RoleTimer || last.TimerEvent != store.TimerRang ||
+		last.Author != "app" || last.Content != `timer-up: "kettle"` {
+		t.Errorf("the fired entry = %+v, want an app-authored rang entry carrying the timer-up line", last)
+	}
+	if last.TimerID == "" {
+		t.Errorf("the fired entry carries no timer id; a fired line wants its join to the set half")
 	}
 
 	// Never again: the row is pruned, so another tick of the same scheduler
@@ -674,25 +747,36 @@ func TestStreamedSetTimerContinuesInTheSameConnection(t *testing.T) {
 	if final.Entry.Content != "Eggs in a minute." {
 		t.Errorf("the stored turn = %q, want the continuation's words", final.Entry.Content)
 	}
+	// The streamed path logs the exchange too, in the same order the waited
+	// path uses: the person's message went in at the first delta, the timer
+	// event lands right behind it at the same commit, and the assistant's
+	// words close the turn — the streamed log and the waited log read the
+	// same because the same code orders them.
 	entries := ts.entries(conv.ID)
-	if len(entries) != 2 || entries[0].Content != "eggs in a minute" {
-		t.Errorf("the log = %+v, want the person's message and the final words", entries)
+	if len(entries) != 3 || entries[0].Content != "eggs in a minute" {
+		t.Fatalf("the log = %+v, want the person's message, the timer event and the final words", entries)
 	}
-	for _, e := range entries {
-		if strings.Contains(e.Content, "timer set: id") {
-			t.Errorf("the tool exchange leaked into the streamed log: %+v", e)
-		}
+	if entries[1].Role != store.RoleTimer || entries[1].TimerEvent != store.TimerSet ||
+		entries[1].TimerLabel != "eggs" || !strings.Contains(entries[1].Content, "timer set: id") {
+		t.Errorf("the middle entry = %+v, want the streamed turn's timer set event under the person's message", entries[1])
 	}
-	if list := sched.List(conv.ID); len(list) != 1 || list[0].Label != "eggs" {
+	if entries[2].Role != store.RoleAssistant || entries[2].Content != "Eggs in a minute." {
+		t.Errorf("the last entry = %+v, want the continuation's words last", entries[2])
+	}
+	list := sched.List(conv.ID)
+	if len(list) != 1 || list[0].Label != "eggs" {
 		t.Errorf("the streamed turn's timer = %+v, want the eggs timer pending", list)
+	} else if entries[1].TimerID != list[0].ID {
+		t.Errorf("the logged event names timer %q, want the pending %s", entries[1].TimerID, list[0].ID)
 	}
 }
 
 // The third turn path — the source's reply turn — runs the same timer round
 // the waited and streamed paths run: the event lands, the turn it provokes
 // calls set_timer, the result goes back to the model, and the sentence after
-// it is what gets stored. The exchange stays private here too, and the bell
-// is armed against the scheduler's clock for the conversation the event made.
+// it is what gets stored — event entry and all, the way the person's paths
+// store it. The bell is armed against the scheduler's clock for the
+// conversation the event made.
 func TestSourceEventTurnResolvesTimerCalls(t *testing.T) {
 	ts := newTestServer(t)
 	sched, _ := ts.withTimers()
@@ -707,7 +791,7 @@ func TestSourceEventTurnResolvesTimerCalls(t *testing.T) {
 	// the finished turn: two completions — the call and the continuation —
 	// and the stored reply beside the offer.
 	if !waitFor(func() bool {
-		return ts.Upstream.Completions() >= 2 && len(ts.entries(event.ConversationID)) == 2
+		return ts.Upstream.Completions() >= 2 && len(ts.entries(event.ConversationID)) == 3
 	}, 5*time.Second) {
 		t.Fatalf("the event's turn did not finish its timer round: %d completions, %d entries",
 			ts.Upstream.Completions(), len(ts.entries(event.ConversationID)))
@@ -737,16 +821,16 @@ func TestSourceEventTurnResolvesTimerCalls(t *testing.T) {
 		t.Errorf("the result = %q, want the scheduler's confirmation with the UTC deadline", tool.Content)
 	}
 
-	// The log holds the offer and the model's final words — nothing of the
-	// exchange, on this path either.
-	if got := ts.entries(event.ConversationID)[1]; got.Role != store.RoleAssistant ||
+	// The log holds the turn's entry, the timer event and the model's final
+	// words: a source conversation's timer events land the way the person's
+	// do, so a fired line there has its set half too.
+	if got := ts.entries(event.ConversationID)[2]; got.Role != store.RoleAssistant ||
 		got.Content != "I'll check the kettle at 09:35 UTC." {
 		t.Errorf("the turn stored %+v, want the model's sentence after the result", got)
 	}
-	for _, e := range ts.entries(event.ConversationID) {
-		if strings.Contains(e.Content, "timer set: id") {
-			t.Errorf("the tool exchange leaked into the event's log: %+v", e)
-		}
+	if set := ts.entries(event.ConversationID)[1]; set.Role != store.RoleTimer ||
+		set.TimerEvent != store.TimerSet || set.TimerLabel != "kettle" {
+		t.Errorf("the event's log holds %+v between the turn and the reply, want the kettle set event", set)
 	}
 
 	// And the bell is really armed for the conversation the event made.

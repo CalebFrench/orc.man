@@ -300,8 +300,19 @@ func TestFiringAppendsTheLineNotifiesAndPrunes(t *testing.T) {
 		t.Fatalf("%d entries, want the one fired line", len(entries))
 	}
 	e := entries[0]
-	if e.Role != store.RoleAssistant || e.Author != store.AuthorApp {
-		t.Errorf("the fired entry is a %s by %s, want an assistant entry authored app", e.Role, e.Author)
+	if e.Role != store.RoleTimer || e.Author != store.AuthorApp {
+		t.Errorf("the fired entry is a %s by %s, want a timer entry authored app — the front end and the "+
+			"projection tell a fired bell from what the assistant types by that role, and old logs' plain "+
+			"assistant lines still read without one", e.Role, e.Author)
+	}
+	if e.TimerEvent != store.TimerRang || e.TimerID != timer.ID {
+		t.Errorf("the fired entry carries event %q for timer %q, want rang for %s — the join to its set half",
+			string(e.TimerEvent), e.TimerID, timer.ID)
+	}
+	if e.TimerKind != KindTimer || e.TimerLabel != "kettle" ||
+		e.TimerDeadline != timer.Deadline.UTC().Format(time.RFC3339) {
+		t.Errorf("the fired entry's envelope = %q/%q/%q, want timer/kettle/%s",
+			e.TimerKind, e.TimerLabel, e.TimerDeadline, timer.Deadline.UTC().Format(time.RFC3339))
 	}
 	if e.Content != got[0].text {
 		t.Errorf("the entry says %q while the notification says %q; one event must not get two sentences",

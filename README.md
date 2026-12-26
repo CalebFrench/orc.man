@@ -344,9 +344,13 @@ restart, and either can be cancelled by id — one list, one cancel path, one fa
   id that never was or already fired — naming the id and which. `list_timers` takes nothing and
   answers with the conversation's pending timers and reminders, soonest first, each with its id,
   kind, label and UTC deadline, and with the zone and its source on a reminder. These run at the server: the calls, their results and the follow-up model call happen
-  inside the turn, the endpoint sees only the final answer, and the exchange stays out of the log
-  — the log holds the person's message and the assistant's final words, the same two entries an
-  unhindered turn makes. A refusal — zero seconds, one hundred thousand seconds, an id nobody is
+  inside the turn, and the endpoint sees only the final answer. The exchange is in the log: a call
+  that changed something — a set, or a cancel that took a row out — appends a `timer` entry
+  between the person's message and the assistant's final words, carrying the event envelope
+  (`timer_event` of `set` or `cancelled`, with `timer_id`, `timer_kind`, `timer_label` and
+  `timer_deadline`, and on a reminder also `timer_zone` and `timer_zone_source`) and the tool
+  result as its content — the same words the model heard. A read (`list_timers`) and a refused
+  call changed nothing and log nothing: the record says what happened, not what was asked. A refusal — zero seconds, one hundred thousand seconds, an id nobody is
   waiting on — goes back to the model as the tool result naming the bound or the id, and the
   model turns it into an apology; the endpoint never sees a failure it could explain better.
   The loop is bounded at four result-to-call rounds: a model that answers every result with a
@@ -379,13 +383,19 @@ restart, and either can be cancelled by id — one list, one cancel path, one fa
   `03:30`. The resolution scans the zone's real transitions; no synthetic offsets are involved,
   and the tests pin both examples plus `Europe/London` `2026-10-25 01:30` → `00:30 UTC` and
   `America/New_York` `2026-03-08 02:30` → `07:30 UTC`.
-- **Ringing.** A fired row appends an ordinary assistant entry through the store's locking path:
+- **Ringing.** A fired row appends a `timer` entry through the store's locking path: role
+  `timer`, `timer_event: "rang"`, and the envelope the set entry carried — joined to it by
+  `timer_id`, the way an answer joins its offer by `offer_id` — so the front end can draw an
+  event rather than a reply, and `Project` can close the round-trip against the set. The content
+  stays the human-readable fired line:
   `timer-up: "<label>"` for a countdown, or
   `reminder-up: "<label>" (set for 2026-11-27 09:00 Europe/Berlin)` for a reminder — the wall time
   shown in the zone the person set it in, with `, fired 2h10m late` appended when a reminder rings
   more than a minute after its instant (the restarted scheduler ringing an elapsed row says how
   late it is rather than pretending to be on time). That one wording is the log line and the push
-  body's `prompt` — the same function's output, so the two cannot drift. The push body carries
+  body's `prompt` — the same function's output, so the two cannot drift. A log written before the
+  envelope existed keeps its plain assistant `timer-up:` lines and its absent sets; nothing
+  rewrites history, and both shapes read. The push body carries
   `{"kind": "timer" | "reminder", "title", "prompt", "conversation_id", "timer_id"}`: `kind` is
   how a phone distinguishes the two bells from each other and from an offer, whose body has no
   `kind` at all, and no offer field rides along. One notification per
@@ -445,6 +455,14 @@ every turn and show up as unexplained slowness rather than as a bug.
   - **still live and unanswered** — no message at all. It is on the screen, not in the history, and
     omitting it is what keeps the transcript valid when the person types something while an offer is
     pending. Which offer is live is read from the log: the last one, unless it has been answered.
+- A timer event is a round-trip the same way, and closed by the same helper. A set entry with no
+  rang reads as a closed `set_timer` (or `set_reminder`, by the entry's kind) pair at the set's
+  position — pending, with the scheduler's confirmation as the result, so a compacted handoff still
+  sees the owed bell from the log alone. A set with its rang contributes once, at the rang's
+  position, closed by the fired line. A cancelled entry is its own closed `cancel_timer` pair. The
+  call ids are `timer_<timer id>` and `cancel_<timer id>`, beside `call_<offer id>` and
+  `carry_<offer id>`. A rang with no set half, or an old plain assistant `timer-up:` line, reads on
+  as assistant text: never an open call, never dropped.
 - The source's report on a choice is the entry carrying that offer's `offer_id`. It has to be: the
   answer used up `answer_to` for that offer, since one answer per offer is accepted.
 - Each pair sits at the position of the entry that completes it — the answer's, or the report's.
@@ -453,8 +471,9 @@ every turn and show up as unexplained slowness rather than as a bug.
 - Every `tool_calls` message is followed immediately by its result. One helper builds a pair, and a
   test asserts the invariant by walking every projection the table produces.
 - A log that does not say what it means is an error naming the entry and its seq: a role outside the
-  three, an `answer_to` or `offer_id` naming no offer, an offer with no id, two offers sharing one,
-  and a report on an offer nobody answered.
+  four this version defines, an `answer_to` or `offer_id` naming no offer, an offer with no id, two
+  offers sharing one, a report on an offer nobody answered, and a timer entry with no id or an
+  event name outside `set`, `rang` and `cancelled`.
 - The UI renders each question once, by offer id: one block per offer, its answer drawn inside it
   rather than as a line of its own (see "Chatting in a browser").
 

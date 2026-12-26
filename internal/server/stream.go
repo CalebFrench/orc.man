@@ -162,6 +162,15 @@ type turnStream struct {
 	// happens inside the first delta, where the response head goes out too.
 	pending string
 
+	// timers is the turn's buffered timer entries (see timerRounds): the
+	// person's message must precede them, so they go in at the commit, right
+	// behind it, and whatever a later round records lands at the final flush
+	// before the assistant's entry.
+	timers *timerRounds
+	// warnf is the server's log line, for the one failure the commit absorbs
+	// rather than turning into a refusal.
+	warnf func(format string, v ...any)
+
 	// committed says the head went out and the person's message is in the log.
 	committed bool
 	// commitErr holds the store refusal that stopped the stream before the
@@ -173,15 +182,23 @@ type turnStream struct {
 	text strings.Builder
 }
 
-// commit puts the person's message in the log and the response head on the
-// wire, together, once. Together is the point: before them a refusal can still
-// be an honest JSON 400/404/502, after them the response can only speak ndjson,
-// so one cannot go out without the other.
+// commit puts the person's message in the log — and, behind it, the timer
+// entries the turn's rounds have recorded so far — and the response head on
+// the wire, together, once. Together is the point: before them a refusal can
+// still be an honest JSON 400/404/502, after them the response can only speak
+// ndjson, so one cannot go out without the other.
 //
 // The first delta calls it; streamTurn also calls it before a terminal line,
 // because a turn can stream zero deltas and still be a real turn — one that
 // asks a question is the usual case, and its offer needs the person's message
 // under it just as an answer does.
+//
+// A timer-entry failure does not poison the commit the way the message's own
+// append does: the message is in, the head can honestly go out, and the
+// entries stay buffered for streamTurn's final flush to retry. Losing them is
+// the armed-and-unlogged failure the timers file already accepts — one loud
+// line, and a stream that stops over it would retract a head that is already
+// true.
 func (st *turnStream) commit() error {
 	if st.commitErr != nil {
 		return st.commitErr
@@ -196,6 +213,9 @@ func (st *turnStream) commit() error {
 	}); err != nil {
 		st.commitErr = err
 		return err
+	}
+	if err := st.timers.flush(st.store, st.id); err != nil {
+		st.warnf("store the timer events of conversation %s at the stream commit: %v", st.id, err)
 	}
 	st.w.Header().Set("Content-Type", contentTypeNDJSON)
 	st.w.WriteHeader(http.StatusOK)
@@ -239,7 +259,9 @@ func (s *Server) streamTurn(w http.ResponseWriter, r *http.Request, author, id s
 		return
 	}
 
-	st := &turnStream{w: w, fr: newNDJSON(w, flusher), store: s.Store, id: id, author: author, pending: content}
+	tl := &timerRounds{}
+	st := &turnStream{w: w, fr: newNDJSON(w, flusher), store: s.Store, id: id, author: author,
+		pending: content, timers: tl, warnf: s.warnf}
 	reply, err := s.Model.Stream(r.Context(), model.Request{
 		// The same request the waited path sends — see postMessage for why a
 		// conversation's own model name travels with it.
@@ -258,7 +280,7 @@ func (s *Server) streamTurn(w http.ResponseWriter, r *http.Request, author, id s
 	// continuation is not optional: it is what keeps "a connection that shows
 	// a delta has a turn behind it" true of the second round's deltas too.
 	if err == nil {
-		reply, err = s.resolveTimerCalls(r.Context(), id, meta.DeviceZone, messages, reply,
+		reply, err = s.resolveTimerCalls(r.Context(), id, meta.DeviceZone, tl, messages, reply,
 			func(ctx context.Context, msgs []transcript.Message) (*model.Reply, error) {
 				if cerr := st.commit(); cerr != nil {
 					return nil, cerr
@@ -332,6 +354,16 @@ func (s *Server) streamTurn(w http.ResponseWriter, r *http.Request, author, id s
 	if err := st.commit(); err != nil {
 		s.replyStoreError(w, "post message to conversation", id, err)
 		return
+	}
+
+	// The rounds that ran after the commit recorded their entries into tl
+	// behind the ones the commit already wrote; this catches the rest, in
+	// order, before the assistant's entry can sit under them. A refusal here
+	// is the armed-and-unlogged failure the timers file accepts — the head
+	// went out and the person is watching; the turn finishes and this line is
+	// what says a bell rang unheard-of by the log.
+	if err := tl.flush(s.Store, id); err != nil {
+		s.warnf("store the timer events of conversation %s: %v", id, err)
 	}
 
 	// The turn goes in here, once, by this code and no other — the same

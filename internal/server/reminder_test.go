@@ -124,6 +124,63 @@ func TestBrowserZoneIsRecordedAndRemindersReadIt(t *testing.T) {
 	}
 }
 
+// A set_reminder turn leaves its set in the stored log the way a set_timer
+// turn leaves its countdown: the person's message, then the event entry,
+// then the answer — and the event carries the zone half of the envelope,
+// because "to be read at 9 Berlin time" is part of what was set, not a
+// detail a later reader may invent. The scheduler row proves what was armed;
+// this proves the log says so, read back from disk: id, kind, label, the
+// resolved deadline, the zone it was read in and the source it came from,
+// with the tool result word for word as the entry's content.
+func TestSetReminderTurnStoresTheSetWithItsZone(t *testing.T) {
+	ts := newTestServer(t)
+	sched, _ := ts.withTimers()
+	seen := ts.reminderThen("set_reminder", "call_rem_1",
+		`{"at":"2026-11-27T09:00","label":"call the vet"}`,
+		"I'll ring you at 9 on the 27th.")
+
+	conv := open(t, ts)
+	out := ts.postWithZone(conv.ID, "remind me to call the vet at 9 on the 27th", "Europe/Berlin")
+	if out.Entry == nil || out.Offer != nil {
+		ts.t.Fatalf("turn = %+v, want an entry, not an offer", out)
+	}
+
+	entries := ts.entries(conv.ID)
+	if len(entries) != 3 {
+		ts.t.Fatalf("%d entries, want the person's message, the set event and the answer: %+v",
+			len(entries), entries)
+	}
+	if entries[0].Role != store.RoleUser || entries[2].Role != store.RoleAssistant {
+		ts.t.Fatalf("the turn's entries are %q…%q, want the person's message first and the answer last",
+			entries[0].Role, entries[2].Role)
+	}
+	set := entries[1]
+	if set.Role != store.RoleTimer || set.Author != store.AuthorApp || set.TimerEvent != store.TimerSet {
+		ts.t.Fatalf("the middle entry = %+v, want an app-authored timer set event", set)
+	}
+	listed := sched.List(conv.ID)
+	if len(listed) != 1 {
+		ts.t.Fatalf("pending = %+v, want the reminder", listed)
+	}
+	if set.TimerID != listed[0].ID || set.TimerKind != "reminder" || set.TimerLabel != "call the vet" {
+		t.Errorf("the set entry carries %q/%q/%q, want the scheduled reminder %s, reminder, \"call the vet\"",
+			set.TimerID, set.TimerKind, set.TimerLabel, listed[0].ID)
+	}
+	if set.TimerDeadline != "2026-11-27T08:00:00Z" {
+		t.Errorf("the set entry's deadline = %q, want 2026-11-27T08:00:00Z (09:00 Berlin)", set.TimerDeadline)
+	}
+	if set.TimerZone != "Europe/Berlin" || set.TimerZoneSource != string(timers.ZoneFromDevice) {
+		t.Errorf("the set entry's zone = %q from %q, want Europe/Berlin from the device — the zone travels with the event, not only with the schedule row",
+			set.TimerZone, set.TimerZoneSource)
+	}
+	// The content is the sentence the model heard, so one round cannot grow
+	// two accounts of itself.
+	if res := resultOf(t, seen); set.Content != res {
+		t.Errorf("the log says %q while the model heard %q; one round must not get two sentences",
+			set.Content, res)
+	}
+}
+
 // A zone named in the call wins over the device's, is reported as the
 // model's override rather than passed off as the person's own, and resolves
 // against the place named — Tokyo's 09:00 is the midnight UTC the server
@@ -309,8 +366,9 @@ func TestListAndCancelCoverBothKindsThroughTheAPI(t *testing.T) {
 }
 
 // A fired reminder lands the way a fired timer lands — one app-authored
-// assistant line — and its line says reminder and the zone, and the push
-// body says reminder in the field and carries that same line.
+// timer entry whose content is the fired line — and its line says reminder
+// and the zone, and the push body says reminder in the field and carries
+// that same line.
 func TestFiredReminderAppendsItsLineAndPushesAsAReminder(t *testing.T) {
 	ts := newTestServer(t)
 	rec := ts.withPush()
@@ -331,8 +389,15 @@ func TestFiredReminderAppendsItsLineAndPushesAsAReminder(t *testing.T) {
 	line := `reminder-up: "call the vet" (set for 2026-02-11 10:35 Europe/Berlin)`
 	entries := ts.entries(conv.ID)
 	last := entries[len(entries)-1]
-	if last.Role != "assistant" || last.Author != "app" || last.Content != line {
-		t.Errorf("the fired entry = %+v, want the app-authored reminder line %q", last, line)
+	if last.Role != store.RoleTimer || last.TimerEvent != store.TimerRang ||
+		last.Author != "app" || last.Content != line {
+		t.Errorf("the fired entry = %+v, want the app-authored rang entry carrying the reminder line %q",
+			last, line)
+	}
+	if last.TimerKind != "reminder" || last.TimerZone != "Europe/Berlin" || last.TimerZoneSource != "device" {
+		t.Errorf("the fired entry's reminder envelope = %q/%q/%q, want reminder/Europe/Berlin/device — "+
+			"the zone it was set to be read in travels with the event, not just with the schedule row",
+			last.TimerKind, last.TimerZone, last.TimerZoneSource)
 	}
 	var payload map[string]any
 	if err := json.Unmarshal([]byte(rec.allPayloads()[0]), &payload); err != nil {
@@ -546,13 +611,18 @@ func TestDeviceZoneTravelsAndAlreadySetRemindersStayPut(t *testing.T) {
 		t.Errorf("the post-travel reminder is %q from %q, want America/New_York from device", newYork.Zone, newYork.ZoneSource)
 	}
 
-	// And the model was told the same, in its tool result for the second call.
+	// And the model was told the same, in its tool result for the second
+	// call — the last tool result the request carries. It is no longer the
+	// only one in the transcript: the Berlin exchange is in the log now, and
+	// Project hands the model every timer round-trip the conversation has
+	// stored, which is exactly what keeps a pending deadline readable after
+	// compaction. The one that answers this turn must name New York.
 	mu.Lock()
 	defer mu.Unlock()
 	res := toolResultsOf(seen[len(seen)-1])
-	if len(res) != 1 || !strings.Contains(res[0], "America/New_York") ||
-		!strings.Contains(res[0], "zone from the person's own device") {
-		t.Errorf("the post-travel tool result = %v, want it to name America/New_York as the device's zone", res)
+	if len(res) == 0 || !strings.Contains(res[len(res)-1], "America/New_York") ||
+		!strings.Contains(res[len(res)-1], "zone from the person's own device") {
+		t.Errorf("the post-travel tool result = %v, want its last entry to name America/New_York as the device's zone", res)
 	}
 }
 

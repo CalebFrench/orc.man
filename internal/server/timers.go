@@ -2,19 +2,29 @@
 // list_timers are calls the model makes at the server, not offers to the
 // person, so the turn that makes one has to get its answers back to the
 // model before it can end. This file is that round — the loop, the four
-// executors, and the tool results they hand back — and the one store rule it
-// leans on:
+// executors, the tool results they hand back, and the log entries the ones
+// that changed something leave behind — and the store rules it leans on:
 //
-// A timer tool exchange never lands in the log. The log records the turn as
-// it ended — the person's message and the assistant's final words — because
-// the exchange is private to the turn that made it, and Project would
-// otherwise have to keep open tool calls "resolved" that the scheduler
-// answered and nobody stored answers for. The offer contract is untouched:
-// an ask_user call is an offer exactly as it was before these tools existed,
-// made by appendTurn on the same path, and a reply that mixes ask_user with
-// a timer call still becomes the offer — the ask_user outranks, the timers
-// are not run, and the log line names what was left unrun so the half of the
-// reply that was real is visible.
+// A timer call that changed something lands in the log the way a choice is
+// in it: one entry per successful set_timer, set_reminder or cancel_timer,
+// carrying the timer envelope (see store.RoleTimer) and the tool result as
+// its content, so Project can render the closed round-trip the scheduler
+// answered, compaction can read a pending deadline from the log alone, and
+// a fired entry has a set entry to call. A call that read (list_timers) or
+// that was refused — bad arguments, an unknown id, a zone that will not
+// load — changed nothing and leaves nothing: the log records what happened,
+// not what the model asked for. The entries are buffered rather than
+// appended where they happen because the person's message must precede them
+// in the log, and on both paths that message lands after the rounds run —
+// after the reply on the waited path, at the first delta on the streamed
+// one. Whoever runs the turn appends the message and then flushes, so the
+// timer entries land after the person's message and before the assistant's
+// final entry. The offer contract is untouched: an ask_user call is an offer
+// exactly as it was before these tools existed, made by appendTurn on the
+// same path, and a reply that mixes ask_user with a timer call still becomes
+// the offer — the ask_user outranks, the timers are not run, and the log
+// line names what was left unrun so the half of the reply that was real is
+// visible.
 //
 // The loop that feeds results back is bounded. A model that calls set_timer,
 // hears "timer set", and calls it again has learned nothing new and would
@@ -32,11 +42,11 @@
 // half the success story above keeps out of sight: set_timer has already
 // armed a bell by the time the person's message is appended, so a turn
 // whose continuation errors or whose append is refused can leave a timer
-// pending for a conversation whose log records nothing that asked for it.
-// That is the accepted cost of running the effects inside the turn — the
-// entry a fire appends names its label and stands on its own — and the
-// round bound is what caps how many bells one broken turn can arm.
-
+// pending for a conversation whose log records nothing that asked for it —
+// the buffered entries go where the errored turn goes, nowhere. That is the
+// accepted cost of running the effects inside the turn — the entry a fire
+// appends names its label and stands on its own, joined to a set or not —
+// and the round bound is what caps how many bells one broken turn can arm.
 package server
 
 import (
@@ -48,6 +58,7 @@ import (
 	"time"
 
 	"orc.man/internal/model"
+	"orc.man/internal/store"
 	"orc.man/internal/timers"
 	"orc.man/internal/transcript"
 )
@@ -56,6 +67,35 @@ import (
 // Four is generous for "set one, list them, answer" and stops a model that
 // treats set_timer as a greeting before it fills a conversation with bells.
 const maxTimerToolRounds = 4
+
+// timerRounds buffers the log entries a turn's timer rounds produce. They
+// are buffered rather than appended where they happen because the person's
+// message has to precede them in the log and lands after the rounds run on
+// both paths — after the reply waited, at the first delta streamed. Whoever
+// runs the turn appends the message, flushes this, and only then appends the
+// assistant's entry, so the log reads: person, timer events, answer.
+type timerRounds struct {
+	pending []store.Entry
+}
+
+// record holds one timer entry back for the flush.
+func (t *timerRounds) record(e store.Entry) { t.pending = append(t.pending, e) }
+
+// flush appends the recorded entries in order and empties what it managed
+// to write. An error — a conversation deleted under the turn — leaves the
+// failed entry and everything after it buffered: the caller either fails the
+// turn outright (waited) or logs and lets the last flush before the final
+// entry retry (streamed). A timer armed and unlogged is the failure the file
+// header already accepts; a timer logged twice is not offered.
+func (t *timerRounds) flush(st *store.Store, id string) error {
+	for len(t.pending) > 0 {
+		if _, err := st.Append(id, t.pending[0]); err != nil {
+			return err
+		}
+		t.pending = t.pending[1:]
+	}
+	return nil
+}
 
 // resolveTimerCalls answers the timer calls of a reply and lets the model
 // speak again, until the reply says something it can end on or the round
@@ -84,10 +124,22 @@ const maxTimerToolRounds = 4
 // the meta the turn already read: a set_reminder with no zone named in the
 // call resolves against it, and with nothing at all it falls back to UTC —
 // never to the server's own machine zone. Empty is "the browser never said".
+//
+// tl collects the log entries the successful calls produce; the caller owns
+// one and flushes it after the person's message lands (see timerRounds).
+// Every turn path passes a buffer; a nil one is a caller bug, not a mode.
+// The entries then land in a private buffer that outlives nothing — quiet
+// data loss — so the line below says so at the moment it becomes true, and
+// the turn goes on working rather than dying over a missing slice.
 func (s *Server) resolveTimerCalls(ctx context.Context, conversation, deviceZone string,
-	messages []transcript.Message, reply *model.Reply,
+	tl *timerRounds, messages []transcript.Message, reply *model.Reply,
 	again func(context.Context, []transcript.Message) (*model.Reply, error),
 ) (*model.Reply, error) {
+	if tl == nil {
+		s.warnf("conversation %s: a timer round ran with no log buffer; its timer events will not reach the log",
+			conversation)
+		tl = &timerRounds{}
+	}
 	if s.Timers == nil {
 		// No scheduler wired: timer calls become what calls to a function
 		// this server never offered became — raw text, plus the log line.
@@ -136,12 +188,18 @@ func (s *Server) resolveTimerCalls(ctx context.Context, conversation, deviceZone
 			ToolCalls: reply.ToolCalls,
 		})
 		for _, call := range reply.ToolCalls {
+			result, entry := s.runTimerTool(conversation, deviceZone, call)
 			roundMsgs = append(roundMsgs, transcript.Message{
 				Role:       "tool",
-				Content:    s.runTimerTool(conversation, deviceZone, call),
+				Content:    result,
 				ToolCallID: call.ID,
 				Name:       call.Function.Name,
 			})
+			if entry != nil {
+				// A call that changed something has a log entry to leave;
+				// a read and a refusal have none, and neither says so here.
+				tl.record(*entry)
+			}
 		}
 
 		next, err := again(ctx, roundMsgs)
@@ -160,26 +218,33 @@ func (s *Server) resolveTimerCalls(ctx context.Context, conversation, deviceZone
 	return reply, nil
 }
 
-// runTimerTool executes one timer call and returns the tool result text: the
-// scheduler's answer on success, the scheduler's or the parser's refusal on
-// failure, each naming what it refused and why. The refusal goes back to the
-// model rather than out to the person because the model is who asked; a
+// runTimerTool executes one timer call and returns the tool result text:
+// the scheduler's answer on success, the scheduler's or the parser's refusal
+// on failure, each naming what it refused and why. The refusal goes back to
+// the model rather than out to the person because the model is who asked; a
 // refused set_timer is a turn that says "that duration is past the 24-hour
 // limit", and the endpoint never sees a failure it could act on better than
 // the assistant can.
-func (s *Server) runTimerTool(conversation, deviceZone string, call transcript.ToolCall) string {
+//
+// The second return is the entry a successful call leaves in the log: a set
+// or cancel that armed or removed something has a timer envelope to record,
+// with the result text as its content — the same words the model heard.
+// A refusal or a read (list_timers) changed nothing and returns nil: the log
+// records what happened, not what was asked.
+func (s *Server) runTimerTool(conversation, deviceZone string, call transcript.ToolCall) (string, *store.Entry) {
 	switch call.Function.Name {
 	case model.SetTimer:
 		d, label, err := model.ParseSetTimer(call)
 		if err != nil {
-			return err.Error()
+			return err.Error(), nil
 		}
 		t, err := s.Timers.Set(conversation, label, d)
 		if err != nil {
-			return err.Error()
+			return err.Error(), nil
 		}
-		return fmt.Sprintf("timer set: id %s, label %q, rings at %s UTC. Tell the person both the id and the deadline.",
+		out := fmt.Sprintf("timer set: id %s, label %q, rings at %s UTC. Tell the person both the id and the deadline.",
 			t.ID, t.Label, t.Deadline.UTC().Format(time.RFC3339))
+		return out, timerEntry(store.TimerSet, t, out)
 
 	case model.SetReminder:
 		// The whole precedence runs here and nowhere else: the zone named in
@@ -191,16 +256,16 @@ func (s *Server) runTimerTool(conversation, deviceZone string, call transcript.T
 		// daylight-saving decisions this delegates to).
 		wall, zoneArg, label, err := model.ParseSetReminder(call)
 		if err != nil {
-			return err.Error()
+			return err.Error(), nil
 		}
 		loc, zoneName, src, err := timers.ResolveZone(zoneArg, deviceZone)
 		if err != nil {
-			return err.Error()
+			return err.Error(), nil
 		}
 		r := timers.ResolveLocal(loc, wall)
 		t, err := s.Timers.SetReminder(conversation, label, r.Instant, zoneName, src)
 		if err != nil {
-			return err.Error()
+			return err.Error(), nil
 		}
 		out := fmt.Sprintf("reminder set: id %s, label %q, rings at %s UTC — %s in %s (zone from %s).",
 			t.ID, t.Label, t.Deadline.UTC().Format(time.RFC3339),
@@ -230,23 +295,24 @@ func (s *Server) runTimerTool(conversation, deviceZone string, call transcript.T
 			}
 		}
 		out += " Tell the person the id and when it rings for them."
-		return out
+		return out, timerEntry(store.TimerSet, t, out)
 
 	case model.CancelTimer:
 		id, err := model.ParseCancelTimer(call)
 		if err != nil {
-			return err.Error()
+			return err.Error(), nil
 		}
 		t, err := s.Timers.Cancel(id)
 		if err != nil {
-			return err.Error()
+			return err.Error(), nil
 		}
-		return fmt.Sprintf("%s %s cancelled: it had been set to ring at %s UTC with label %q.",
+		out := fmt.Sprintf("%s %s cancelled: it had been set to ring at %s UTC with label %q.",
 			kindWord(t.Kind), t.ID, t.Deadline.UTC().Format(time.RFC3339), t.Label)
+		return out, timerEntry(store.TimerCancelled, t, out)
 
 	case model.ListTimers:
 		if err := model.ParseListTimers(call); err != nil {
-			return err.Error()
+			return err.Error(), nil
 		}
 		listed := s.Timers.List(conversation)
 		out := make([]listedTimer, 0, len(listed))
@@ -272,14 +338,43 @@ func (s *Server) runTimerTool(conversation, deviceZone string, call transcript.T
 		if err != nil {
 			// A []listedTimer cannot fail to marshal; reaching here is a bug,
 			// and a tool result saying so beats the turn dying over a string.
-			return fmt.Sprintf("list_timers: internal error: %v", err)
+			return fmt.Sprintf("list_timers: internal error: %v", err), nil
 		}
-		return string(b)
+		// A read. Nothing changed, so the log gains nothing: a list_timers is
+		// not a moment in the conversation's history, and an entry per glance
+		// would make the log a transcript of the model looking at things.
+		return string(b), nil
 	}
 
 	// Unreachable through allTimerCalls; a switch with no default is how a
 	// fourth timer tool becomes a compile-visible decision here.
-	return fmt.Sprintf("%s: this server cannot run that call", call.Function.Name)
+	return fmt.Sprintf("%s: this server cannot run that call", call.Function.Name), nil
+}
+
+// timerEntry is the log line a successful timer mutation leaves: the timer's
+// envelope — id, kind, label, deadline, and for a reminder the zone and its
+// source — with the tool result the model heard as the entry's content, so
+// the log holds one readable sentence beside the fields the projection and
+// the front end read. The fired entry joins this set entry through
+// TimerID the way an answer joins its offer; the projection closes the
+// round-trip with it (see transcript.Project).
+func timerEntry(ev store.TimerEvent, t timers.Timer, result string) *store.Entry {
+	e := &store.Entry{
+		Role:          store.RoleTimer,
+		Author:        store.AuthorApp,
+		TimerEvent:    ev,
+		TimerID:       t.ID,
+		TimerKind:     kindWord(t.Kind),
+		TimerLabel:    t.Label,
+		TimerDeadline: t.Deadline.UTC().Format(time.RFC3339),
+		// A countdown was read in no zone, so its row carries none and these
+		// are empty for it — omitempty keeps them out of the stored JSON, the
+		// same shape the fired entry of a countdown has (see timers.fire).
+		TimerZone:       t.Zone,
+		TimerZoneSource: string(t.ZoneSource),
+		Content:         result,
+	}
+	return e
 }
 
 // listedTimer is one entry of list_timers' answer: the facts a model needs

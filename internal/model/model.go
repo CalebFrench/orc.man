@@ -1294,13 +1294,16 @@ func AskUserTool() Tool { return askUserTool }
 // one spelling shared here is what stops "set_timer" in one file and
 // "set timer" in another from being two different tools. ask_user's name is
 // internal/transcript's (the log and the projection are that package's
-// domain); these three have no transcript meaning — a timer tool call is a
-// private exchange between the model and the scheduler, fully spent the
-// moment its result is back — so they live here, beside the declarations.
+// domain), and so are the three timer names that reach the log: a set,
+// reminder-set or cancel exchange is now stored and projected as the call it
+// was, so transcript.Project names the same tools and takes the names from
+// that one place. list_timers reads and answers inside the turn, leaves no
+// entry, and keeps a name with no transcript meaning — it lives here, beside
+// the declarations.
 const (
-	SetTimer    = "set_timer"
-	SetReminder = "set_reminder"
-	CancelTimer = "cancel_timer"
+	SetTimer    = transcript.SetTimer
+	SetReminder = transcript.SetReminder
+	CancelTimer = transcript.CancelTimer
 	ListTimers  = "list_timers"
 
 	// MaxTimerSeconds is the farthest out a timer may be set — 24 hours, in

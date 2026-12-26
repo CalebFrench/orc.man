@@ -208,11 +208,14 @@ const roleLabels = {
 //
 // A choice is the exception to "one entry, one line": an offer is a block, and the
 // block needs the answer that belongs to it, so renderTranscript hands the offer's
-// group in as `offer`. The choice branch builds that block, and — like every other
-// piece of text on this page, from a prompt a source wrote to a label a model
-// invented — it reaches the DOM through textContent and nothing else.
+// group in as `offer`. A timer event is the second: it is a moment that happened,
+// not something the assistant typed, and the envelope on the entry names which
+// moment and about which timer. Both branches, like every other piece of text on
+// this page — from a prompt a source wrote to a label a model invented — reach the
+// DOM through textContent and nothing else.
 function renderEntry(entry, offer) {
   if (entry.role === "choice") return renderOffer(offer || {offer: entry, answer: null, superseded: false});
+  if (entry.role === "timer") return renderTimerEvent(entry);
 
   const row = document.createElement("div");
   row.className = "entry " + entry.role;
@@ -228,6 +231,92 @@ function renderEntry(entry, offer) {
 
   row.append(who, body);
   return row;
+}
+
+// renderTimerEvent is the event card: the word for what happened ("timer set",
+// "reminder rang", "timer cancelled"), the label it happened to, and the armed
+// moment in a zone the reader can place. What the entry holds as content — the
+// sentence the scheduler answered the model with, the fired line the notification
+// also carries — is written for the transcript, not for this card; the envelope
+// carries the same facts in the shapes the screen wants them. An entry whose
+// envelope is thinner than the schema (an event word from a newer server, no
+// label, no deadline) falls back to the entry's own words, because text the log
+// holds is never dropped for being unexpected — the same rule that keeps an old
+// log's plain "timer-up:" assistant line on screen unchanged.
+function renderTimerEvent(entry) {
+  const kind = entry.timer_kind === "reminder" ? "reminder" : "timer";
+  const verbs = {set: "set", rang: "rang", cancelled: "cancelled"};
+  const verb = verbs[entry.timer_event] || "";
+
+  const card = document.createElement("div");
+  card.className = "entry timer" + (verb ? " timer--" + entry.timer_event : "");
+
+  const who = document.createElement("div");
+  who.className = "who";
+  who.textContent = verb ? kind + " " + verb : kind;
+  card.append(who);
+
+  const label = document.createElement("p");
+  label.className = "timer-label";
+  label.textContent = entry.timer_label || "";
+  if (entry.timer_label) card.append(label);
+
+  const when = timerWhen(entry);
+  if (when) {
+    const line = document.createElement("p");
+    line.className = "timer-when";
+    line.textContent = when;
+    card.append(line);
+  }
+  if (!entry.timer_label && !when) {
+    const body = document.createElement("p");
+    body.className = "body";
+    body.textContent = entry.content || "";
+    card.append(body);
+  }
+  return card;
+}
+
+// timerWhen says the armed moment where the reader can place it.
+//
+// A reminder was set to be read in one zone — the device's own, a zone the
+// message named, or UTC because neither spoke — and the entry carries that
+// zone, so the card shows the wall-clock time in it and names it. Showing a
+// Berlin reminder in the viewer's hours would make the person do the arithmetic
+// the server already refused to guess at.
+//
+// A countdown was read in no zone at all; its moment is shown in the zone this
+// device sits in, said plainly, because "in ten minutes" is the same instant on
+// every clock while "nine o'clock" is not. A browser that cannot load the
+// recorded zone says so and shows UTC: an honest fallback beats a silently
+// shifted time, and it is the same refusal the server makes when a stored zone
+// outlives its tzdata.
+function timerWhen(entry) {
+  if (!entry.timer_deadline) return "";
+  const at = new Date(entry.timer_deadline);
+  if (Number.isNaN(at.getTime())) return "";
+  const zone = entry.timer_kind === "reminder" && entry.timer_zone ? entry.timer_zone : "";
+  if (zone) {
+    let shown;
+    try {
+      shown = formatInstant(at, zone) + " · " + zone;
+    } catch {
+      shown = formatInstant(at, "UTC") + " UTC · the zone this was set in (" + zone + ") is not one this browser can read";
+    }
+    if (entry.timer_zone_source === "override") shown += " · a zone named in the message, not the device's";
+    return shown;
+  }
+  return formatInstant(at) + " · your time";
+}
+
+// formatInstant is the one date shape every event card uses: day and clock,
+// in the given zone or, with none given, the device's own.
+function formatInstant(at, timeZone) {
+  return new Intl.DateTimeFormat(undefined, {
+    weekday: "short", month: "short", day: "numeric",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    timeZone,
+  }).format(at);
 }
 
 // An offer is two entries and one thing on screen: the `choice` entry that asks, and

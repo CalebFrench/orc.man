@@ -214,15 +214,23 @@ func (s *Server) runSourceTurn(convID string, res sources.Result) {
 
 	// The same timer round the person's turn runs: this turn was made with
 	// the same tools declared, and a set_timer here is the same exchange with
-	// the same answer-back. The context is the background one this turn runs
-	// on by design — the configured model timeout bounds each call.
-	reply, err = s.resolveTimerCalls(context.Background(), convID, meta.DeviceZone, messages, reply,
+	// the same answer-back and the same log entries — a source conversation's
+	// timer events are in its log the way the person's are, projected and
+	// compaction-readable alike. Here the turn's own entry (the event or its
+	// prompt) is already stored, so the buffered entries land straight before
+	// the reply. The context is the background one this turn runs on by
+	// design — the configured model timeout bounds each call.
+	tl := &timerRounds{}
+	reply, err = s.resolveTimerCalls(context.Background(), convID, meta.DeviceZone, tl, messages, reply,
 		func(ctx context.Context, msgs []transcript.Message) (*model.Reply, error) {
 			return s.Model.Complete(ctx, model.Request{Model: meta.Model, Conversation: convID, Messages: msgs})
 		})
 	if err != nil {
 		s.warnf("model turn for the event in conversation %s after a timer call: %v", convID, err)
 		return
+	}
+	if err := tl.flush(s.Store, convID); err != nil {
+		s.warnf("store the timer events of conversation %s: %v", convID, err)
 	}
 
 	turn, isOffer, err := s.appendTurn(convID, reply)
