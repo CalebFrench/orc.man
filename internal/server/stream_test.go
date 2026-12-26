@@ -411,8 +411,10 @@ func TestAPlainMessageWithAStreamedOfferLiveProjectsNoDanglingCall(t *testing.T)
 			t.Errorf("the projection carries a tool result with the live offer unanswered: %+v", m)
 		}
 	}
-	// What it does carry is the two messages, nothing invented between them.
-	want := []string{"user: paint it", "user: actually just make it green"}
+	// What it does carry is the two messages under the standing time line,
+	// nothing invented between them.
+	want := []string{"system: Current UTC time: 2026-02-11T09:30Z",
+		"user: paint it", "user: actually just make it green"}
 	if got := req.Texts(); strings.Join(got, " | ") != strings.Join(want, " | ") {
 		t.Errorf("transcript = %v, want %v", got, want)
 	}

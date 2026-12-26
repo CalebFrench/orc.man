@@ -54,7 +54,16 @@ func (s *Server) compactConversation(ctx context.Context, id string, reason comp
 
 // compactAndRetry answers a call the model refused as too long for its context: compact
 // once, then ask the new conversation the same question once. It returns the reply, the
-// conversation that answered, and whether either happened.
+// conversation that answered, the messages that reply was asked with, and whether either
+// happened.
+//
+// The messages come back with the reply because the caller's turn is not over when the
+// reply is: a reply that called a timer tool gets its results fed back, and that
+// continuation has to be built on the transcript this reply actually saw — the handoff
+// plus the posted message — not on the caller's copy, which is the pre-compaction history
+// that overflowed in the first place. Continuing from that stale copy would ship the
+// transcript the router just refused to the new conversation, arm the timers twice over,
+// and overflow again on the way.
 //
 // The retry's history is the new conversation's own projection — the handoff and nothing
 // else — plus the message that was being posted. That is the point of the cut-over: the
@@ -71,10 +80,10 @@ func (s *Server) compactConversation(ctx context.Context, id string, reason comp
 // One attempt either way. A handoff whose own prompt is refused says the model's window
 // is smaller than the shortest summary of this conversation, which is a fact about the
 // window and not something a second round of the same call resolves.
-func (s *Server) compactAndRetry(ctx context.Context, id, modelID, content string) (*model.Reply, string, bool) {
+func (s *Server) compactAndRetry(ctx context.Context, id, modelID, content string) (*model.Reply, string, []transcript.Message, bool) {
 	next := s.compactConversation(ctx, id, compact.ReasonOverflow)
 	if next == "" {
-		return nil, "", false
+		return nil, "", nil, false
 	}
 	handoff, err := s.project(next)
 	if err != nil {
@@ -82,18 +91,19 @@ func (s *Server) compactAndRetry(ctx context.Context, id, modelID, content strin
 		// cannot fail to project on the strength of its own contents, so this is the
 		// store talking about the file it just wrote.
 		s.warnf("conversation %s: retry after compaction into %s: %v", id, next, err)
-		return nil, "", false
+		return nil, "", nil, false
 	}
+	messages := append(handoff, transcript.Message{Role: store.RoleUser, Content: content})
 	reply, err := s.Model.Complete(ctx, model.Request{
 		Model:        modelID,
 		Conversation: next,
-		Messages:     append(handoff, transcript.Message{Role: store.RoleUser, Content: content}),
+		Messages:     messages,
 	})
 	if err != nil {
 		s.warnf("conversation %s: the retry after compaction into %s failed: %v", id, next, err)
-		return nil, "", false
+		return nil, "", nil, false
 	}
-	return reply, next, true
+	return reply, next, messages, true
 }
 
 // project is the transcript of a conversation as stored: every entry it holds, projected

@@ -113,6 +113,12 @@ func newServed(t *testing.T, tune func(*model.Config)) *testServer {
 		Model:   testModel,
 		Timeout: 5 * time.Second,
 		Warn:    logs.logf,
+		// The clock is pinned so a test that reads the system prompt sees a
+		// line it can name. A client with no Now uses the real time; a tune
+		// that wants a different instant overwrites this one.
+		Now: func() time.Time {
+			return time.Date(2026, 2, 11, 9, 30, 47, 0, time.UTC)
+		},
 	}
 	if tune != nil {
 		tune(&cfg)

@@ -212,6 +212,19 @@ func (s *Server) runSourceTurn(convID string, res sources.Result) {
 		return
 	}
 
+	// The same timer round the person's turn runs: this turn was made with
+	// the same tools declared, and a set_timer here is the same exchange with
+	// the same answer-back. The context is the background one this turn runs
+	// on by design — the configured model timeout bounds each call.
+	reply, err = s.resolveTimerCalls(context.Background(), convID, messages, reply,
+		func(ctx context.Context, msgs []transcript.Message) (*model.Reply, error) {
+			return s.Model.Complete(ctx, model.Request{Model: meta.Model, Conversation: convID, Messages: msgs})
+		})
+	if err != nil {
+		s.warnf("model turn for the event in conversation %s after a timer call: %v", convID, err)
+		return
+	}
+
 	turn, isOffer, err := s.appendTurn(convID, reply)
 	if err != nil {
 		s.warnf("store the model's reply to the event in conversation %s: %v", convID, err)

@@ -66,6 +66,7 @@ import (
 	"orc.man/internal/naming"
 	"orc.man/internal/push"
 	"orc.man/internal/store"
+	"orc.man/internal/timers"
 	"orc.man/internal/transcript"
 )
 
@@ -158,6 +159,17 @@ type Server struct {
 	// or generates it before building the mux, so a server without one is
 	// hand-assembled, and the endpoint says 503 rather than invent a key.
 	PushKeys *push.Keys
+
+	// Timers is the durable timer scheduler the turn tools act on
+	// (internal/timers), over the same store and data dir, the way Push is
+	// wired. main.go builds it and runs its Run under the server context.
+	//
+	// nil leaves the three timer tools declared to the model but not
+	// runnable: a call naming one takes the path a call to a function this
+	// server never offered always took — the reply stored as text, the log
+	// line naming it. A hand-assembled server (a test of something else)
+	// behaves exactly as it did before timers existed.
+	Timers *timers.Scheduler
 
 	// Warn receives one line per failure a person is told about in general
 	// terms only — the store's detail, which may quote a path, is for the log.
@@ -632,6 +644,15 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		s.replyStoreError(w, "delete conversation", id, err)
 		return
 	}
+	// The conversation is gone, so its timers go with it: no pending bell is
+	// left owed to a log nobody will read again. Deleting first and dropping
+	// the timers second means a fire racing from here on loses on the store's
+	// own lock — the append answers ErrNotFound and the scheduler drops the
+	// timer quietly (see internal/timers' fire) — rather than resurrecting
+	// the directory through the store's create-on-append.
+	if s.Timers != nil {
+		s.Timers.RemoveConversation(id)
+	}
 	// 204, and no body to go with it — the one /v1 answer that declares nothing,
 	// because a Content-Type would speak of a body this response does not have.
 	w.WriteHeader(http.StatusNoContent)
@@ -827,11 +848,33 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, author stri
 		// Once, and only once: a conversation that overflows on a handoff cannot be fixed
 		// by a second handoff of the same handoff, and a retry that retries turns one
 		// refused request into a loop against the router.
-		if retried, next, ok := s.compactAndRetry(r.Context(), conversation, meta.Model, content); ok {
+		if retried, next, retriedMessages, ok := s.compactAndRetry(r.Context(), conversation, meta.Model, content); ok {
 			conversation, reply, err = next, retried, nil
+			// The messages advance with the conversation: the reply now in hand
+			// was asked out of the handoff, and a timer round continuing it must
+			// continue from that transcript, not from the pre-compaction copy
+			// this handler still holds — the one the router refused for length.
+			messages = retriedMessages
 			compactedInto = next
 		}
 	}
+	if err != nil {
+		s.replyUpstream(w, conversation, err)
+		return
+	}
+
+	// A reply that called the timer tools is a turn not yet finished: the
+	// calls are run, the results go back, and the answer that ends the turn is
+	// whatever comes back after. This happens before either entry lands, so
+	// the log holds the turn as it ended — the person's message and the
+	// assistant's final words — and the tool exchange stays private to the
+	// turn that made it (see internal/server/timers.go for the rules, and for
+	// the failure half: a turn that dies after arming a timer leaves that
+	// timer pending, unheard-of by the log).
+	reply, err = s.resolveTimerCalls(r.Context(), conversation, messages, reply,
+		func(ctx context.Context, msgs []transcript.Message) (*model.Reply, error) {
+			return s.Model.Complete(ctx, model.Request{Model: meta.Model, Conversation: conversation, Messages: msgs})
+		})
 	if err != nil {
 		s.replyUpstream(w, conversation, err)
 		return
@@ -954,8 +997,19 @@ func (s *Server) appendTurn(id string, reply *model.Reply) (store.Entry, bool, e
 
 	call, ok := model.AskUserCall(reply.ToolCalls)
 	if !ok {
-		s.warnf("conversation %s: the model called %s, which is not a tool this application offers; "+
-			"storing what it said as text", id, calledNames(reply.ToolCalls))
+		if anyTimerCall(reply.ToolCalls) {
+			// The timer tools are offered and were recognised; reaching here
+			// means resolveTimerCalls did not run them — its round limit ran
+			// out, or no scheduler is wired. Either way this is not the mistake
+			// below, and a log line calling set_timer "not a tool this
+			// application offers" would send a reader hunting a config that is
+			// not wrong.
+			s.warnf("conversation %s: the model's call to %s was not run; storing what it said as text",
+				id, droppedTimerCallsLine(reply.ToolCalls))
+		} else {
+			s.warnf("conversation %s: the model called %s, which is not a tool this application offers; "+
+				"storing what it said as text", id, calledNames(reply.ToolCalls))
+		}
 		e, err := s.appendAssistant(id, rawOf(reply, reply.ToolCalls))
 		return e, false, err
 	}

@@ -1170,7 +1170,7 @@ func newMuxWithModel(t *testing.T, cfg config.Config, dataDir string) http.Handl
 	// The notifier newMux wires is left unstarted: these tests ask the surface
 	// questions and never run the delivery loop. The tests that do drive deliveries
 	// start it themselves and say so.
-	h, _, _ := newMux(cfg, dataDir, mc, authz.NewTokens(dataDir), strategy, "", nil)
+	h, _, _, _ := newMux(cfg, dataDir, mc, authz.NewTokens(dataDir), strategy, "", nil)
 	return h
 }
 

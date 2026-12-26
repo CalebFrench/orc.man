@@ -322,6 +322,52 @@ schedule would quietly take that away, and nothing on the push service's side wo
   services working, which is one place it differs from a distro Chromium built without them. Safari
   and iOS fail at the subscribe call itself, for the reason in the paragraph above.
 
+## Timers
+
+The model can make an appointment with itself. `set_timer` asks the server to ring a label after
+a duration, and when the deadline arrives the server appends one line to the conversation log and
+notifies the phones. A timer is a server-side schedule, not a shell `sleep`: the deadlines live in
+a file, they survive the restart, and a timer can be cancelled by id.
+
+- **The three tools.** `set_timer` takes `{seconds, label}` with `seconds` in `(0, 86400]` — a
+  positive duration to the farthest point out the server will schedule, one day — and answers the
+  model with a minted id and the absolute UTC deadline, which is the pair the model is told to
+  quote back. `cancel_timer` takes `{timer_id}` and answers with what it took out, or refuses an
+  id that never was or already fired — naming the id and which. `list_timers` takes nothing and
+  answers with the conversation's pending timers, soonest first, each with its id, label and UTC
+  deadline. These run at the server: the calls, their results and the follow-up model call happen
+  inside the turn, the endpoint sees only the final answer, and the exchange stays out of the log
+  — the log holds the person's message and the assistant's final words, the same two entries an
+  unhindered turn makes. A refusal — zero seconds, one hundred thousand seconds, an id nobody is
+  waiting on — goes back to the model as the tool result naming the bound or the id, and the
+  model turns it into an apology; the endpoint never sees a failure it could explain better.
+  The loop is bounded at four result-to-call rounds: a model that answers every result with a
+  fresh timer call is stopped, its last reply stands as ordinary text, and the log says the call
+  was not run. Each continuation is asked with every round the turn has made — a model on its
+  second round still sees the first timer's id and deadline, so it can name both and has no
+  reason to set the same bell twice. An `ask_user` mixed in with timer calls outranks them: the offer is made exactly
+  as it always was, the timers are not run, and the log names what was left unrun.
+- **Ringing.** A fired timer appends an ordinary assistant entry through the store's locking
+  path: `timer-up: "<label>"`. That one wording is the log line and the push body's `prompt` —
+  the same function's output, so the two cannot drift. The push body carries `{"kind": "timer",
+  "title", "prompt", "conversation_id", "timer_id"}`: `kind` is how a phone distinguishes it from
+  an offer, whose body has none, and no offer field rides along. One notification per
+  subscription; a subscription answering 404 or 410 is pruned, a failing one is left alone and
+  not retried — a timer is one event, and a later re-send would ring it twice. With nobody
+  subscribed the log line still lands and the push path says nothing.
+- **Persistence.** `<data_dir>/timers.json` — mode 0600, rewritten atomically through a temp
+  file and rename, the push registry's discipline — holds one row per timer: `id`,
+  `conversation`, `deadline` (UTC), `label`, `fired`. A restart resumes against the stored
+  deadlines, not fresh durations: two minutes spent of a five-minute timer before the crash are
+  two minutes gone after it; a deadline that passed while the server was down fires as the
+  scheduler starts, once; and a `fired: true` row is dropped at the load and never rings. The
+  mark is written before the append and the notification, so the one crash in between loses a
+  notification rather than duplicating one.
+- **Deleting.** Deleting a conversation removes its pending timers. A timer racing the delete
+  anyway — due, and the directory gone when it appends — is dropped in silence: no resurrected
+  log, no notification, no line. Cancelling a timer whose conversation is gone is the same quiet
+  no-pending-id refusal.
+
 ## Projection for the model
 
 One pure function — `transcript.Project(entries)` — turns the log into the messages of one model
@@ -394,9 +440,19 @@ error, so a conversation on its own model is never reported against the deployme
   window and not an override: the smaller of the two decides, and a window wider than the model
   holds is a mistake that is never reached. What is done with the window is under "Compaction".
   Nothing here estimates tokens or cuts a prompt.
-- Every request declares one function tool, `ask_user` — `{prompt, options: [{name, detail?}]}` —
-  with `tool_choice: "auto"`, and declares no `reply` knob: a model able to answer a question has
-  no reason to ask one. A reply with `finish_reason: "tool_calls"` naming `ask_user` becomes a
+- Every call's system message carries one line written by the server:
+  `Current UTC time: 2026-02-11T09:30Z`. Without it "in five minutes" is a guess; with it the
+  model can turn the phrase into `set_timer`'s seconds. The line moves by the whole minute, so
+  the prompt cache is broken by it once a minute and not once a second. With a configured prompt
+  the line rides on the end of it; with no prompt configured it is the whole system message —
+  the time is never withheld, because a deployment with no prompt is exactly the one where a
+  timer would otherwise be anchored to the model's memory of a training date.
+- An ordinary turn declares four function tools, in this fixed order — `ask_user`
+  (`{prompt, options: [{name, detail?}]}`) and the three timer tools of "Timers" above,
+  `set_timer`, `cancel_timer` and `list_timers` — with `tool_choice: "auto"`, and declares no
+  `reply` knob: a model able to answer a question has no reason to ask one. The fixed order is
+  the prompt cache's: a reshuffled declaration invalidates every conversation's prefix. A reply
+  with `finish_reason: "tool_calls"` naming `ask_user` (alone or beside a timer call) becomes a
   `choice` entry with a minted `offer_id` and minted option ids, and the endpoint answers
   `{"offer": ...}` instead of `{"entry": ...}`. The upstream call id is not stored:
   `transcript.Project` pairs a call as `call_<offer_id>`, and a second id for one pair is a fact
@@ -609,7 +665,9 @@ router:
   api_key: ""                         # sent as a bearer token when set; a router that does not ask wants it empty
 model:
   default: Qwen3.8-Flash-Next
-  system_prompt: ""                 # the first message of every call when non-empty, no message at all when empty
+  system_prompt: ""                 # the opening text of the one system message when non-empty;
+                                    # the server always appends a `Current UTC time:` line, see
+                                    # "Models", and sends that line alone when this is empty
   timeout: 60s                      # one call, dial to last byte; written 90, 90s or 1m30s, and 0 means the default
   max_context_tokens: 0             # working window; 0 leaves a conversation the router's whole n_ctx
 compaction:
@@ -882,7 +940,7 @@ image; then it links the binary with `CGO_ENABLED=0 -trimpath -buildvcs=false -l
 The second is `FROM scratch` and holds four paths: `/orc.man`, the CA bundle (outbound calls may
 be https, and a certificate the image cannot verify is a failed delivery), `/etc/orc.man/config.yaml`
 and an empty `/data`. Nothing else: no shell, no package manager, no toolchain. Measured on
-linux/amd64 with the Go version `go.mod` pins: the stripped static binary is 8,708,256 bytes — a
+linux/amd64 with the Go version `go.mod` pins: the stripped static binary is 8,806,560 bytes — a
 test rebuilds it with the Dockerfile's own build line and holds this sentence near the result — and
 the builder's CA bundle and the shipped config add a little under 0.2 MiB between them, so the
 final stage is about 8.5 MiB uncompressed and nearer 3.5 MiB once gzipped. docker is not installed

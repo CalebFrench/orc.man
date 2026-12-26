@@ -912,10 +912,10 @@ func TestReplyAfterAnOutcomeUsesTheClosedRoundTrip(t *testing.T) {
 			ts.Upstream.Completions(), len(ts.entries(offer.ConversationID)))
 	}
 	texts := ts.Upstream.LastRequest(t).Texts()
-	if len(texts) != 4 {
-		t.Fatalf("the turn was called with %d messages, want the closed round-trip: %q", len(texts), texts)
+	if len(texts) != 5 {
+		t.Fatalf("the turn was called with %d messages, want the time line over the closed round-trip: %q", len(texts), texts)
 	}
-	if last, want := texts[3], "tool: Sent back with the fixture fix; run 7c4eacc0 queued again."; last != want {
+	if last, want := texts[4], "tool: Sent back with the fixture fix; run 7c4eacc0 queued again."; last != want {
 		t.Errorf("the turn ends on %q, want %q: the outcome as the last round-trip's result", last, want)
 	}
 }
