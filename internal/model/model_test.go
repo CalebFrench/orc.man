@@ -994,9 +994,9 @@ func TestTurnToolsIsOfferFirstThenTimers(t *testing.T) {
 }
 
 // TestTheReminderBoundsAreTheSchedulersBounds is the same read-both rule for
-// reminders: the horizon and the past-grace named in set_reminder's
-// description are the numbers the server actually compares, taken from both
-// packages. The ticket wants the horizon stated in the description and
+// reminders: the horizon, the past-grace and the timer's reach named in
+// set_reminder's description are the numbers the server actually compares,
+// taken from both packages. The ticket wants the horizon stated in the description and
 // enforced by the server, and the past refusal to carry a stated grace — a
 // number living in only one of those places is exactly the drift this
 // catches.
@@ -1018,7 +1018,16 @@ func TestTheReminderBoundsAreTheSchedulersBounds(t *testing.T) {
 	if reminder.Function.Description == "" {
 		t.Fatal("set_reminder is not among the turn tools")
 	}
-	for _, bound := range []string{strconv.Itoa(MaxReminderHorizonDays), strconv.Itoa(ReminderGraceMinutes)} {
+	// MaxTimerSeconds joins the list because set_reminder now states the routing
+	// rule too, and the rule is written as a number: a duration is handed to this
+	// tool when it lands past the timer's reach, which is that constant and no
+	// other. A reminder description that drops it leaves the overflow case with no
+	// stated threshold.
+	for _, bound := range []string{
+		strconv.Itoa(MaxReminderHorizonDays),
+		strconv.Itoa(ReminderGraceMinutes),
+		strconv.Itoa(MaxTimerSeconds),
+	} {
 		if !strings.Contains(reminder.Function.Description, bound) {
 			t.Errorf("set_reminder description does not state %s; a model cannot respect a bound it cannot read:\n%s",
 				bound, reminder.Function.Description)
@@ -1116,15 +1125,198 @@ func TestReminderWordingPointsAtTheTools(t *testing.T) {
 	}
 }
 
-// The bound lives twice — in the tool's schema and refusal (this package,
-// in the unit the model speaks) and at the scheduler's door (internal/timers,
-// in the unit it checks) — and one number stated two ways is exactly the
-// kind of fact that drifts. This is the test MaxTimerSeconds' comment
-// promises: read both, fail if they ever name different days.
+// The bound lives three times: in the tool's schema and refusal (this package,
+// in the unit the model speaks), at the scheduler's door (internal/timers, in
+// the unit it checks), and in the prose of both schedule descriptions — where
+// it does a third job, drawing the line between the two tools. One number
+// stated three ways is exactly the kind of fact that drifts, so this is the
+// test MaxTimerSeconds' comment promises and a little more: read all three,
+// render the prose figures from the constant rather than from a literal, and
+// fail if anything ever names a different day. Prose about a bound stays true
+// only when a test reads the number out of it.
 func TestTheToolSecondBoundIsTheSchedulersBound(t *testing.T) {
 	if got := int64(timers.MaxDuration / time.Second); got != MaxTimerSeconds {
 		t.Errorf("the tool declares %d seconds but the scheduler accepts %s: the schema, "+
 			"the refusal and the door have to name one bound", MaxTimerSeconds, timers.MaxDuration)
+	}
+
+	// Both descriptions, for the figure in each of the two units the prose speaks:
+	// the seconds the argument takes and the hours a person says. A description
+	// that drops the number, or settles on "a day" while the constant says 86400,
+	// fails here instead of disagreeing with the refusal in production.
+	hours := strconv.Itoa(MaxTimerSeconds/(60*60)) + " hour"
+	for _, name := range []string{SetTimer, SetReminder} {
+		desc := scheduleDescription(t, name)
+		for _, bound := range []string{strconv.Itoa(MaxTimerSeconds), hours} {
+			if !strings.Contains(desc, bound) {
+				t.Errorf("%s's description does not state %s; the 24-hour line between the two tools "+
+					"is stated in both descriptions and only from MaxTimerSeconds:\n%s", name, bound, desc)
+			}
+		}
+	}
+}
+
+// scheduleDescription returns the description the built tools array carries for
+// that schedule tool. The routing tests below read the built value and not the
+// source text because the built value is what the model reads: a description
+// assembled out of the constants is only true once it is assembled, and an edit
+// that breaks the assembly breaks the model's routing table.
+func scheduleDescription(t *testing.T, name string) string {
+	t.Helper()
+	for _, tool := range TurnTools() {
+		if tool.Function.Name == name {
+			if tool.Function.Description == "" {
+				t.Fatalf("%s arrives in the tools array with no description to route on", name)
+			}
+			return tool.Function.Description
+		}
+	}
+	t.Fatalf("%s is not among the turn tools", name)
+	return ""
+}
+
+// TestSetTimerDescriptionRoutesDurationsToItself keeps the first two rules of
+// the operator's order in the description a model reads when it leaned toward
+// the timer: a duration is this tool whatever verb came with it — the ticket's
+// "remind me in 1h" and the plain "in 20 minutes" — and the word timer means
+// this tool. The verb a person happened to use is not a routing fact; the shape
+// of what they named is, and this description is the only place that says so to
+// a model that has already reached for set_timer.
+func TestSetTimerDescriptionRoutesDurationsToItself(t *testing.T) {
+	desc := scheduleDescription(t, SetTimer)
+	for _, promised := range []string{
+		"Any duration is this tool, whatever verb it came with",
+		`"remind me in 1h" and "in 20 minutes" are timers`,
+		"the word timer always means this tool",
+		// And the two shapes it does not keep, handed on rather than left at a
+		// refusal: a deadline past the reach gets resolved against the prompt's
+		// clock and set with set_reminder, and a plain date or hour goes there too.
+		"is not a failure to report",
+		"read the current UTC time in the system prompt",
+		"set that with set_reminder",
+		"is set_reminder's too",
+	} {
+		if !strings.Contains(desc, promised) {
+			t.Errorf("set_timer's description does not promise %q; the descriptions are the only "+
+				"routing table there is, so a rule a model that reached for this tool cannot read is a "+
+				"rule it does not follow:\n%s", promised, desc)
+		}
+	}
+}
+
+// TestSetReminderDescriptionRoutesDatesAndOverflow keeps the other half of the
+// rule where the model that leaned toward reminders will actually read it: the
+// date rule named by both shapes of it, the overflow rule for a duration too
+// far for set_timer (resolve it against the clock in the system prompt and set
+// the instant, rather than reporting that a timer cannot stretch), the
+// ask-before-setting sentence for the shapes that are not yet a deadline, and
+// the deferral back to set_timer for a short duration and for the word timer.
+func TestSetReminderDescriptionRoutesDatesAndOverflow(t *testing.T) {
+	desc := scheduleDescription(t, SetReminder)
+	for _, promised := range []string{
+		`Use this tool when the person names a date or a clock time`,
+		`"tonight at 9"`,
+		`"the 27th at 09:00"`,
+		// the overflow, named by the ticket's own example and closed with what to
+		// do instead of the refusal it replaces
+		`"in 3 days" is that case`,
+		"read the current UTC time in the system prompt",
+		"set a reminder for the instant it lands on",
+		"cannot stretch that far",
+		// not yet a deadline: ask, do not guess
+		"a bare weekday, a bare hour",
+		"ask the person before setting",
+		// and the two shapes that are set_timer's, stated here so a model reading
+		// only this description still sends them
+		"is set_timer's, whatever verb it came with",
+		"any request that says the word timer",
+	} {
+		if !strings.Contains(desc, promised) {
+			t.Errorf("set_reminder's description does not promise %q:\n%s", promised, desc)
+		}
+	}
+}
+
+// TestTheTwoScheduleDescriptionsLeaveNoCaseUndecided reads the two descriptions
+// the way the model does — as one tools array, side by side — and walks the five
+// shapes a schedule request arrives in. After this ticket each has exactly one
+// obvious tool, and the sentence it turns on has to sit in that tool's
+// description and not in the other's: a shape claimed by both is a shape with
+// two answers, which is the thing being fixed.
+func TestTheTwoScheduleDescriptionsLeaveNoCaseUndecided(t *testing.T) {
+	cases := []struct {
+		what string
+		tool string
+		says string
+	}{
+		{"a duration inside 24 hours", SetTimer, `"remind me in 1h" and "in 20 minutes" are timers`},
+		{"a duration beyond 24 hours", SetReminder, "set a reminder for the instant it lands on"},
+		{"a named date and time", SetReminder, `Use this tool when the person names a date or a clock time`},
+		{"a bare weekday or a bare hour", SetReminder, "a bare weekday, a bare hour"},
+		{"the word timer beside a date", SetTimer, "the word timer always means this tool, even beside a date"},
+	}
+	for _, c := range cases {
+		other := SetReminder
+		if c.tool == SetReminder {
+			other = SetTimer
+		}
+		if !strings.Contains(scheduleDescription(t, c.tool), c.says) {
+			t.Errorf("%s: %s never says %q, so the case is left to the verb the person used",
+				c.what, c.tool, c.says)
+		}
+		if strings.Contains(scheduleDescription(t, other), c.says) {
+			t.Errorf("%s: %s says %q too, so the case has two answers: %s or %s",
+				c.what, other, c.says, c.tool, other)
+		}
+	}
+
+	// The ticket's own overflow example, checked in both directions on its own:
+	// "in 3 days" is named where the overflow is answered and nowhere as a timer.
+	if !strings.Contains(scheduleDescription(t, SetReminder), `"in 3 days"`) {
+		t.Error(`set_reminder does not name "in 3 days", the case the overflow rule exists for`)
+	}
+	if strings.Contains(scheduleDescription(t, SetTimer), `"in 3 days"`) {
+		t.Error(`set_timer claims "in 3 days", which is past MaxTimerSeconds and so not a timer`)
+	}
+}
+
+// TestTheScheduleDescriptionsGrepTheFactsTheyPromise is the coarse guard against
+// a later tidy-up. Prose about routing is judged by what it states, never by its
+// length; these are the facts the sentences state, grepped out of the built Tool
+// values. A description reduced to something shorter and smoother — "set a
+// reminder for later", "a short countdown" — reads fine and fails here.
+func TestTheScheduleDescriptionsGrepTheFactsTheyPromise(t *testing.T) {
+	timer := scheduleDescription(t, SetTimer)
+	reminder := scheduleDescription(t, SetReminder)
+	hours := strconv.Itoa(MaxTimerSeconds / (60 * 60))
+
+	// What the pair has to carry between them, read as the one tools array.
+	for _, fact := range []string{
+		"duration",     // the rule's own word
+		"remind me in", // the phrase that used to decide the tool wrongly
+		hours,          // 24: the figure that separates the two tools
+		strconv.Itoa(MaxTimerSeconds),
+		strconv.Itoa(MaxReminderHorizonDays), // 365: the horizon a reminder refuses past
+	} {
+		if !strings.Contains(timer, fact) && !strings.Contains(reminder, fact) {
+			t.Errorf("neither schedule description contains %q any more; the routing prose has been "+
+				"tidied into vagueness:\n%s\n%s", fact, timer, reminder)
+		}
+	}
+
+	// And the halves that have to be in one particular description, because a fact
+	// living in only the other one is a fact half the requests never read.
+	for _, one := range []struct{ tool, fact string }{
+		{SetTimer, "duration"},
+		{SetReminder, "duration"},
+		{SetTimer, "remind me in"},
+		{SetTimer, hours},
+		{SetReminder, hours},
+		{SetReminder, strconv.Itoa(MaxReminderHorizonDays)},
+	} {
+		if !strings.Contains(scheduleDescription(t, one.tool), one.fact) {
+			t.Errorf("%s's description does not contain %q", one.tool, one.fact)
+		}
 	}
 }
 
