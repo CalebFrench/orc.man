@@ -1,6 +1,7 @@
 // Package push is Web Push: the browser subscriptions a person's PWA leaves
 // with this server, the VAPID key pair that signs requests to push services,
-// and the fan-out of one notification per offer.
+// and the fan-out of one notification per offer — and one per fired timer,
+// whose body says so (see KindTimer) so a phone can tell the two apart.
 //
 // The shape follows what the browser half can actually do. A service worker
 // subscribes with the VAPID public key, the browser hands back an endpoint at
@@ -45,6 +46,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -86,6 +88,28 @@ type Payload struct {
 	OfferID        string `json:"offer_id"`
 }
 
+// KindTimer is what a timer notification's kind field always holds. The
+// offer's Payload has no kind field at all and never will — an offer is what
+// a payload without one has always meant — so the field's presence is the
+// discriminant: "timer" is a bell that rang, its absence is a question
+// waiting.
+const KindTimer = "timer"
+
+// TimerPayload is what one fired-timer notification carries. Its prompt is
+// the fired entry's own line — `timer-up: "<label>"` — so the notification
+// and the transcript say the same sentence, and a person reading a phone
+// screen can tell a rung timer from a waiting offer by the body alone, not
+// only by the kind field. timer_id is the notification's tag in place of
+// offer_id: a redelivered timer replaces its own earlier notification, and
+// a timer notification never stacks on, or replaces, an offer's.
+type TimerPayload struct {
+	Kind           string `json:"kind"`
+	Title          string `json:"title"`
+	Prompt         string `json:"prompt"`
+	ConversationID string `json:"conversation_id"`
+	TimerID        string `json:"timer_id"`
+}
+
 // Pusher delivers one already-encoded payload to one subscription and
 // reports the push service's HTTP status — 0 when the request never got one.
 // The production implementation is Sender; tests hand in a fake that records
@@ -107,6 +131,17 @@ const queueSize = 32
 type offer struct {
 	conversationID string
 	offerID        string
+}
+
+// timerNote names one fired timer by its conversation, its id, and the line
+// the scheduler already appended to the log. The text travels with the note
+// rather than being re-read: the entry is the scheduler's, the notification
+// is its echo, and one string written by the code that appended them both is
+// the only way the two provably say the same thing.
+type timerNote struct {
+	conversationID string
+	timerID        string
+	text           string
 }
 
 // Notifier fans offers out to the stored subscriptions, one worker behind a
@@ -156,6 +191,12 @@ type Notifier struct {
 	Warn func(format string, v ...any)
 
 	queue chan offer
+
+	// timerQueue is the same bargain as queue for fired timers: NotifyTimer
+	// hands a note over and returns, and one worker delivers. The two queues
+	// are separate so an offer's path is untouched by a timer's — and the
+	// other way round.
+	timerQueue chan timerNote
 }
 
 // NewNotifier returns the notifier for one store and subscription set. The
@@ -163,7 +204,13 @@ type Notifier struct {
 // blocks; the deliveries wait in the channel until Run starts, which is how
 // a test can hand in an offer and then decide when the worker wakes up.
 func NewNotifier(st *store.Store, subs *Registry, p Pusher) *Notifier {
-	return &Notifier{Store: st, Subs: subs, Pusher: p, queue: make(chan offer, queueSize)}
+	return &Notifier{
+		Store:      st,
+		Subs:       subs,
+		Pusher:     p,
+		queue:      make(chan offer, queueSize),
+		timerQueue: make(chan timerNote, queueSize),
+	}
 }
 
 func (n *Notifier) warnf(format string, v ...any) {
@@ -190,6 +237,24 @@ func (n *Notifier) NotifyOffer(conversationID, offerID string) {
 	}
 }
 
+// NotifyTimer hands one fired timer to the queue and returns without waiting
+// for any network, exactly as NotifyOffer does its offers. The text is the
+// line the scheduler appended to the conversation (`timer-up: "<label>"`),
+// which the payload passes through as the notification body so the phone
+// and the log say the same sentence.
+//
+// A full queue drops the notification with a warning. The fired entry is
+// safe in the conversation either way — the timer has already rung where it
+// matters — and the line in the log says which one.
+func (n *Notifier) NotifyTimer(conversationID, timerID, text string) {
+	select {
+	case n.timerQueue <- timerNote{conversationID: conversationID, timerID: timerID, text: text}:
+	default:
+		n.warnf("push of timer %s in conversation %s dropped: the push queue is full",
+			timerID, conversationID)
+	}
+}
+
 // Run delivers until ctx ends: the one goroutine per server that turns
 // queued offers into pushes. A delivery that blocks for a minute delays the
 // offers queued behind it and nothing else.
@@ -200,6 +265,8 @@ func (n *Notifier) Run(ctx context.Context) {
 			return
 		case o := <-n.queue:
 			n.deliver(ctx, o)
+		case t := <-n.timerQueue:
+			n.deliverTimer(ctx, t)
 		}
 	}
 }
@@ -287,6 +354,71 @@ func (n *Notifier) offerBody(o offer) ([]byte, error) {
 		Prompt:         prompt,
 		ConversationID: o.conversationID,
 		OfferID:        o.offerID,
+	})
+}
+
+// deliverTimer sends timer t to every stored subscription: one push per
+// subscription per fired timer, no retry, the same receipt-and-pruning
+// bargain deliver strikes for offers. It is a separate path rather than a
+// flag inside deliver so an offer's behaviour — payload, log lines, the
+// whole of it — cannot be changed by anything a timer does.
+//
+// A conversation that has gone missing between the fire and this delivery
+// (deleted while the note waited in the queue) ends quietly: the delete was
+// the person's decision, and a warning about a timer racing it would be the
+// scheduler complaining about a race it already lost on purpose.
+func (n *Notifier) deliverTimer(ctx context.Context, t timerNote) {
+	body, err := n.timerBody(t)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return
+		}
+		n.warnf("push timer %s: %v", t.timerID, err)
+		return
+	}
+	subs := n.Subs.List()
+	accepted := 0
+	for _, sub := range subs {
+		status, err := n.Pusher.Send(ctx, sub, body)
+		switch {
+		case err != nil:
+			n.warnf("push of timer %s to %s: %v", t.timerID, hostOf(sub.Endpoint), err)
+		case status == http.StatusNotFound || status == http.StatusGone:
+			if n.Subs.Remove(sub.Endpoint) {
+				n.warnf("push of timer %s to %s: status %d — subscription removed",
+					t.timerID, hostOf(sub.Endpoint), status)
+			}
+		case status >= 200 && status < 300:
+			accepted++
+		default:
+			n.warnf("push of timer %s to %s: status %d (not retried)",
+				t.timerID, hostOf(sub.Endpoint), status)
+		}
+	}
+	// The receipt, one line per timer, and only when something accepted —
+	// a timer with nobody subscribed is the ordinary state of a server that
+	// has never been subscribed to, not news, and the fired entry in the
+	// conversation is the durable half of the promise either way.
+	if accepted > 0 {
+		n.warnf("push of timer %s: %d of %d subscription(s) accepted", t.timerID, accepted, len(subs))
+	}
+}
+
+// timerBody renders the payload for one fired timer. The title is the live
+// conversation's, read at delivery time the way an offer's is; the prompt is
+// the fired entry's own line, which no re-read needs to reconstruct because
+// the code that wrote the entry handed it over.
+func (n *Notifier) timerBody(t timerNote) ([]byte, error) {
+	meta, err := n.Store.GetMeta(t.conversationID)
+	if err != nil {
+		return nil, fmt.Errorf("read conversation %s: %w", t.conversationID, err)
+	}
+	return json.Marshal(TimerPayload{
+		Kind:           KindTimer,
+		Title:          meta.Title,
+		Prompt:         t.text,
+		ConversationID: t.conversationID,
+		TimerID:        t.timerID,
 	})
 }
 

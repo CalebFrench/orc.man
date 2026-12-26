@@ -31,6 +31,7 @@ import (
 	"orc.man/internal/push"
 	"orc.man/internal/server"
 	"orc.man/internal/store"
+	"orc.man/internal/timers"
 )
 
 // tokenUsage is every token subcommand, in one line, quoted into every
@@ -390,7 +391,7 @@ func serve(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("listen %s: %w", cfg.Server.Listen, err)
 	}
 
-	handler, notifier, pushNotifier := newMux(cfg, dataDir, mc, tokens, strategy, passwordHash, pushKeys)
+	handler, notifier, pushNotifier, timerScheduler := newMux(cfg, dataDir, mc, tokens, strategy, passwordHash, pushKeys)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -413,6 +414,15 @@ func serve(ctx context.Context, cfg config.Config) error {
 	// the offer itself is in the conversation, which is where the answer to
 	// a notification lives anyway.
 	go pushNotifier.Run(runCtx)
+
+	// The timer scheduler starts with the server for the same reasons the
+	// delivery loop and the push worker do, and its start is load-bearing in
+	// one more way: Run's first act is a tick, so a timer whose deadline
+	// passed while the server was down rings on this start — against the
+	// deadline stored in timers.json, not a fresh duration. A timer set and
+	// due entirely while the process was down still rings once; one that had
+	// time left keeps the time it had.
+	go timerScheduler.Run(runCtx)
 
 	errs := make(chan error, 1)
 	go func() {
@@ -648,7 +658,7 @@ func modelClient(cfg config.Config) (*model.Client, error) {
 // assembled: a path carrying "." or ".." is refused before ServeMux can clean
 // it into the path of something else and redirect — see static.go.
 func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.Tokens,
-	strategy compact.Strategy, passwordHash string, pushKeys *push.Keys) (http.Handler, *delivery.Notifier, *push.Notifier) {
+	strategy compact.Strategy, passwordHash string, pushKeys *push.Keys) (http.Handler, *delivery.Notifier, *push.Notifier, *timers.Scheduler) {
 	mux := http.NewServeMux()
 	st := store.New(dataDir)
 	notifier := delivery.New(st)
@@ -659,7 +669,16 @@ func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.T
 	// starts here is serve's; a test of the endpoints gets the notifier
 	// wired and idle, the way it gets the delivery loop.
 	pushNotifier := push.NewNotifier(st, push.NewRegistry(dataDir), push.NewSender(pushKeys, cfg.Push.Subject))
+	// The timer scheduler over the same store and data dir: timers.json joins
+	// sessions.json and push_subscriptions.json at 0600, and a fired timer
+	// hands its notification to the same notifier an offer hands its push to.
+	// The Run nobody starts here is serve's, the way the delivery loop's and
+	// the push worker's are; a test of the endpoints gets it wired and idle,
+	// so set_timer works and nothing rings by itself.
+	timerScheduler := timers.New(dataDir, st)
+	timerScheduler.Notify = pushNotifier.NotifyTimer
 	srv := server.New(st, mc)
+	srv.Timers = timerScheduler
 	srv.Tokens = tokens
 	srv.Web = webFS
 	srv.Deliver = notifier
@@ -688,5 +707,5 @@ func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.T
 			dataDir, cfg.Model.Default,
 			server.RequestScheme(r, cfg.Server.TrustProxyHeaders), cfg.Server.TrustProxyHeaders)
 	})
-	return server.RejectDotSegments(mux), notifier, pushNotifier
+	return server.RejectDotSegments(mux), notifier, pushNotifier, timerScheduler
 }

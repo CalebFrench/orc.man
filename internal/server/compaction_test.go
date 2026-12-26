@@ -257,11 +257,13 @@ func TestAnOverflowIsCompactedOnceAndTheMessageAskedAgainOnce(t *testing.T) {
 		t.Fatalf("%d completion calls, want three: refused, handoff, retry", n)
 	}
 
-	// The retry was asked of the handoff and the message, and of nothing else. This is what
-	// the cut-over is for: not a trimmed copy of the old transcript chosen by a guess about
-	// which turns mattered, but the summary the compacting model wrote.
+	// The retry was asked of the handoff and the message, and of nothing else but the
+	// standing time line. This is what the cut-over is for: not a trimmed copy of the old
+	// transcript chosen by a guess about which turns mattered, but the summary the
+	// compacting model wrote.
 	retry := ts.Upstream.Requests()[2]
-	want := []string{"assistant: " + handoffText, "user: the message that did not fit"}
+	want := []string{"system: Current UTC time: 2026-02-11T09:30Z",
+		"assistant: " + handoffText, "user: the message that did not fit"}
 	if !slices.Equal(retry.Texts(), want) {
 		t.Errorf("the retry was asked out of:\n%v\nwant:\n%v", retry.Texts(), want)
 	}

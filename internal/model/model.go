@@ -13,11 +13,14 @@
 // # The call
 //
 // Complete POSTs {base_url}/chat/completions with model, messages,
-// stream: false, prompt_cache_key set to the conversation id, and a tools array
-// declaring one function, ask_user (see AskUserTool), with tool_choice auto.
-// Messages are the transcript as internal/transcript projected it; the configured
-// system prompt, when it is not empty, is prepended here so every turn of every
-// conversation starts with the same message and the same prefix bytes.
+// stream: false, prompt_cache_key set to the conversation id, and a tools
+// array declaring the four tools of a turn — ask_user (see AskUserTool) and
+// the three timer tools (see TurnTools) — with tool_choice auto.
+// Messages are the transcript as internal/transcript projected it; a system
+// message is prepended here — the configured prompt when there is one, and
+// always the Current-UTC-time line (see systemMessage) — so every turn of
+// every conversation starts with the same message and the same prefix bytes,
+// and no model call is ever made without knowing what time it is.
 //
 // prompt_cache_key is what pins a conversation to one router session, which is
 // what keeps a prefix cache warm across turns. A router is free to ignore it, and
@@ -70,9 +73,11 @@ import (
 	"io"
 	"log"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -153,9 +158,19 @@ type Config struct {
 	// Required.
 	Model string
 
-	// SystemPrompt is model.system_prompt: the first message of every call when
-	// it is not empty, and no message at all when it is.
+	// SystemPrompt is model.system_prompt: the opening text of the one system
+	// message of every call, when it is not empty. The current UTC time line
+	// goes on the end of it and goes out on its own when this is empty — the
+	// system message is never withheld, whatever the prompt says; see
+	// Now, and systemMessage below for why.
 	SystemPrompt string
+
+	// Now is the clock the system prompt's Current-UTC-time line reads.
+	// Injected so a test can pin the exact prompt; nil is time.Now. The line
+	// is formatted to whole minutes on purpose: one that changed every second
+	// would put fresh bytes at the front of every request and break the stable
+	// prefix the upstream's prompt cache keys on.
+	Now func() time.Time
 
 	// Timeout is model.timeout: how long one call may take, from dial to the last
 	// byte of the response. Required to be positive.
@@ -194,6 +209,7 @@ type Client struct {
 	maxContextTokens int
 	http             *http.Client
 	warn             func(format string, v ...any)
+	now              func() time.Time
 
 	mu     sync.Mutex
 	pinned map[string]bool
@@ -241,9 +257,47 @@ func New(cfg Config) (*Client, error) {
 		maxContextTokens: cfg.MaxContextTokens,
 		http:             hc,
 		warn:             cfg.Warn,
+		now:              cfg.Now,
 		pinned:           make(map[string]bool),
 	}, nil
 }
+
+// systemMessage is the one system message of every call: the configured
+// prompt with the current UTC time appended as one line — the anchor a
+// model reads when it reasons about when something is due, written once per
+// request by the server that also checks the clock the timer scheduler will
+// ring against.
+//
+// The time line goes out even when no prompt is configured, and that is a
+// deliberate break with the older "empty prompt means no system message at
+// all" contract. A duration is meaningless without a now, and the request
+// that hears "check the kettle in nine minutes" is the one place the server
+// can say what nine minutes is from; a deployment that shipped no prompt
+// would otherwise be exactly the deployment where every timer the model
+// sets is anchored to its training date. So the line is never withheld:
+// with a prompt it rides at the end of it, without one it is the whole
+// message, and one function is the one place every call reads the clock.
+//
+// Whole minutes: a line that changed every second would break the stable
+// prefix the prompt cache keys on for no gain — durations are relative, and
+// this line only says roughly when now is.
+func (c *Client) systemMessage() string {
+	now := time.Now
+	if c.now != nil {
+		now = c.now
+	}
+	line := "Current UTC time: " + now().UTC().Format(rfc3339Minute)
+	if c.systemPrompt == "" {
+		return line
+	}
+	return c.systemPrompt + "\n" + line
+}
+
+// rfc3339Minute is RFC 3339 to the whole minute — what time.Format produces
+// for a UTC time as e.g. 2026-02-11T09:30Z. The standard library names the
+// second and nanosecond layouts and not this one, and this one is the point:
+// see systemMessage.
+const rfc3339Minute = "2006-01-02T15:04Z07:00"
 
 // Model is the configured default model: what a Request with no Model of its own
 // is called with.
@@ -313,9 +367,9 @@ type Reply struct {
 // The caller's context and the configured timeout both bound the call, and
 // either one ending is an *UpstreamError.
 func (c *Client) Complete(ctx context.Context, req Request) (*Reply, error) {
-	// One function tool, offered to be taken or left: the ordinary turn of a
+	// The turn's tools, offered to be taken or left: the ordinary turn of a
 	// conversation, which is the only thing this entry point has ever been.
-	return c.complete(ctx, req.Model, req.Conversation, req.Messages, []Tool{askUserTool}, ToolChoiceAuto)
+	return c.complete(ctx, req.Model, req.Conversation, req.Messages, TurnTools(), ToolChoiceAuto)
 }
 
 // ChatRequest is one completion whose tools the caller declares. It is Request with
@@ -379,8 +433,8 @@ func (c *Client) complete(ctx context.Context, model, conversation string,
 		return nil, err
 	}
 
-	if c.systemPrompt != "" {
-		messages = append([]transcript.Message{{Role: "system", Content: c.systemPrompt}}, messages...)
+	if sys := c.systemMessage(); sys != "" {
+		messages = append([]transcript.Message{{Role: "system", Content: sys}}, messages...)
 	}
 
 	body := chatRequest{
@@ -472,8 +526,8 @@ func (c *Client) Stream(ctx context.Context, req Request, onDelta func(string) e
 	}
 
 	messages := req.Messages
-	if c.systemPrompt != "" {
-		messages = append([]transcript.Message{{Role: "system", Content: c.systemPrompt}}, messages...)
+	if sys := c.systemMessage(); sys != "" {
+		messages = append([]transcript.Message{{Role: "system", Content: sys}}, messages...)
 	}
 
 	body, err := json.Marshal(chatRequest{
@@ -482,7 +536,7 @@ func (c *Client) Stream(ctx context.Context, req Request, onDelta func(string) e
 		Stream:         true,
 		StreamOptions:  &streamOptions{IncludeUsage: true},
 		PromptCacheKey: req.Conversation,
-		Tools:          []Tool{askUserTool},
+		Tools:          TurnTools(),
 		ToolChoice:     "auto",
 	})
 	if err != nil {
@@ -1179,7 +1233,8 @@ type AskOption struct {
 	Detail string `json:"detail,omitempty"`
 }
 
-// askUserTool is the one function every call declares, built once.
+// askUserTool is the offer tool, the first of the four TurnTools declares on
+// every ordinary call, built once.
 //
 // The name is internal/transcript's, because a call the model makes has to be the
 // call the projection of an answered offer reproduces; a schema that named a
@@ -1229,13 +1284,214 @@ var askUserTool = Tool{
 	},
 }
 
-// AskUserTool is the tools array every call declares: one entry, ask_user.
+// AskUserTool returns a copy of the offer declaration. It is no longer the
+// whole tools array of a turn — see TurnTools — but it is still the one
+// declaration the offer contract is written against.
 func AskUserTool() Tool { return askUserTool }
 
+// The turn tools' names. The server dispatches on exactly these strings, and
+// one spelling shared here is what stops "set_timer" in one file and
+// "set timer" in another from being two different tools. ask_user's name is
+// internal/transcript's (the log and the projection are that package's
+// domain); these three have no transcript meaning — a timer tool call is a
+// private exchange between the model and the scheduler, fully spent the
+// moment its result is back — so they live here, beside the declarations.
+const (
+	SetTimer    = "set_timer"
+	CancelTimer = "cancel_timer"
+	ListTimers  = "list_timers"
+
+	// MaxTimerSeconds is the farthest out a timer may be set — 24 hours, in
+	// the unit the tool speaks. The schema says it, the refusal names it, and
+	// internal/timers' MaxDuration is the same bound in the unit the scheduler
+	// checks; TestTheToolSecondBoundIsTheSchedulersBound reads both and keeps
+	// them equal.
+	MaxTimerSeconds = 24 * 60 * 60
+)
+
+// setTimerTool and its two siblings are the timer half of the contract,
+// built once and byte-identical on every call, like ask_user.
+//
+// The descriptions carry the bounds in the unit the argument speaks, because
+// a model that reads "at most 86400" before sending is a model that never has
+// to read the refusal — and the refusal names the same number when it comes
+// anyway. Checking the bounds is the scheduler's job (internal/timers refuses
+// there too, for callers that skipped this package); reading the call is
+// this package's.
+var (
+	setTimerTool = Tool{
+		Type: "function",
+		Function: ToolFunction{
+			Name: SetTimer,
+			Description: "Set a timer that rings in this conversation after the given number of " +
+				"seconds. When it rings, an assistant line naming the label appears in the " +
+				"conversation and a notification goes out. The duration must be greater than 0 " +
+				"and at most " + strconv.Itoa(MaxTimerSeconds) + " seconds (24 hours); anything " +
+				"else is refused. The result carries the timer's id and its absolute UTC " +
+				"deadline — tell the person both.",
+			Parameters: Schema{
+				Type:        "object",
+				Description: "how long from now the timer rings, and what to call it",
+				Properties: map[string]Schema{
+					"seconds": {Type: "number", Description: "seconds from now: greater than 0, at most " + strconv.Itoa(MaxTimerSeconds)},
+					"label":   {Type: "string", Description: `a short name for what is being timed, e.g. "kettle"; it appears in the fired line and in the notification`},
+				},
+				Required: []string{"seconds", "label"},
+			},
+		},
+	}
+
+	cancelTimerTool = Tool{
+		Type: "function",
+		Function: ToolFunction{
+			Name: CancelTimer,
+			Description: "Cancel a pending timer by the id set_timer returned. An id that has already " +
+				"fired, or was never set, is refused by name — check list_timers when in doubt.",
+			Parameters: Schema{
+				Type:        "object",
+				Description: "which timer to stop",
+				Properties: map[string]Schema{
+					"timer_id": {Type: "string", Description: "the id set_timer returned"},
+				},
+				Required: []string{"timer_id"},
+			},
+		},
+	}
+
+	listTimersTool = Tool{
+		Type: "function",
+		Function: ToolFunction{
+			Name: ListTimers,
+			Description: "List this conversation's pending timers: id, label, and absolute UTC " +
+				"deadline, soonest first. Fired and cancelled timers are not on the list.",
+			Parameters: Schema{
+				Type:        "object",
+				Description: "no arguments",
+			},
+		},
+	}
+)
+
+// TurnTools is the tools array of every ordinary model request: the offer
+// tool first, then the three timer tools, in this order on every call so the
+// serialized array stays the byte-identical stable prefix a prompt cache
+// wants. Compaction's own request is built by its caller through Chat and
+// never asks for these: its tool method declares one function, compact, and
+// forces that call; its text method declares no tools at all. Adding the
+// three timer tools changed neither.
+func TurnTools() []Tool {
+	return []Tool{askUserTool, setTimerTool, cancelTimerTool, listTimersTool}
+}
+
+// IsTimerTool reports whether a tool call names one of the three timer
+// tools. The server dispatches on this rather than re-spelling the names.
+func IsTimerTool(name string) bool {
+	return name == SetTimer || name == CancelTimer || name == ListTimers
+}
+
+// ParseSetTimer reads a set_timer call into the duration and label it asks
+// for. The errors are the refusals, and every one that is about a bound
+// names the bound, because the tool result a model reads is the only place
+// the bound reaches it: seconds of 0 hears "greater than 0", and a week
+// hears "86400".
+//
+// The scheduler's Set re-checks both bounds at the door; this parsing exists
+// so a malformed call comes back as a tool result naming what was wrong
+// instead of a broken request to the store.
+func ParseSetTimer(call transcript.ToolCall) (time.Duration, string, error) {
+	args := strings.TrimSpace(call.Function.Arguments)
+	if args == "" {
+		return 0, "", errors.New("set_timer: the call carried no arguments")
+	}
+	// seconds is kept as the raw token and re-decoded as a number, because
+	// json.Number cannot tell "90" from 90 — its kind is string — and a
+	// quoted number is a router that misread the schema and hears that, not
+	// a silently accepted lie. A float 90.5 is a real duration.
+	var raw struct {
+		Seconds json.RawMessage `json:"seconds"`
+		Label   *string         `json:"label"`
+	}
+	if err := json.NewDecoder(strings.NewReader(args)).Decode(&raw); err != nil {
+		return 0, "", fmt.Errorf("set_timer: the arguments are not the shape declared: %v", err)
+	}
+	if len(raw.Seconds) == 0 {
+		return 0, "", errors.New("set_timer: the arguments carry no seconds")
+	}
+	// Decoded into an any with UseNumber, because even a json.Number variable
+	// would swallow a quoted string — an `any` is where a JSON string stays
+	// visibly a string and only a JSON number comes back as a number.
+	var token any
+	dec := json.NewDecoder(bytes.NewReader(raw.Seconds))
+	dec.UseNumber()
+	if err := dec.Decode(&token); err != nil {
+		return 0, "", fmt.Errorf("set_timer: seconds must be a number of seconds, got %s", raw.Seconds)
+	}
+	num, ok := token.(json.Number)
+	if !ok {
+		return 0, "", fmt.Errorf("set_timer: seconds must be a number of seconds, got %s", raw.Seconds)
+	}
+	f, err := num.Float64()
+	if err != nil {
+		return 0, "", fmt.Errorf("set_timer: seconds must be a number of seconds, got %s", raw.Seconds)
+	}
+	if !(f > 0) { // !(f > 0) rather than f <= 0, so a NaN hears the refusal too
+		return 0, "", fmt.Errorf("set_timer: seconds must be greater than 0, got %s", raw.Seconds)
+	}
+	if f > MaxTimerSeconds {
+		return 0, "", fmt.Errorf("set_timer: %s seconds is past the limit of %d seconds (24 hours)",
+			raw.Seconds, MaxTimerSeconds)
+	}
+	if raw.Label == nil || strings.TrimSpace(*raw.Label) == "" {
+		return 0, "", errors.New("set_timer: the arguments carry no label to ring with")
+	}
+	// Microsecond granularity: coarser and a half-second timer vanishes, finer
+	// and a JSON float's noise reaches the file.
+	d := time.Duration(math.Round(f*float64(time.Second/time.Microsecond))) * time.Microsecond
+	return d, strings.TrimSpace(*raw.Label), nil
+}
+
+// ParseCancelTimer reads a cancel_timer call into the timer id it names.
+func ParseCancelTimer(call transcript.ToolCall) (string, error) {
+	args := strings.TrimSpace(call.Function.Arguments)
+	if args == "" {
+		return "", errors.New("cancel_timer: the call carried no arguments")
+	}
+	var raw struct {
+		TimerID *string `json:"timer_id"`
+	}
+	if err := json.NewDecoder(strings.NewReader(args)).Decode(&raw); err != nil {
+		return "", fmt.Errorf("cancel_timer: the arguments are not the shape declared: %v", err)
+	}
+	if raw.TimerID == nil || strings.TrimSpace(*raw.TimerID) == "" {
+		return "", errors.New("cancel_timer: the arguments carry no timer_id")
+	}
+	return strings.TrimSpace(*raw.TimerID), nil
+}
+
+// ParseListTimers checks that a list_timers call carries nothing it should
+// not: the tool takes no arguments, and an assistant that passes some is
+// answering a different question than the one this tool asks.
+func ParseListTimers(call transcript.ToolCall) error {
+	args := strings.TrimSpace(call.Function.Arguments)
+	if args == "" || args == "{}" || args == "null" {
+		return nil
+	}
+	var probe map[string]json.RawMessage
+	if err := json.NewDecoder(strings.NewReader(args)).Decode(&probe); err != nil {
+		return fmt.Errorf("list_timers: the arguments are not the shape declared: %v", err)
+	}
+	if len(probe) > 0 {
+		return fmt.Errorf("list_timers: the tool takes no arguments, and the call carried %d", len(probe))
+	}
+	return nil
+}
+
 // AskUserCall returns the first of a reply's calls that names ask_user, and
-// whether there was one. A call naming anything else is not this application's
-// to interpret: there is one function in the tools array, and a model that
-// invented another needs its text kept rather than its call acted on.
+// whether there was one. Of the four functions TurnTools declares, ask_user
+// is the one whose call becomes an offer to the person; the timer tools are
+// run by the server before this is asked (see IsTimerTool), and a call
+// naming a function outside all four is no one's to act on — such a reply
+// has its text kept rather than its call executed.
 func AskUserCall(calls []transcript.ToolCall) (transcript.ToolCall, bool) {
 	for _, c := range calls {
 		if c.Function.Name == transcript.AskUser {

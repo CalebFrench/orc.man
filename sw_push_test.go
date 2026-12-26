@@ -253,3 +253,70 @@ func TestServiceWorkerShowsTheOfferAndOpensIt(t *testing.T) {
 			got.Fallback)
 	}
 }
+
+// A timer payload through the same shipped worker: the notification says
+// timer-up in the body, tags itself with the timer id — two firings of one
+// timer must stack into one notification, exactly as one offer's redelivery
+// does — and the click opens the conversation whose timer rang. The offer's
+// tag, tested above, is untouched by the `|| timer_id` this adds.
+func TestServiceWorkerTagsATimerNotificationByItsTimer(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("no node on PATH: the worker's push half is run under Node, and only there")
+	}
+
+	dir := t.TempDir()
+	swPath := filepath.Join(dir, "sw.js")
+	if err := os.WriteFile(swPath, []byte(readSiteFile(t, "web/sw.js")), 0o600); err != nil {
+		t.Fatalf("stage the shipped worker: %v", err)
+	}
+	harnessPath := filepath.Join(dir, "harness.cjs")
+	if err := os.WriteFile(harnessPath, []byte(swHarness), 0o600); err != nil {
+		t.Fatalf("stage the worker harness: %v", err)
+	}
+
+	body, err := json.Marshal(push.TimerPayload{
+		Kind:           push.KindTimer,
+		Title:          "Kitchen 7c4e",
+		Prompt:         `timer-up: "kettle"`,
+		ConversationID: "k7Xd2mB4qR",
+		TimerID:        "p9Wz3hL6tN",
+	})
+	if err != nil {
+		t.Fatalf("marshal the timer payload: %v", err)
+	}
+
+	out, err := exec.Command(node, harnessPath, swPath, string(body)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("the shipped worker failed on a timer payload: %v\n%s", err, out)
+	}
+
+	var got struct {
+		Notifications []struct {
+			Title string `json:"title"`
+			Body  string `json:"body"`
+			Tag   string `json:"tag"`
+		} `json:"notifications"`
+		Clicks map[string]struct {
+			Opens []string `json:"opens"`
+		} `json:"clicks"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("the harness answered %s: %v", out, err)
+	}
+	if len(got.Notifications) != 1 {
+		t.Fatalf("one timer wake-up showed %d notifications: %s", len(got.Notifications), out)
+	}
+	n := got.Notifications[0]
+	if n.Body != `timer-up: "kettle"` || n.Title != "Kitchen 7c4e" {
+		t.Errorf("the timer notification is %q / %q, want the conversation title and the fired line",
+			n.Title, n.Body)
+	}
+	if n.Tag != "p9Wz3hL6tN" {
+		t.Errorf("the tag is %q, want the timer id: two views of one ringing timer are one notification", n.Tag)
+	}
+	if none, ok := got.Clicks["none"]; !ok || len(none.Opens) != 1 || none.Opens[0] != "/?c=k7Xd2mB4qR" {
+		t.Errorf("a click on the timer notification did %+v, want a window on the conversation that rang",
+			got.Clicks["none"])
+	}
+}

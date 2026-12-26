@@ -45,6 +45,13 @@ func startClient(t *testing.T, tune ...func(*fakeupstream.Upstream)) (*model.Cli
 		// The client's once-per-conversation session line is the client's own test, not
 		// this package's: silenced here so a failing test reads as its own failure.
 		Warn: func(string, ...any) {},
+		// The clock is pinned so the Current-UTC-time line the client prepends to
+		// every request — including this package's compaction call, see
+		// model.systemMessage — is a byte a test can name, and cannot roll its
+		// minute between the two requests one test compares.
+		Now: func() time.Time {
+			return time.Date(2026, 2, 11, 9, 30, 47, 0, time.UTC)
+		},
 	})
 	if err != nil {
 		t.Fatalf("model.New over the fake upstream: %v", err)
@@ -216,7 +223,10 @@ func TestTextStrategySendsTheSameHistoryWithNoToolsAtAll(t *testing.T) {
 // "Both methods send the same projected history" is a property of the two requests, so it
 // is tested as one: run both over one history and compare what arrived. The comparison is
 // on Texts — role and content of every message, in order — because the two requests
-// legitimately differ in tools, and identical history is the part that must not.
+// legitimately differ in tools, and identical history is the part that must not. The
+// history leads with the client's own system message, the Current-UTC-time line every
+// request carries (see model.systemMessage); the clock is pinned, so it is a fixed line
+// here rather than one that rolls with the minute.
 func TestBothMethodsSendTheSameProjectedHistory(t *testing.T) {
 	turns := history("what does the store do", "it appends entries", "and the meta?")
 
@@ -242,7 +252,8 @@ func TestBothMethodsSendTheSameProjectedHistory(t *testing.T) {
 		t.Fatalf("text Handoff: %v", err)
 	}
 
-	want := append(textsOf(turns), "user: "+handoffInstruction)
+	want := append([]string{"system: Current UTC time: 2026-02-11T09:30Z"},
+		append(textsOf(turns), "user: "+handoffInstruction)...)
 	for name, pair := range map[string][2][]string{
 		"tool": {fakeTool.LastRequest(t).Texts(), want},
 		"text": {fakeText.LastRequest(t).Texts(), want},

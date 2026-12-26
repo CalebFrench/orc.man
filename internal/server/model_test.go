@@ -135,9 +135,10 @@ func TestAFailureOnAnOverriddenModelNamesThatModelInTheLog(t *testing.T) {
 	}
 }
 
-// The system prompt is the first message when it is set, and no message at all
-// when it is not: an empty prompt sent as a turn is a blank line the model reads
-// as instructions.
+// The system message is always first: the prompt and the time line when a prompt
+// is set, the time line alone when it is not (see model.systemMessage for why the
+// time is never withheld). An empty prompt sent as an empty message is a blank line
+// the model reads as instructions; the time line is not that line.
 func TestTheSystemPromptGoesFirstWhenItIsSet(t *testing.T) {
 	ts := newServed(t, func(c *model.Config) { c.SystemPrompt = "Be brief. Never invent a filename." })
 	conv := open(t, ts)
@@ -148,28 +149,46 @@ func TestTheSystemPromptGoesFirstWhenItIsSet(t *testing.T) {
 	if len(req.Messages) < 2 {
 		t.Fatalf("the model got %d messages, want the prompt and the question", len(req.Messages))
 	}
-	if req.Messages[0].Role != "system" || req.Messages[0].Content != "Be brief. Never invent a filename." {
-		t.Errorf("message 0 = %s %q, want the system prompt first", req.Messages[0].Role, req.Messages[0].Content)
+	// The system message is the prompt with the Current UTC time line appended
+	// once, at the whole minute (the clock is pinned in newServed): the anchor
+	// a set_timer duration is measured from, stated by the server once per
+	// call rather than left to the model's imagination.
+	if req.Messages[0].Role != "system" ||
+		req.Messages[0].Content != "Be brief. Never invent a filename.\nCurrent UTC time: 2026-02-11T09:30Z" {
+		t.Errorf("message 0 = %s %q, want the system prompt with its UTC time line first",
+			req.Messages[0].Role, req.Messages[0].Content)
+	}
+	if n := strings.Count(req.Messages[0].Content, "Current UTC time:"); n != 1 {
+		t.Errorf("the time line appears %d times in the system prompt, want once", n)
 	}
 	if req.Messages[1].Role != store.RoleUser || req.Messages[1].Content != "what is in this directory?" {
 		t.Errorf("message 1 = %s %q, want the question after it", req.Messages[1].Role, req.Messages[1].Content)
 	}
 }
 
-func TestAnUnsetSystemPromptIsNoMessage(t *testing.T) {
+// No configured prompt does not mean no system message: the Current UTC time
+// line goes out alone, because the deployment that ships no prompt is exactly
+// the one where "check the kettle in nine minutes" would otherwise be anchored
+// to the model's memory of a training date. Stated once, whole minute, from the
+// pinned clock — and the question rides behind it.
+func TestAnUnsetSystemPromptStillStatesTheTime(t *testing.T) {
 	ts := newTestServer(t)
 	conv := open(t, ts)
 
 	ts.mustPost(conv.ID, "hello")
 
 	req := ts.Upstream.LastRequest(t)
-	for i, m := range req.Messages {
+	var system []string
+	for _, m := range req.Messages {
 		if m.Role == "system" {
-			t.Fatalf("message %d is a system turn %q, want none with model.system_prompt empty", i, m.Content)
+			system = append(system, m.Content)
 		}
 	}
-	if got := req.Texts(); len(got) != 1 || got[0] != "user: hello" {
-		t.Errorf("the model got %v, want only the question", got)
+	if len(system) != 1 || system[0] != "Current UTC time: 2026-02-11T09:30Z" {
+		t.Errorf("system messages = %q, want exactly the one time line", system)
+	}
+	if got := req.Texts(); len(got) != 2 || got[1] != "user: hello" {
+		t.Errorf("the model got %v, want the time line and the question", got)
 	}
 }
 
@@ -189,6 +208,7 @@ func TestTheTranscriptReachesTheModelInOrder(t *testing.T) {
 
 	req := ts.Upstream.LastRequest(t)
 	want := []string{
+		"system: Current UTC time: 2026-02-11T09:30Z",
 		"user: one",
 		"assistant: one back",
 		"user: two",
@@ -224,12 +244,18 @@ func TestNothingInTheRequestSpeaksOfWhatComesNext(t *testing.T) {
 	}
 }
 
-// The tools declaration is one function, ask_user, with the shape the offer takes:
-// a prompt and a list of options each carrying a name and an optional detail. It
-// declares no reply knob — an assistant that can reply directly has no reason to
+// The tools declaration is four functions: ask_user first, then the three timer
+// tools — set_timer, cancel_timer, list_timers. ask_user keeps the shape the offer
+// takes: a prompt and a list of options each carrying a name and an optional
+// detail, and no reply knob — an assistant that can reply directly has no reason to
 // offer anything, and a schema that says so is how a model ends up calling a tool
-// to say what it could have said. tool_choice is auto, so the model decides.
-func TestTheToolsDeclarationOffersOnlyAskUser(t *testing.T) {
+// to say what it could have said. The timer tools carry the bounds their refusals
+// name. tool_choice is auto, so the model decides.
+//
+// The order is asserted because it is the prompt-cache contract: the tools array
+// must be byte-identical turn after turn, which fixes the order as much as the
+// declarations.
+func TestTheToolsDeclarationOffersTheFourTurnTools(t *testing.T) {
 	ts := newTestServer(t)
 	conv := open(t, ts)
 
@@ -254,8 +280,18 @@ func TestTheToolsDeclarationOffersOnlyAskUser(t *testing.T) {
 	if err := json.Unmarshal(req.Tools, &tools); err != nil {
 		t.Fatalf("tools is not a declaration of functions: %v\n%s", err, req.Tools)
 	}
-	if len(tools) != 1 {
-		t.Fatalf("tools declares %d functions, want exactly one: %s", len(tools), req.Tools)
+	if len(tools) != 4 {
+		t.Fatalf("tools declares %d functions, want the offer tool and the three timer tools: %s", len(tools), req.Tools)
+	}
+	var names []string
+	for _, tool := range tools {
+		if tool.Type != "function" {
+			t.Errorf("a tools entry is type %q, want function: %s", tool.Type, req.Tools)
+		}
+		names = append(names, tool.Function.Name)
+	}
+	if strings.Join(names, ",") != "ask_user,set_timer,cancel_timer,list_timers" {
+		t.Errorf("tools declare %v, want ask_user, set_timer, cancel_timer, list_timers in that order", names)
 	}
 	fn := tools[0].Function
 	if tools[0].Type != "function" || fn.Name != "ask_user" {
@@ -274,7 +310,8 @@ func TestTheToolsDeclarationOffersOnlyAskUser(t *testing.T) {
 	}
 	// The knob that must not exist, checked against the whole declaration rather
 	// than the property list, because a reply knob smuggled into a description or
-	// a nested schema is the same mistake.
+	// a nested schema is the same mistake — and the check now covers the timer
+	// tools too, which are no place for one either.
 	if strings.Contains(strings.ToLower(string(req.Tools)), "reply") {
 		t.Errorf("the tools declaration mentions reply: %s", req.Tools)
 	}

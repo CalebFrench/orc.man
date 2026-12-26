@@ -64,6 +64,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -246,6 +247,25 @@ func (s *Server) streamTurn(w http.ResponseWriter, r *http.Request, author, id s
 		Conversation: id,
 		Messages:     messages,
 	}, st.delta)
+
+	// The same timer round the waited path runs, and it fits this frame
+	// exactly: a continuation is another model call whose deltas flow through
+	// st.delta, so the person's message commits at the continuation's first
+	// delta (or at the commit below, for a round that ends in another
+	// tool-call reply), and every failure a continuation can return — commit
+	// refusal, hung-up caller, upstream failure before or after the head — is
+	// a shape the switch below already answers. The commit inside the
+	// continuation is not optional: it is what keeps "a connection that shows
+	// a delta has a turn behind it" true of the second round's deltas too.
+	if err == nil {
+		reply, err = s.resolveTimerCalls(r.Context(), id, messages, reply,
+			func(ctx context.Context, msgs []transcript.Message) (*model.Reply, error) {
+				if cerr := st.commit(); cerr != nil {
+					return nil, cerr
+				}
+				return s.Model.Stream(ctx, model.Request{Model: meta.Model, Conversation: id, Messages: msgs}, st.delta)
+			})
+	}
 
 	switch {
 	case err != nil && st.commitErr != nil:

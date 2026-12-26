@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"orc.man/internal/timers"
 	"orc.man/internal/transcript"
 )
 
@@ -245,6 +246,11 @@ func TestTheCompletionRequestBody(t *testing.T) {
 	c := stubClient(t, stub, func(cfg *Config) {
 		cfg.APIKey = "sk-stub-key"
 		cfg.SystemPrompt = "Be brief."
+		// A pinned clock, so the assertion below states the exact system message
+		// the router gets — prompt and time line — rather than a shape.
+		cfg.Now = func() time.Time {
+			return time.Date(2026, 2, 11, 9, 30, 47, 0, time.UTC)
+		}
 	})
 
 	_, err := c.Complete(context.Background(), Request{
@@ -296,8 +302,13 @@ func TestTheCompletionRequestBody(t *testing.T) {
 	if err := json.Unmarshal(body["messages"], &messages); err != nil {
 		t.Fatalf("messages: %v", err)
 	}
-	if len(messages) != 3 || messages[0].Role != "system" || messages[0].Content != "Be brief." {
-		t.Errorf("messages = %+v, want the system prompt then the two turns", messages)
+	// The system message is the configured prompt with the current UTC time
+	// appended — one line, at whole-minute granularity, from the injected
+	// clock. A timer duration the model sets has to be anchored to a now the
+	// server can check, and this line is where the model learns that now.
+	if len(messages) != 3 || messages[0].Role != "system" ||
+		messages[0].Content != "Be brief.\nCurrent UTC time: 2026-02-11T09:30Z" {
+		t.Errorf("messages = %+v, want the system prompt with its UTC time line, then the two turns", messages)
 	}
 	if messages[2].Role != "user" || messages[2].Content != "second" {
 		t.Errorf("the last message is %+v, want the newest turn", messages[2])
@@ -937,9 +948,10 @@ func TestAskUserCallPicksTheOneCallThatMatters(t *testing.T) {
 	}
 }
 
-// The tools array is one declaration and the same one every time: a model offered
-// two ways to ask is a model that will sometimes pick the other one.
-func TestAskUserToolIsTheWholeDeclaration(t *testing.T) {
+// ask_user's own declaration, whole: the offer is one way to ask and the
+// declaration says so — required prompt and options, and no reply knob.
+// (The whole tools array of a turn is TurnTools, tested beside it.)
+func TestAskUserToolDeclaresOnlyTheQuestion(t *testing.T) {
 	tool := AskUserTool()
 	if tool.Type != "function" || tool.Function.Name != transcript.AskUser {
 		t.Errorf("AskUserTool = %s %q, want the function %s", tool.Type, tool.Function.Name, transcript.AskUser)
@@ -949,6 +961,129 @@ func TestAskUserToolIsTheWholeDeclaration(t *testing.T) {
 	}
 	if _, ok := tool.Function.Parameters.Properties["reply"]; ok {
 		t.Error("the declaration offers a reply knob: an assistant that can answer has no reason to call")
+	}
+}
+
+// The turn's four tools, in the order they are declared: the order is the
+// prompt-cache contract, and a reshuffle invalidates every conversation's
+// prefix for no reason a reader of the array would thank.
+func TestTurnToolsIsOfferFirstThenTimers(t *testing.T) {
+	tools := TurnTools()
+	var names []string
+	for _, tool := range tools {
+		if tool.Type != "function" {
+			t.Errorf("a turn tool is type %q, want function", tool.Type)
+		}
+		names = append(names, tool.Function.Name)
+	}
+	want := []string{transcript.AskUser, SetTimer, CancelTimer, ListTimers}
+	if !slices.Equal(names, want) {
+		t.Errorf("TurnTools = %v, want %v", names, want)
+	}
+	if !IsTimerTool(SetTimer) || !IsTimerTool(CancelTimer) || !IsTimerTool(ListTimers) {
+		t.Error("a timer tool is not an IsTimerTool")
+	}
+	if IsTimerTool(transcript.AskUser) || IsTimerTool("carry_out") || IsTimerTool("") {
+		t.Error("something that is not a timer tool answered IsTimerTool")
+	}
+}
+
+// The bound lives twice — in the tool's schema and refusal (this package,
+// in the unit the model speaks) and at the scheduler's door (internal/timers,
+// in the unit it checks) — and one number stated two ways is exactly the
+// kind of fact that drifts. This is the test MaxTimerSeconds' comment
+// promises: read both, fail if they ever name different days.
+func TestTheToolSecondBoundIsTheSchedulersBound(t *testing.T) {
+	if got := int64(timers.MaxDuration / time.Second); got != MaxTimerSeconds {
+		t.Errorf("the tool declares %d seconds but the scheduler accepts %s: the schema, "+
+			"the refusal and the door have to name one bound", MaxTimerSeconds, timers.MaxDuration)
+	}
+}
+
+// set_timer's seconds are the model's arithmetic made concrete, so the
+// parser is where a wrong one becomes a refusal naming the bound: the
+// server's tool result is the model's only notice that "a week" is not a
+// thing it may ask for, and 90.5 is a thing it may.
+func TestParseSetTimerAcceptsSecondsAndRefusesTheBounds(t *testing.T) {
+	ok := []struct {
+		args string
+		d    time.Duration
+		want string
+	}{
+		{`{"seconds":300,"label":"kettle"}`, 5 * time.Minute, "kettle"},
+		{`{"seconds":90.5,"label":"  eggs  "}`, 90500 * time.Millisecond, "eggs"},
+		{fmt.Sprintf(`{"seconds":%d,"label":"edge"}`, MaxTimerSeconds), 24 * time.Hour, "edge"},
+	}
+	for _, c := range ok {
+		d, label, err := ParseSetTimer(transcript.ToolCall{
+			Function: transcript.Function{Name: SetTimer, Arguments: c.args},
+		})
+		if err != nil {
+			t.Errorf("ParseSetTimer(%s): %v", c.args, err)
+			continue
+		}
+		if d != c.d || label != c.want {
+			t.Errorf("ParseSetTimer(%s) = %s, %q, want %s, %q", c.args, d, label, c.d, c.want)
+		}
+	}
+
+	refused := []struct {
+		args string
+		want string
+	}{
+		{"", "no arguments"},
+		{"not json", "not the shape declared"},
+		{`{"label":"no seconds"}`, "no seconds"},
+		{`{"seconds":"90","label":"string"}`, "number of seconds"},
+		{`{"seconds":0,"label":"x"}`, "greater than 0"},
+		{`{"seconds":-30,"label":"x"}`, "greater than 0"},
+		{fmt.Sprintf(`{"seconds":%d,"label":"x"}`, MaxTimerSeconds+1), "86400"},
+		{`{"seconds":60}`, "label"},
+		{`{"seconds":60,"label":"   "}`, "label"},
+	}
+	for _, c := range refused {
+		_, _, err := ParseSetTimer(transcript.ToolCall{
+			Function: transcript.Function{Name: SetTimer, Arguments: c.args},
+		})
+		if err == nil {
+			t.Errorf("ParseSetTimer(%s) accepted, want a refusal naming %q", c.args, c.want)
+			continue
+		}
+		if !strings.Contains(err.Error(), c.want) {
+			t.Errorf("ParseSetTimer(%s) refused with %q, want it to name %q", c.args, err, c.want)
+		}
+	}
+}
+
+// cancel_timer names a timer or hears the refusal naming the argument it
+// wanted; list_timers takes nothing, and "nothing" includes not smuggling a
+// duration into a call whose whole job is to read the pending set.
+func TestParseCancelAndListTimers(t *testing.T) {
+	id, err := ParseCancelTimer(transcript.ToolCall{
+		Function: transcript.Function{Name: CancelTimer, Arguments: `{"timer_id":" tim_abc "}`},
+	})
+	if err != nil || id != "tim_abc" {
+		t.Errorf("ParseCancelTimer = %q, %v, want tim_abc", id, err)
+	}
+	for _, args := range []string{"", `{}`, `{"timer_id":""}`, `{"id":"wrong name"}`, `oops`} {
+		if _, err := ParseCancelTimer(transcript.ToolCall{
+			Function: transcript.Function{Name: CancelTimer, Arguments: args},
+		}); err == nil {
+			t.Errorf("ParseCancelTimer(%s) accepted, want a refusal", args)
+		}
+	}
+
+	for _, args := range []string{"", "{}", "null"} {
+		if err := ParseListTimers(transcript.ToolCall{
+			Function: transcript.Function{Name: ListTimers, Arguments: args},
+		}); err != nil {
+			t.Errorf("ParseListTimers(%q): %v", args, err)
+		}
+	}
+	if err := ParseListTimers(transcript.ToolCall{
+		Function: transcript.Function{Name: ListTimers, Arguments: `{"seconds":60}`},
+	}); err == nil {
+		t.Error("list_timers accepted arguments; it takes none")
 	}
 }
 

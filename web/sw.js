@@ -44,12 +44,18 @@ self.addEventListener("activate", (event) => {
 // rendered from while the server is away.
 self.addEventListener("fetch", () => {});
 
-// A wake-up from the push service. The payload is what internal/push
-// committed for this offer — the offer's own title and prompt read off the
-// store at delivery time, not a paraphrase — and one wake-up is one
-// notification: the server sends exactly one push per offer, and the tag is
-// that offer's id, so the browser also holds a re-push of a question to one
-// notification rather than a stack of the same asking.
+// A wake-up from the push service. Two payloads reach this listener and the
+// worker tells them apart without being told: an offer's carries
+// conversation_id and offer_id and no kind; a fired timer's (kind "timer")
+// carries conversation_id and timer_id, and its prompt is the transcript's
+// own fired line — `timer-up: "<label>"` — so the body of a bell that rang
+// reads nothing like the question an offer asks. Both bodies are what
+// internal/push read off the store at delivery time, not a paraphrase, and
+// one wake-up is one notification either way: the server sends exactly one
+// push per offer and one per timer, and the tag is that offer's or timer's
+// own id, so the browser holds a re-push of either to one notification rather
+// than a stack — and a timer never replaces an offer's notification or the
+// other way round, because the two ids are minted apart.
 //
 // A payload that is not the JSON the server promises shows a bare line
 // rather than nothing: the wake-up itself is news, and a notification that
@@ -65,7 +71,7 @@ self.addEventListener("push", (event) => {
   event.waitUntil(
     self.registration.showNotification(offer.title || "orc.man", {
       body: offer.prompt || "A new offer is waiting for you.",
-      tag: offer.offer_id || "orc.man",
+      tag: offer.offer_id || offer.timer_id || "orc.man",
       data: {conversationID: offer.conversation_id || ""},
     }),
   );
