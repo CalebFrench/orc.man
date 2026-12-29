@@ -1,0 +1,78 @@
+# An example of a project's own `config.yaml`: the layer one checkout writes over the
+# machine's file. Copy this to `<project>/config.yaml` — in git, beside the code, because
+# nothing in it is about a particular machine. Every path is measured against the project's
+# own directory, so the same file reads the same at `~/src/orc.dev/orc.man` and
+# `/srv/orc.dev/orc.man`. The live copy in this repository is what its runs use today.
+#
+# The machine's own file is the layer below: `~/.config/orc.ai/config.yaml`, spelled out in
+# orc.ai/deploy/machine-config.example.yaml.
+
+# This project's corner of the machine's config: ~/.config/orc.ai/config.yaml holds the
+# router, the judge, the machine's cap and the three agents, and this file adds or overrides
+# only what is about this repository.
+
+# The five settings a process can only have one of are the machine's, so naming them here is
+# refused rather than ignored: server.port, server.projects, agent.max, agent.showEvents and
+# mailbox.poll. A project's file applies whole over the machine's, so a setting written in the
+# machine's file is the whole machine's version of it, hanging under every project on the list.
+
+# No secrets belong here. Only docker.workDir and the mailbox directories need a restart
+# to change; SIGHUP or POST /reload re-reads the rest.
+
+docker:
+  # This repository's own image, built from Dockerfile.agent:
+  # `docker build -f Dockerfile.agent -t orc-man:latest .`
+  # The machine's file may not name an image — it is refused for writing one — so this line
+  # alone decides the toolchain a run gets. Dockerfile.agent pins it at the Go version go.mod
+  # names, because whatever Go Alpine's apk ships may predate this module's directive and will
+  # not build it at all. checks.run falls back on it too, so the bar and the runs are
+  # measured with the same toolchain.
+  image: orc-man:latest
+  # The repository every worktree is cut from. `.` is the checkout this file sits in.
+  workDir: .
+  # Where the server writes the two files a run's pi reads: the model catalog and the MCP
+  # config. Written as the server starts, so they are on no branch — which is what the
+  # `base: project` on the mounts below is for.
+  agentDir: ./orc-agent
+  # Appended to the machine's list: the tmpfs and auth.json come from the machine's file, and
+  # these two are this project's because both paths are. A relative source means inside the
+  # run's own worktree unless `base` says otherwise, and these two files are written into the
+  # checkout as the server starts, so no worktree and no branch will ever hold them: measured
+  # from a worktree the claim is about a file that cannot exist, and the run stops before it
+  # starts. `base: project` measures them from this checkout instead, which is also what lets
+  # the path be written relative rather than as wherever a machine keeps it.
+  mounts:
+    - {source: ./orc-agent/models.json, base: project, target: /tmp/.pi/agent/models.json}
+    - {source: ./orc-agent/mcp.json, base: project, target: /tmp/.pi/agent/mcp.json}
+
+# How this project decides a merged tree is sound: orc.ai runs this after it merges a
+# ticket, and refuses the merge outright when it is not written. It runs as `sh -e` in
+# docker.image with the repository mounted read-only at /work and its caches under /tmp,
+# so nothing here may write to the tree - hence -o /dev/null, because `go build ./...`
+# over a single main package links and drops the executable in the directory it was run
+# from, which is /work, which is read-only. A plain `gofmt -l .` exits 0 even when it
+# names files, so the test that the list is empty is the part that gates. It is asked of
+# tracked Go only (git ls-files), because gofmt honours no .gitignore and devenv's module
+# cache lives inside the tree at .devenv/, where any `go build` can drop third-party
+# source that nobody committed - see scripts/check for the merge this cost.
+checks:
+  run: |
+    go build -o /dev/null ./...
+    go vet ./...
+    unformatted=$(git ls-files '*.go' | xargs -r gofmt -l)
+    test -z "$unformatted" || { printf 'not gofmt clean:\n%s\n' "$unformatted"; exit 1; }
+    go test ./...
+
+agent:
+  # Where a run's transcript is saved, one directory per ticket. Unset and a run's output is
+  # discarded rather than written anywhere.
+  logDir: ./logs
+
+# The mailbox lives beside this repository rather than inside it, in the tickets-orc.man repo under
+# orc.dev: the queue is the record of the work, not part of the work, and a clone of the code should
+# not have to carry finished tickets with it. Paths are measured against this project's own directory
+# — what -C and the server both use — so they read the same wherever the root is checked out.
+mailbox:
+  blocked: ../tickets/orc.man/blocked
+  active: ../tickets/orc.man/active
+  complete: ../tickets/orc.man/complete

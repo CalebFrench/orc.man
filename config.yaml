@@ -1,35 +1,11 @@
-# This project's corner of the machine's config: ~/.config/orc.ai/config.yaml holds the
-# image, the router, the judge, the machine's cap and the three agents, and this file adds
-# or overrides only what is about this repository.
-
-# No secrets belong here. Only docker.workDir and the mailbox directories need a restart
-# to change; SIGHUP or POST /reload re-reads the rest.
-
 docker:
-  # This repository's own image, built from Dockerfile.agent:
-  # `docker build -f Dockerfile.agent -t orc-man:latest .`
-  # It replaces the machine's, because that one carries whatever Go Alpine's apk ships and a
-  # Go older than go.mod's directive will not build this module at all. checks.run falls back
-  # on this image too, so the bar and the runs are measured with the same toolchain.
   image: orc-man:latest
   workDir: .
   agentDir: ./orc-agent
-  # Appended to the machine's list: the tmpfs and auth.json come from the global file, and
-  # these two are this project's because both paths are.
   mounts:
-    - {source: /home/cfrench/src/orc.man/orc-agent/models.json, target: /tmp/.pi/agent/models.json}
-    - {source: /home/cfrench/src/orc.man/orc-agent/mcp.json, target: /tmp/.pi/agent/mcp.json}
+    - {source: ./orc-agent/models.json, base: project, target: /tmp/.pi/agent/models.json}
+    - {source: ./orc-agent/mcp.json, base: project, target: /tmp/.pi/agent/mcp.json}
 
-# How this project decides a merged tree is sound: orc.ai runs this after it merges a
-# ticket, and refuses the merge outright when it is not written. It runs as `sh -e` in
-# docker.image with the repository mounted read-only at /work and its caches under /tmp,
-# so nothing here may write to the tree - hence -o /dev/null, because `go build ./...`
-# over a single main package links and drops the executable in the directory it was run
-# from, which is /work, which is read-only. A plain `gofmt -l .` exits 0 even when it
-# names files, so the test that the list is empty is the part that gates. It is asked of
-# tracked Go only (git ls-files), because gofmt honours no .gitignore and devenv's module
-# cache lives inside the tree at .devenv/, where any `go build` can drop third-party
-# source that nobody committed - see scripts/check for the merge this cost.
 checks:
   run: |
     go build -o /dev/null ./...
@@ -41,10 +17,6 @@ checks:
 agent:
   logDir: ./logs
 
-# The mailbox lives beside this repository rather than inside it, in the tickets-orc.man repo under
-# orc.dev: the queue is the record of the work, not part of the work, and a clone of the code should
-# not have to carry finished tickets with it. Paths are measured against this project's own directory
-# — what -C and the server both use — so they read the same wherever the root is checked out.
 mailbox:
   blocked: ../tickets/orc.man/blocked
   active: ../tickets/orc.man/active
