@@ -34,14 +34,23 @@ type stubEndpoint struct {
 	requests []stubRequest
 	sse      bool // answer every POST as one event-stream event
 	slow     time.Duration
+
+	// session is the Mcp-Session-Id this stub minted at initialize, and what it
+	// demands on every request afterwards. orc.ai is a stateful endpoint and answers
+	// a method call that names no session with "invalid during session
+	// initialization"; a stub that answers anyway is not a stub of that endpoint, it
+	// is a hint that the client may skip the id - which is precisely how a client
+	// that dropped it passed this file.
+	session string
 }
 
 type stubRequest struct {
-	method string // the JSON-RPC method
-	call   string // for tools/call: the command named
-	auth   string // the Authorization header as sent
-	proto  string // the MCP-Protocol-Version header as sent
-	id     any    // the JSON-RPC id as received (number or absent)
+	method  string // the JSON-RPC method
+	call    string // for tools/call: the command named
+	auth    string // the Authorization header as sent
+	proto   string // the MCP-Protocol-Version header as sent
+	session string // the Mcp-Session-Id header as sent (empty is a bug after initialize)
+	id      any    // the JSON-RPC id as received (number or absent)
 }
 
 func newStub(t *testing.T) *stubEndpoint {
@@ -128,13 +137,33 @@ func (st *stubEndpoint) serve(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(req.Params, &params)
 	}
 	sr := stubRequest{method: req.Method, auth: r.Header.Get("Authorization"),
-		proto: r.Header.Get("MCP-Protocol-Version"), id: req.ID}
+		proto: r.Header.Get("MCP-Protocol-Version"), session: r.Header.Get("Mcp-Session-Id"), id: req.ID}
 	if req.Method == "tools/call" {
 		sr.call, _ = params["name"].(string)
 	}
 	st.mu.Lock()
 	st.requests = append(st.requests, sr)
 	st.mu.Unlock()
+
+	// The session gate: initialize mints the id, everything after has to name it. A
+	// server that has stopped tracking a session says so with 404, and so does this
+	// one, which is what lets a test expire one and watch what the client does.
+	if req.Method == "initialize" {
+		st.mu.Lock()
+		st.session = fmt.Sprintf("stub-session-%d", len(st.requests))
+		minted := st.session
+		st.mu.Unlock()
+		w.Header().Set("Mcp-Session-Id", minted)
+	} else {
+		st.mu.Lock()
+		want := st.session
+		st.mu.Unlock()
+		if want == "" || sr.session != want {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, mustJSON(st.t, map[string]any{"error": "unknown or expired session"}))
+			return
+		}
+	}
 
 	// A notification carries no id: the answer is "accepted", nothing else.
 	if req.ID == nil {
@@ -189,6 +218,90 @@ func (st *stubEndpoint) serve(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, mustJSON(st.t, body))
 }
 
+// TestEveryRequestAfterTheHandshakeNamesTheSession holds the bug that shipped: the
+// client sent initialize, notifications/initialized and tools/list in the right
+// order and dropped the Mcp-Session-Id the endpoint handed back, so every request
+// after the handshake arrived at a stateful orc.ai as an uninitialised stranger and
+// tools/list was refused with "invalid during session initialization".
+//
+// The suite could not see it while the stub answered a session-less tools/list. A
+// stub that accepts more than the real endpoint does does not test the client, it
+// grades it against a friendlier world - which is the same mistake as a Dockerfile
+// flag no daemon has ever been asked to honour.
+func TestEveryRequestAfterTheHandshakeNamesTheSession(t *testing.T) {
+	st := newStub(t)
+	st.calls["task_list"] = func(string, map[string]any) (any, string) {
+		return map[string]any{"content": []map[string]any{{"type": "text", "text": "7c4e: fix the header row (active)"}}}, ""
+	}
+	c := connectStub(t, st, nil)
+
+	if out := c.Call(context.Background(), "task_list", `{"project":"orc.man"}`); !strings.Contains(out, "7c4e") {
+		t.Fatalf("the call never reached the endpoint: %q", out)
+	}
+
+	reqs := st.seen()
+	if len(reqs) < 4 {
+		t.Fatalf("the stub saw %d requests: want the handshake, the notification, the tool list, the catalog and the call", len(reqs))
+	}
+	for _, r := range reqs {
+		if r.method == "initialize" {
+			continue // the request that mints the id cannot name one
+		}
+		if r.session == "" {
+			t.Errorf("%s reached the endpoint with no Mcp-Session-Id, which a stateful server answers as an uninitialised call", r.method)
+		}
+	}
+}
+
+// TestALostSessionIsRefusedOnceAndReShakenForward draws the line the no-retry rule
+// implies for sessions: a call that met a session the server stopped recognising
+// failed, says so, and is not sent again — while the client must not go on quoting a
+// dead id for the rest of the process either.
+//
+// So the expired session costs exactly the one call that met it, the prose names
+// what happened and tells the model not to send it again, and the next call shakes
+// hands fresh.
+func TestALostSessionIsRefusedOnceAndReShakenForward(t *testing.T) {
+	st := newStub(t)
+	var (
+		gate      sync.Mutex
+		delivered int
+	)
+	st.calls["complete"] = func(string, map[string]any) (any, string) {
+		gate.Lock()
+		delivered++
+		gate.Unlock()
+		return map[string]any{"structuredContent": map[string]any{"id": "7c4e", "merged": true}}, ""
+	}
+	// The forward witness: a read that answers with text, so "it worked again" is a
+	// sentence from the endpoint rather than the absence of an error.
+	st.calls["task_list"] = func(string, map[string]any) (any, string) {
+		return map[string]any{"content": []map[string]any{{"type": "text", "text": "7c4e: fix the header row (active)"}}}, ""
+	}
+	c := connectStub(t, st, nil)
+
+	st.expire()
+	out := c.Call(context.Background(), "complete", `{"id":"7c4e"}`)
+
+	gate.Lock()
+	got := delivered
+	gate.Unlock()
+	if got != 0 {
+		t.Errorf("complete reached the tool handler %d time(s) against an expired session: a request the endpoint refused must never be delivered", got)
+	}
+	lower := strings.ToLower(out)
+	if !strings.Contains(lower, "session") || !strings.Contains(out, "not retried") {
+		t.Errorf("the answer is %q: it has to name the lost session and say the call was not retried", out)
+	}
+
+	if next := c.Call(context.Background(), "task_list", `{"project":"orc.man"}`); !strings.Contains(next, "7c4e") {
+		t.Errorf("after the loss the next call got %q, want a fresh handshake and an answer from the endpoint", next)
+	}
+	if n := st.handshakes(); n != 2 {
+		t.Errorf("initialize ran %d time(s), want twice: once at Connect and once to replace the session that was lost", n)
+	}
+}
+
 func argsOf(params map[string]any) map[string]any {
 	if a, ok := params["arguments"].(map[string]any); ok {
 		return a
@@ -203,6 +316,26 @@ func mustJSON(t *testing.T, v any) string {
 		t.Fatalf("stub body: %v", err)
 	}
 	return string(b)
+}
+
+// expire stops recognising the session it issued, which is what a server does when
+// it stops tracking one: the id in the client's header becomes a stranger's id.
+func (st *stubEndpoint) expire() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.session = ""
+}
+
+// handshakes counts the initialize requests it saw, so a test can say whether the
+// client shook hands again after a loss or kept quoting a dead id.
+func (st *stubEndpoint) handshakes() int {
+	n := 0
+	for _, r := range st.seen() {
+		if r.method == "initialize" {
+			n++
+		}
+	}
+	return n
 }
 
 func (st *stubEndpoint) seen() []stubRequest {

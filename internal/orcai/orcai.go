@@ -224,6 +224,17 @@ type Client struct {
 	fetched    time.Time           // when the catalog and tool set were last read
 	refreshing bool                // one refresh walk at a time; the second returns
 	id         int                 // JSON-RPC request id counter
+
+	// sessionID is the Mcp-Session-Id the endpoint handed back at initialize, and
+	// the thing every request after it has to name. A server that is stateful — the
+	// default, and what orc.ai is — answers a method call without it with "invalid
+	// during session initialization", because as far as it is concerned the call is
+	// a stranger who never introduced himself. Empty means no session: the next
+	// sender shakes hands before it sends.
+	sessionID string
+	// hsMu serialises the handshake, so an endpoint that drops its session while
+	// four turns are in flight is re-shaken once rather than four times.
+	hsMu sync.Mutex
 }
 
 // Connect dials the endpoint, shakes hands, lists the commands and reads the
@@ -308,6 +319,48 @@ func (c *Client) initialize(ctx context.Context) error {
 		return fmt.Errorf("initialized notification: %w", err)
 	}
 	return nil
+}
+
+// ensureSession shakes hands when there is no session to name, so a caller never
+// sends a request the endpoint must treat as uninitialised. It is called by every
+// sender except the handshake itself, and it is what makes a session the server
+// dropped recoverable without a restart: the loss clears the id, and whoever asks
+// next re-establishes it before asking.
+//
+// What it does not do is resend anything. The request that met the lost session
+// failed, said so, and stays failed — repair is forward-looking, because `complete`
+// and `task_remove` are not idempotent and this package does not guess twice.
+func (c *Client) ensureSession(ctx context.Context) error {
+	if c.session() != "" {
+		return nil
+	}
+	c.hsMu.Lock()
+	defer c.hsMu.Unlock()
+	if c.session() != "" {
+		return nil // another sender shook hands while we queued for this lock
+	}
+	return c.initialize(ctx)
+}
+
+func (c *Client) session() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessionID
+}
+
+func (c *Client) setSession(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sessionID = id
+}
+
+// dropSession forgets the session, which is the answer to a server that says it
+// never heard of it: the id is not usable, and holding on to it turns one lost
+// session into every call forever.
+func (c *Client) dropSession() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sessionID = ""
 }
 
 // fetchAll reads the tool set and the catalog: tools/list (following cursors),
@@ -643,6 +696,14 @@ func splitLines(text string) []string {
 // are all errors carrying what the endpoint said — the reason Call puts into
 // prose. It is one attempt: nothing in here retries.
 func (c *Client) request(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	// The handshake is the two methods that establish the session, so they are the
+	// two that must not wait for one. Everything else names it.
+	if method != "initialize" && method != "notifications/initialized" {
+		if err := c.ensureSession(ctx); err != nil {
+			return nil, err
+		}
+	}
+
 	c.mu.Lock()
 	c.id++
 	id := c.id
@@ -675,6 +736,12 @@ func (c *Client) request(ctx context.Context, method string, params any) (json.R
 // notification's 2xx carries no body worth parsing; any non-2xx means the
 // endpoint will not carry on talking, which Connect turns into its own line.
 func (c *Client) notify(ctx context.Context, method string, params any) error {
+	if method != "initialize" && method != "notifications/initialized" {
+		if err := c.ensureSession(ctx); err != nil {
+			return err
+		}
+	}
+
 	raw, err := json.Marshal(rpcRequest{JSONRPC: "2.0", Method: method, Params: params})
 	if err != nil {
 		return fmt.Errorf("encoding the %s notification: %w", method, err)
@@ -686,6 +753,11 @@ func (c *Client) notify(ctx context.Context, method string, params any) error {
 // post writes one request and returns a 2xx body. Exactly one attempt per
 // call — the no-retry rule of this package lives at this line and nowhere
 // else, so the writes among the tools can fail at most once each.
+//
+// It is also where the session lives: whatever the endpoint names in its response
+// becomes the id this client sends from now on, and a 404 — the answer a server
+// gives when it has no such session — clears it, so the next sender re-shakes.
+// Neither of those is a retry: they change what the *next* request carries.
 func (c *Client) post(ctx context.Context, body []byte) ([]byte, error) {
 	callCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
@@ -698,6 +770,9 @@ func (c *Client) post(ctx context.Context, body []byte) ([]byte, error) {
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("MCP-Protocol-Version", c.proto)
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	if sid := c.session(); sid != "" {
+		req.Header.Set("Mcp-Session-Id", sid)
+	}
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -705,12 +780,21 @@ func (c *Client) post(ctx context.Context, body []byte) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 
+	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
+		c.setSession(sid)
+	}
+
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading the answer: %w", err)
 	}
 	if len(data) > maxResponseBytes {
 		return nil, fmt.Errorf("the answer is over %d bytes", maxResponseBytes)
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		c.dropSession()
+		return nil, fmt.Errorf("orc.ai no longer recognises this session; the next call starts a fresh one: %s",
+			reasonOf(data))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return nil, fmt.Errorf("orc.ai answered HTTP %d: %s", resp.StatusCode, reasonOf(data))
