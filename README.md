@@ -723,7 +723,9 @@ auth:                               # one login, as a bcrypt hash — `orc.man p
   password_hash_file: ""            # and no login is a loopback-only state (see below)
 router:
   base_url: http://127.0.0.1:8000/v1  # local-router's OpenAI root, path included: the calls
-                                      # go to {base_url}/chat/completions and {base_url}/models
+                                      # go to {base_url}/chat/completions and {base_url}/models,
+                                      # so the suffix belongs to the value. Or ORCMAN_ROUTER_BASE_URL,
+                                      # for a caller with no file to mount - a test, a one-off
   api_key: ""                         # sent as a bearer token when set; a router that does not ask wants it empty
 model:
   default: Qwen3.8-Flash-Next

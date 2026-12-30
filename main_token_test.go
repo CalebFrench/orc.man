@@ -30,6 +30,7 @@ func dataDirConfig(t *testing.T) config.Config {
 	t.Helper()
 	cfg := config.Default()
 	cfg.Server.DataDir = filepath.Join(t.TempDir(), "orc.man")
+	cfg.Router.BaseURL = noRouter(t) // these tests are about the token table; the router stays out
 	return cfg
 }
 

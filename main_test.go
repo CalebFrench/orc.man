@@ -27,13 +27,42 @@ import (
 	"orc.man/internal/delivery"
 )
 
-// clearEnv leaves no source of configuration but the one a test names.
+// clearEnv leaves no source of configuration but the one a test names - and the
+// router is a source. Left alone it is the built-in default, which is an address on
+// this machine that another process may be holding, and a test then passes or fails
+// on what the host happens to run. So every test starts with the router answered by
+// nothing it did not choose, and a test that wants answers names a fake of its own.
 func clearEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv(config.EnvConfig, "")
 	t.Setenv(config.EnvListen, "")
+	t.Setenv(config.EnvRouterBaseURL, noRouter(t))
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("HOME", t.TempDir())
+}
+
+// noRouter returns a router address that answers nothing, and holds the port for the
+// length of the test: the silence is then a fact of the test rather than an absence
+// in the host. Connections are accepted and closed unread, so the model question
+// fails the way it fails with no router at all - an UpstreamError with no status,
+// which CheckAtStart is written to let past.
+func noRouter(t *testing.T) string {
+	t.Helper()
+	hold, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("bind a port to be the router that is not there: %v", err)
+	}
+	t.Cleanup(func() { hold.Close() })
+	go func() {
+		for {
+			conn, err := hold.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	return "http://" + hold.Addr().String() + "/v1"
 }
 
 // evalSymlinks resolves a path the way openDataDir does, so a test comparing the
@@ -199,6 +228,10 @@ func TestResolveConfigReportsUnknownKey(t *testing.T) {
 // other values come from, -listen overrides everything below it.
 func TestConfigFromFlags(t *testing.T) {
 	clearEnv(t)
+	// What these cases compare against is the built-in default, and clearEnv now
+	// names a router of the test's own so nothing inherits the host's. For a test
+	// about the defaults themselves, that layer has to be absent too.
+	t.Setenv(config.EnvRouterBaseURL, "")
 	path := writeConfig(t, "server:\n  listen: 127.0.0.1:1111\n  data_dir: ./from-file\n"+
 		"model:\n  default: FileModel-1\n")
 
@@ -273,6 +306,9 @@ func TestConfigFromFlags(t *testing.T) {
 // holds that file has to change nothing.
 func TestHarnessConfigInTheWorkingDirectoryIsIgnored(t *testing.T) {
 	clearEnv(t)
+	// Same reason as TestConfigFromFlags: the assertion is that nothing was taken,
+	// measured against the defaults, so no layer of the test's own may stand in it.
+	t.Setenv(config.EnvRouterBaseURL, "")
 
 	tests := map[string]struct {
 		body string
@@ -761,6 +797,7 @@ func TestServeServesAndReleasesTheLockOnCancel(t *testing.T) {
 	cfg := config.Default()
 	cfg.Server.Listen = addr
 	cfg.Server.DataDir = dir
+	cfg.Router.BaseURL = noRouter(t) // serve() takes this config as given: no env layer to clear
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1190,6 +1227,7 @@ func TestServeReleasesTheLockWhenTheListenFails(t *testing.T) {
 	cfg := config.Default()
 	cfg.Server.Listen = addr
 	cfg.Server.DataDir = dir
+	cfg.Router.BaseURL = noRouter(t) // the refusal wanted here is about the port, not the router
 
 	err = serve(context.Background(), cfg)
 	if err == nil {

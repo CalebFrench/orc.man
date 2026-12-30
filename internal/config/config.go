@@ -33,6 +33,12 @@ const (
 	EnvConfig = "ORCMAN_CONFIG"
 	// EnvListen names the listen address, the way -listen does.
 	EnvListen = "ORCMAN_LISTEN"
+	// EnvRouterBaseURL names router.base_url the way the file does. The router is
+	// where this application leaves the machine, so the layer that says where it is
+	// cannot be only a file: a deployment names it in the file it mounts, and a
+	// caller with no file of its own - a test, a one-off container - says it here
+	// rather than inherit a built-in default that is a guess about a network.
+	EnvRouterBaseURL = "ORCMAN_ROUTER_BASE_URL"
 )
 
 // Built-in defaults: enough to run with no config file at all.
@@ -277,6 +283,9 @@ func Load(path string) (Config, error) {
 
 	if v := os.Getenv(EnvListen); v != "" {
 		cfg.Server.Listen = v
+	}
+	if v := os.Getenv(EnvRouterBaseURL); v != "" {
+		cfg.Router.BaseURL = v
 	}
 	return cfg, nil
 }
