@@ -680,9 +680,13 @@ func TestSymlinkedDataDirTakesTheSameLock(t *testing.T) {
 	}
 }
 
-// The pid in a lock left behind by a crash is the thing worth reporting, so it
-// goes in the message rather than "file exists".
-func TestRefusalReportsThePidInTheStaleLock(t *testing.T) {
+// A lock left behind by a killed server is not a reason to keep the data dir shut. Nobody
+// holds it — the kernel says so, which is the whole difference between this file and one a
+// running server has — so the start takes it over rather than waiting for a human to read
+// a file and remove it. The pid the dead process wrote is still the thing worth reporting:
+// it says which server stopped holding the directory, and it is a number a report can
+// quote. It goes in the log line, because there is no longer a refusal to put it in.
+func TestAbandonedLockIsTakenOverAndItsPidIsReported(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -690,19 +694,29 @@ func TestRefusalReportsThePidInTheStaleLock(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, lockName), []byte("4242\n"), 0o600); err != nil {
 		t.Fatalf("write lock: %v", err)
 	}
+	logs := captureLog(t)
 
-	_, _, err := openDataDir(dir)
-	if err == nil {
-		t.Fatal("openDataDir took over a locked data dir")
+	_, release, err := openDataDir(dir)
+	if err != nil {
+		t.Fatalf("openDataDir refused a lock no process holds: %v", err)
 	}
-	if !strings.Contains(err.Error(), "4242") {
-		t.Errorf("error %q does not report the pid 4242 in the lock", err)
+	defer release()
+
+	if got := lockPIDOf(lockIn(t, dir)); got != strconv.Itoa(os.Getpid()) {
+		t.Errorf("after the takeover the lock names pid %q, want this process (%d)", got, os.Getpid())
+	}
+	line := logs.String()
+	if !strings.Contains(line, "took over") || !strings.Contains(line, "4242") {
+		t.Errorf("the takeover logged %q, want a line saying it took the lock over and naming "+
+			"pid 4242: without it a reader of the log cannot tell this from a clean start", line)
 	}
 }
 
-// A lock written by a process that died mid-write has no pid to report; the
-// refusal still happens and says so.
-func TestEmptyLockStillRefuses(t *testing.T) {
+// A lock a process died halfway through writing has no pid in it. It is nobody's lock all
+// the same, so it is taken over all the same; what it cannot do is tell anyone which server
+// abandoned it, so the line says "pid unknown" rather than inventing a number or staying
+// quiet about a file it removed.
+func TestEmptyAbandonedLockIsTakenOverToo(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -710,14 +724,41 @@ func TestEmptyLockStillRefuses(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, lockName), nil, 0o600); err != nil {
 		t.Fatalf("write lock: %v", err)
 	}
+	logs := captureLog(t)
 
-	_, _, err := openDataDir(dir)
-	if err == nil {
-		t.Fatal("openDataDir took over a locked data dir")
+	_, release, err := openDataDir(dir)
+	if err != nil {
+		t.Fatalf("an empty lock names no holder and holds nothing: %v", err)
 	}
-	if !strings.Contains(err.Error(), "unknown") {
-		t.Errorf("error %q does not say the pid is unknown", err)
+	defer release()
+
+	if got := lockPIDOf(lockIn(t, dir)); got != strconv.Itoa(os.Getpid()) {
+		t.Errorf("after the takeover the lock names pid %q, want this process (%d)", got, os.Getpid())
 	}
+	if line := logs.String(); !strings.Contains(line, "pid unknown") {
+		t.Errorf("the takeover logged %q, want the words the refusal uses for the same "+
+			"half-written file: pid unknown", line)
+	}
+}
+
+// A lock file whose contents are not a pid — one written by hand, a filesystem that filled
+// mid-write — is an abandoned lock too. What makes a lock someone's is the advisory lock on
+// an open descriptor, and text has none.
+func TestLockWrittenByHandIsTakenOver(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, lockName), []byte("not a pid\n"), 0o600); err != nil {
+		t.Fatalf("write lock: %v", err)
+	}
+	captureLog(t)
+
+	_, release, err := openDataDir(dir)
+	if err != nil {
+		t.Fatalf("openDataDir refused a lock nobody holds: %v", err)
+	}
+	defer release()
 }
 
 // An existing data dir that is already there opens like a new one, and the only

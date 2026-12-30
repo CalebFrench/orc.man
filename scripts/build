@@ -1,0 +1,88 @@
+#!/bin/sh
+# Build orc.man stamped with what it was built from, so the running binary can say
+# what it is.
+#
+#   scripts/build                 -> ./bin/orc.man
+#   scripts/build -o /tmp/orc.man -> there
+#
+# The two facts stamped in are the commit and the moment of linking:
+#
+#   -X main.commit=$(git describe --always --dirty)
+#   -X main.buildTime=$(date -u +...)
+#
+# which `orc.man version` prints, and which the server logs as it comes up so that
+# `docker logs` answers "which build was serving when that went wrong" without anyone
+# having to ask the image what tag it was built under.
+#
+# `-dirty` is not decoration: a build of a tree that differs from its commit says so in
+# the commit itself, and a report about a build of a tree nobody can name is a report
+# that ends with someone going to look. The alternative — stamping only the commit —
+# stamps a build that is not that commit.
+#
+# A stamp is only proven by reading it back: the linker drops a variable nobody reads
+# and `-X` reports nothing about it. So version_test.go builds with this script, runs
+# the binary, and fails if the answer is dev.
+#
+# Environment, both for builds this script cannot answer for itself:
+#
+#   ORCMAN_VERSION      stamps this instead of asking git — for a build from an export
+#                       with no history, or to pin a value across two builds. Nothing
+#                       here checks that it names a real commit: overriding is being
+#                       told, not checking.
+#   ORCMAN_BUILD_TIME   the timestamp to stamp, RFC3339 UTC. Leave it out for "now";
+#                       set it from the commit (`git log -1 --format=%cI`) when a
+#                       rebuild of the same commit has to hash the same.
+set -eu
+
+# Run from the repository root however the script was reached, the way scripts/check
+# does: `-o` may be relative and the module is here.
+cd -- "$(dirname -- "$0")/.."
+
+usage="scripts/build [-o OUT]   (default ./bin/orc.man)"
+out=./bin/orc.man
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o)
+      [ $# -ge 2 ] || { echo "scripts/build: -o needs a path ($usage)" >&2; exit 2; }
+      out=$2
+      shift 2
+      ;;
+    -h | -help | --help)
+      echo "$usage"
+      exit 0
+      ;;
+    *)
+      echo "scripts/build: unknown argument $1 ($usage)" >&2
+      exit 2
+      ;;
+  esac
+done
+
+# `--always` so a tree with no tags still reports a commit, and `|| true` because a tree
+# with no git at all — an export, an image build context, which excludes .git — has no
+# commit to report and must say so rather than fail the build on a question the tree
+# cannot answer.
+commit=${ORCMAN_VERSION:-}
+[ -n "$commit" ] || commit=$(git describe --always --dirty 2>/dev/null || true)
+build_time=${ORCMAN_BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
+
+if [ -z "$commit" ]; then
+  commit=dev
+  # Loud, on stderr, because the build still succeeds: what dev means is that this file
+  # cannot be traced to a commit, and scripts/install will refuse to install it. Someone
+  # building in a tree with no history wants to know that now, not at install time.
+  echo "scripts/build: no commit to stamp, so this binary answers commit=dev" >&2
+fi
+
+# The same flags the image builds with — static, no build machine's paths, no automatic
+# VCS stamp (the commit arrives through -X, from this script rather than from a
+# repository the linker walks), stripped — so what is built here is what ships: a test
+# compares the two lines. CGO off for the static binary scratch can hold; the gate's
+# -race run is scripts/check's business, not this script's.
+mkdir -p "$(dirname -- "$out")"
+CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+  -ldflags "-s -w -X main.commit=$commit -X main.buildTime=$build_time" -o "$out" .
+
+# stderr, so a caller capturing this script's stdout still gets nothing but what it
+# prints there — which today is nothing at all.
+echo "scripts/build: $out is commit=$commit built=$build_time" >&2

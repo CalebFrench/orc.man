@@ -77,18 +77,33 @@ func run(args []string) error {
 // product is a line it prints exactly once — a minted token, a hashed
 // password — and a test of "exactly once" has to see the printing. A bare
 // orc.man still serves, so `devenv shell run` is unchanged; a first argument
-// that is not a flag is the start of the `token` or `passwd` subcommand, and
-// any other such word is refused rather than quietly served past.
+// that is not a flag is the start of the `version`, `token` or `passwd`
+// subcommand, and any other such word is refused rather than quietly served past.
 func runWithOutput(out io.Writer, args []string) error {
-	cfg, rest, healthcheck, err := configAndArgs(args)
+	flags, err := parseFlags(args)
+	if err != nil {
+		return err
+	}
+
+	// `version` is a question about this file rather than about the deployment, so it is
+	// answered before the configuration is read. A container that will not come up — a
+	// mounted config with a key nobody recognises, a value that will not parse — is the one
+	// someone asks "which build is that" about, and a command that needs the broken config
+	// to load in order to say what it is does not answer.
+	if !flags.healthcheck && len(flags.rest) > 0 && flags.rest[0] == "version" {
+		return versionCommand(out)
+	}
+
+	cfg, err := resolveConfig(flags.configPath, flags.listen)
 	if err != nil {
 		return err
 	}
 	// The check asks a server that is already running; it opens no data dir and
 	// takes no lock, so it can run beside the server it is checking.
-	if healthcheck {
+	if flags.healthcheck {
 		return healthCheck(cfg.Server.Listen)
 	}
+	rest := flags.rest
 	if len(rest) > 0 {
 		switch rest[0] {
 		case "token":
@@ -96,10 +111,24 @@ func runWithOutput(out io.Writer, args []string) error {
 		case "passwd":
 			return passwdCommand(out, os.Stdin, rest[1:])
 		default:
-			return fmt.Errorf("unknown command %q: orc.man serves with no arguments, runs %s, or runs %s",
-				rest[0], tokenUsage, passwdUsage)
+			return fmt.Errorf("unknown command %q: orc.man serves with no arguments, runs %s, runs %s, or runs %s",
+				rest[0], tokenUsage, passwdUsage, versionUsage)
 		}
 	}
+
+	// Which build this is, logged as the serve path begins — before the reachability check,
+	// the data dir and the port, so a server that came up only to refuse says what it was on
+	// the way out. The question a person reads `docker logs` to answer is "what was serving
+	// when that went wrong" — which a tag is not an answer to, since two images can carry one
+	// tag and neither is this file.
+	//
+	// The configuration above is the one thing it cannot cover: a container mounted with a
+	// config this build does not recognise dies before the log line exists, and an exited
+	// container cannot be asked anything — `docker exec` needs one that is up. `orc.man
+	// version` is the answer for that case, the same line read off the file itself with no
+	// config in the way, reached by overriding the entrypoint: `docker run --rm --entrypoint
+	// /orc.man <image> version`.
+	log.Printf("orc.man %s", versionLine())
 
 	// What used to be a warning. A server others can reach — by its bind
 	// address or through a proxy that trusts the address it forwards — is not
@@ -114,35 +143,60 @@ func runWithOutput(out io.Writer, args []string) error {
 	return serve(ctx, cfg)
 }
 
-// configFromFlags parses the command line and resolves the configuration. The
-// flag set is its own rather than the process default, so parsing does not
-// depend on global state. The second result says the process was asked to check a
-// running server rather than to become one.
+// configFromFlags is the flag-plus-config plumbing in one call: parse, then resolve. The flag
+// set is its own rather than the process default, so parsing does not depend on global state,
+// and the second result says the process was asked to check a running server rather than to
+// become one. Whatever sat past the flags is not returned.
+//
+// Nothing in the program comes to its configuration this way. `runWithOutput` parses and
+// resolves in two steps because one command — `version` — has to be answered between them, about
+// a binary whose configuration may be the thing that is broken. What is left here is the pair
+// for a caller that does not care what sat past the flags, which today means the tests and nobody
+// else: a reader looking for how the server comes to its configuration should read
+// `runWithOutput`, not this.
 func configFromFlags(args []string) (config.Config, bool, error) {
-	cfg, _, healthcheck, err := configAndArgs(args)
-	return cfg, healthcheck, err
+	parsed, err := parseFlags(args)
+	if err != nil {
+		return config.Config{}, false, err
+	}
+	cfg, err := resolveConfig(parsed.configPath, parsed.listen)
+	if err != nil {
+		return config.Config{}, false, err
+	}
+	return cfg, parsed.healthcheck, nil
 }
 
-// configAndArgs resolves the configuration and hands back whatever arguments
-// sat past the flags: the flag set stops at the first non-flag word, which is
-// where a subcommand begins and the flags end. The bool says the -healthcheck
-// flag was given: a probe of a running server, not a server to become.
-func configAndArgs(args []string) (config.Config, []string, bool, error) {
-	flags := flag.NewFlagSet("orc.man", flag.ContinueOnError)
-	configPath := flags.String("config", "",
+// invocation is what the command line said, before any of it was resolved into a
+// configuration. Split from the resolving because one command (`version`) is about the
+// binary and wants an answer even when the configuration named on the command line, or
+// found by default, is the thing that is broken.
+type invocation struct {
+	configPath  string
+	listen      string
+	healthcheck bool
+	rest        []string
+}
+
+// parseFlags reads the flags. The flag set is its own rather than the process default,
+// so parsing does not depend on global state, and it stops at the first non-flag word:
+// that is where a subcommand begins.
+func parseFlags(args []string) (invocation, error) {
+	set := flag.NewFlagSet("orc.man", flag.ContinueOnError)
+	configPath := set.String("config", "",
 		"config file (default $"+config.EnvConfig+" or ~/.config/orc.man/config.yaml)")
-	listen := flags.String("listen", "",
+	listen := set.String("listen", "",
 		"address to listen on, overriding the config file and $"+config.EnvListen)
-	healthcheck := flags.Bool("healthcheck", false,
+	healthcheck := set.Bool("healthcheck", false,
 		"ask the running server's /health and exit 0, or exit 1 saying why")
-	if err := flags.Parse(args); err != nil {
-		return config.Config{}, nil, false, err
+	if err := set.Parse(args); err != nil {
+		return invocation{}, err
 	}
-	cfg, err := resolveConfig(*configPath, *listen)
-	if err != nil {
-		return config.Config{}, nil, false, err
-	}
-	return cfg, flags.Args(), *healthcheck, nil
+	return invocation{
+		configPath:  *configPath,
+		listen:      *listen,
+		healthcheck: *healthcheck,
+		rest:        set.Args(),
+	}, nil
 }
 
 // tokenCommand is orc.man token list, mint and revoke, run against the data

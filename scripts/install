@@ -1,0 +1,87 @@
+#!/bin/sh
+# Install orc.man — and refuse one that cannot say what it is.
+#
+#   scripts/install                      # build with scripts/build, install to /usr/local/bin
+#   scripts/install -b bin/orc.man       # install that binary
+#   scripts/install -d ~/.local/bin      # install there
+#
+# The refusal is the point of the file. A binary whose `version` says `dev` is a build
+# nobody can name: no commit, no build time, nothing to write in a report about the box
+# it is running on. Copying it into place anyway is how a host ends up serving a build
+# that can only be identified by the file's date — and a date is not a commit. So this
+# script runs the binary's own `version` and stops when the answer is dev, when the
+# answer is missing, or when the binary will not answer at all.
+#
+# Checking the binary rather than the tree it came from is deliberate: the tree may have
+# moved on, been cleaned, or be a different checkout by the time anyone installs from
+# it. The file carries its own answer, and this is a test of the file.
+set -eu
+
+cd -- "$(dirname -- "$0")/.."
+
+usage="scripts/install [-b BINARY] [-d DIR]   (builds with scripts/build when -b is left out; installs into \$PREFIX or /usr/local/bin)"
+dir=${PREFIX:-/usr/local/bin}
+bin=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -b)
+      [ $# -ge 2 ] || { echo "scripts/install: -b needs a path ($usage)" >&2; exit 2; }
+      bin=$2
+      shift 2
+      ;;
+    -d)
+      [ $# -ge 2 ] || { echo "scripts/install: -d needs a directory ($usage)" >&2; exit 2; }
+      dir=$2
+      shift 2
+      ;;
+    -h | -help | --help)
+      echo "$usage"
+      exit 0
+      ;;
+    *)
+      echo "scripts/install: unknown argument $1 ($usage)" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -z "$bin" ]; then
+  # Built here rather than assumed present: an unstamped ./bin/orc.man left over from a
+  # plain `go build` would otherwise be refused for a reason a fresh build fixes.
+  ./scripts/build
+  bin=./bin/orc.man
+fi
+
+[ -f "$bin" ] || { echo "scripts/install: no such binary: $bin" >&2; exit 1; }
+[ -x "$bin" ] || { echo "scripts/install: $bin is not executable" >&2; exit 1; }
+
+# The binary's own answer, in the binary's own words. It is asked of the file about to
+# be installed and not of the tree, so what is refused is the artifact.
+if ! stamped=$("$bin" version 2>&1); then
+  echo "scripts/install: refusing to install $bin: \`$bin version\` failed:" >&2
+  echo "$stamped" >&2
+  exit 1
+fi
+
+case "$stamped" in
+  *commit=dev* | *built=dev*)
+    echo "scripts/install: refusing to install $bin: it says \`$stamped\`." >&2
+    echo "A dev binary was linked without a stamp; build it with ./scripts/build, which stamps" >&2
+    echo "the commit and the build time, and installs nothing it cannot name." >&2
+    exit 1
+    ;;
+  *commit=*built=*) ;;
+  *)
+    echo "scripts/install: refusing to install $bin: \`$bin version\` said \`$stamped\`," >&2
+    echo "which names neither a commit nor a build time." >&2
+    exit 1
+    ;;
+esac
+
+install -d -- "$dir"
+# 0755: it is a program the person running it and whoever they serve are both going to
+# execute. Nothing else is copied beside it — the conversations, the config and the keys
+# belong to the deployment and are not this script's to touch.
+install -m 0755 -- "$bin" "$dir/orc.man"
+
+echo "scripts/install: installed $dir/orc.man ($stamped)" >&2

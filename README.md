@@ -999,14 +999,20 @@ is re-read against the store.
 ## Container
 
 ```console
-docker build -t orc-man-server:latest .
-docker run -d --name orc.man -p 127.0.0.1:8090:8090 -v orc-man-data:/data orc-man-server:latest
+docker build --build-arg ORCMAN_VERSION=$(git describe --always --dirty) \
+             --build-arg ORCMAN_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+             --build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
+             -t orc-man-server:$(git rev-parse --short HEAD) .
+docker run -d --name orc.man -p 127.0.0.1:8090:8090 -v orc-man-data:/data \
+             orc-man-server:$(git rev-parse --short HEAD)
 ```
 
 Two stages. The first is `golang:<go.mod's version>` and runs `./scripts/check` — the same file
 `devenv shell check` runs — so a tree that does not build, vet, format and test clean has no
-image; then it links the binary with `CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags "-s -w"`.
-The second is `FROM scratch` and holds five paths: `/orc.man`, the CA bundle (outbound calls may
+image; then it links the binary with `CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags "-s -w
+-X main.commit=$ORCMAN_VERSION -X main.buildTime=$ORCMAN_BUILD_TIME"`, which is where the two
+build args go: into the file, so the running server can say which build it is. The second is
+`FROM scratch` and holds five paths: `/orc.man`, the CA bundle (outbound calls may
 be https, and a certificate the image cannot verify is a failed delivery), the zone database as
 the zip the Go distribution carries — with `ZONEINFO` pointing at it, because scratch has no
 `/usr/share/zoneinfo` of its own and a reminder for `Europe/Berlin` resolves through
@@ -1060,13 +1066,59 @@ the container would be killed instead of shut down. The stop is legible in `dock
 lines are `orc.man shutting down`, printed when the signal arrives, and `orc.man stopped in …`,
 printed when the drain finishes. A `shutdown: …` between them means a request was still in flight
 when the server's own five-second budget ran out; the first line without the second means the
-container was killed mid-drain. Two things to check on a real host: that `docker stop orc.man`
+container was killed mid-drain. The first line of that same log says which build produced the
+rest of it, below. Two things to check on a real host: that `docker stop orc.man`
 returns in a couple of seconds, and that both lines are in the log.
 
+**Which build is serving** is the question `docker logs` is read to answer, and a tag is not an
+answer to it: two images can carry one tag and neither is the file on disk. So the server's first
+log line is its own stamp — `orc.man commit=0d2e1ab-dirty built=2026-12-29T04:37:11Z` — written
+before the reachability check, the data dir and the port, so a server that came up only to refuse
+— a lock it would not break, a port already taken, no password behind a reachable address — says
+what it was on the way out. What it cannot say is the case where the config never loaded, which
+is why `orc.man version` prints the same line on stdout and reads nothing at all: no config, no
+data dir, no lock, no socket. So it answers beside a running server — `docker exec orc.man
+/orc.man version` — and it answers about one that is not running, which is the case the log cannot
+ever cover: `docker exec` needs a live container, so an exited one is asked through its image,
+`docker run --rm --entrypoint /orc.man orc-man-server:<tag> version`. Reading no config is what
+makes that the right command for a container brought down by its mounted config: the file that
+stopped the server has nothing to refuse on. `commit` is what `git describe --always --dirty`
+said at link time, and the `-dirty` is part of the answer rather than noise: it is the difference
+between "built from that commit" and "built from a tree that differs from it", and a report that
+leaves it out is a guess.
+
+A build nobody stamped says `commit=dev built=dev` — `go build`, `go test`, a `docker build .`
+with no `--build-arg` — and that is the point of the default: an untraceable binary admitting it
+is untraceable. `scripts/build` stamps what `git describe` says and writes `./bin/orc.man`,
+saying so on stderr when there is no history to ask; `scripts/install` runs `version` on what it
+is about to install and refuses one that says `dev`, so the unstamped file has to be installed on
+purpose and not by habit. Tag what you deploy (`-t orc-man-server:$(git rev-parse --short HEAD)`)
+and the rollback is the previous tag: `docker rm -f orc.man && docker run … orc-man-server:<the
+previous short hash>`, no rebuild, no waiting for a toolchain.
+
+A container that is SIGKILLed mid-run — one that did not stop inside docker's ten seconds, an OOM
+kill, a host that rebooted under a mounted `/data` — leaves its `orc.man.lock` behind naming a pid
+that no longer exists. That is not a reason the next one cannot start, and it no longer is one:
+what makes a lock someone's is the advisory lock the holder still has on the file, and the new
+server takes over a file nobody holds, logging `orc.man took over data dir lock …, left behind by
+pid N` so the log records the takeover. What that pid is worth depends on where the old server
+ran: outside a container it names the one that stopped holding the directory, and inside one the
+server is PID 1, so the line says that a takeover happened — the thing worth knowing — and
+nothing about which container. The takeover **rewrites that file** — the pid in it, and its mode,
+which a rewritten file inherits from whoever left it — rather than deleting it and creating a
+fresh one: the lock is the advisory lock on an inode, and a name that moves off the inode being
+held is how two servers come to share one data dir. A lock a *running* server holds is still a
+refusal, with that server's pid in the message, and the refusal leaves the file alone down to its
+inode.
+
 Rebuilds are meant to be boring. `--build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)` clamps
-every layer timestamp to the commit's, and the binary is already byte-identical across builds —
-`-trimpath` keeps the build machine's paths out of it and `-buildvcs=false` keeps the commit stamp
-out, so an unchanged tree hashes to the same sha256 (a test builds it twice and compares).
+every layer timestamp to the commit's, and the binary is byte-identical across builds of one
+commit — `-trimpath` keeps the build machine's paths out of it, `-buildvcs=false` keeps the
+*toolchain's* reading of a repository out of it (the build context carries no `.git` anyway, which
+is why the commit has to be handed in), and the build time is a value the caller chose rather than
+the minute the build happened, so an unchanged tree hashes to the same sha256 (a test builds it
+twice and compares). Leave `ORCMAN_BUILD_TIME` out and it is `dev`, which is stable too, and
+stable for the wrong reason.
 
 Dockerfile.agent is a different image and a different job: the toolchain an agent works in and the
 merge check runs in. The two share nothing, which is why they are two files.
@@ -1077,5 +1129,8 @@ merge check runs in. The two share nothing, which is why they are two files.
     orc.man passwd        # reads a password, prints its bcrypt hash for auth.password_hash; do it
                           # as `read -rs pw | orc.man passwd`, since a typed line is echoed
     devenv shell check    # build, vet, gofmt, race tests (./scripts/check, which the image builds with too)
+    ./scripts/build       # the binary, stamped with `git describe --always --dirty` and the build time
+    ./scripts/install     # build and install it, refusing one that says commit=dev (-b for a file, -d for a dir)
+    orc.man version       # which build this is: commit and build time, opening nothing
     go test ./...         # offline: every model test runs against a fake upstream in the process
     ./check.sh            # the real-router check; needs ORCMAN_CHECK_BASE_URL, header of the script explains it

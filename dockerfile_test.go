@@ -204,9 +204,27 @@ func TestDockerfileBuildsAToolchainStageAndShipsScratch(t *testing.T) {
 	if !found {
 		t.Fatal("no RUN builds /out/orc.man")
 	}
-	for _, flag := range []string{"-trimpath", "-buildvcs=false", `-ldflags "-s -w"`} {
-		if !strings.Contains(built.args, flag) {
+	// The words of the line, read the way the shell reads it, because what the line promises
+	// is about its words and not about a substring of one: the flags that strip and stamp
+	// live together inside the -ldflags argument.
+	words := buildFlagsOfTheShippedBinary(t)
+	if strings.Contains(built.args, "$ORCMAN") {
+		for _, ref := range []string{"$ORCMAN_VERSION", "$ORCMAN_BUILD_TIME"} {
+			if !slices.ContainsFunc(words, func(w string) bool { return strings.Contains(w, ref) }) {
+				t.Errorf("the build line reads %s nowhere, so the image would ship a binary that "+
+					"cannot say which build it is", ref)
+			}
+		}
+	}
+	for _, flag := range []string{"-trimpath", "-buildvcs=false"} {
+		if !slices.Contains(words, flag) {
 			t.Errorf("the build of the shipped binary is missing %s: %s", flag, built.args)
+		}
+	}
+	for _, flag := range []string{"-s", "-w"} {
+		if !strings.Contains(ldflagsOfTheShippedBinary(t), flag) {
+			t.Errorf("the build of the shipped binary is not told to strip %s, so scratch carries "+
+				"a symbol table it will never look at", flag)
 		}
 	}
 
@@ -718,29 +736,87 @@ func TestImageIsReproducible(t *testing.T) {
 	})
 }
 
-// buildShippedBinary runs the Dockerfile's own `go build` line, into a temp dir and with the
-// builder's CGO_ENABLED=0 and GOTOOLCHAIN=local, and reports the path and the size of the
+// buildShippedBinary runs the Dockerfile's own `go build` line as the stage runs it, with
+// the build args left at their declared defaults, and reports the path and the size of the
 // binary it produced. This is the file the image ships, byte for byte, so its size and its
 // hash are the tree's to promise.
 func buildShippedBinary(t *testing.T) (path string, size int64) {
 	t.Helper()
-	args := append([]string{"build"}, buildFlagsOfTheShippedBinary(t)...)
-	out := filepath.Join(t.TempDir(), "orc.man")
-	for i, a := range args {
-		if a == "-o" {
-			args[i+1] = out
-		}
-	}
-	cmd := exec.Command("go", args...)
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOTOOLCHAIN=local")
-	if msg, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("go %v: %v\n%s", args, err, msg)
-	}
-	info, err := os.Stat(out)
+	path = runShippedBinaryBuildLine(t, nil)
+	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatalf("the build left no binary: %v", err)
 	}
-	return out, info.Size()
+	return path, info.Size()
+}
+
+// runShippedBinaryBuildLine runs the Dockerfile's build line the way docker runs a
+// shell-form RUN — through /bin/sh, with the build args in the environment the way the
+// stage's ARG declarations put them — and reports the binary it left.
+//
+// The shell matters more than it looks. The line reads `$ORCMAN_VERSION`; run it as an argv
+// array and the linker is handed the six characters `$ORCMAN` and stamps a binary with
+// those, which a test would then read back as a commit. So the line is run as the shell
+// command it is, and the values are environment variables, as they are inside the build.
+//
+// stamps overrides the ARG defaults; nil means run the line exactly as `docker build` with
+// no --build-arg would.
+func runShippedBinaryBuildLine(t *testing.T, stamps map[string]string) string {
+	t.Helper()
+	ins := dockerfile(t)
+	out := filepath.Join(t.TempDir(), "orc.man")
+	line := strings.ReplaceAll(shippedBinaryBuildLine(t), "/out/orc.man", out)
+
+	cmd := exec.Command("/bin/sh", "-c", line)
+	cmd.Env = append(os.Environ(),
+		// The stage's own ENV lines, so this is the builder's environment and not this
+		// test process's: a libc-linked binary is unrunnable in scratch, and a toolchain
+		// fetched here is not the one the image pins.
+		"CGO_ENABLED=0", "GOTOOLCHAIN=local",
+		"ORCMAN_VERSION="+stampOf(stamps, "ORCMAN_VERSION", argDefault(t, ins, "ORCMAN_VERSION")),
+		"ORCMAN_BUILD_TIME="+stampOf(stamps, "ORCMAN_BUILD_TIME", argDefault(t, ins, "ORCMAN_BUILD_TIME")))
+	if msg, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sh -c %s: %v\n%s", line, err, msg)
+	}
+	return out
+}
+
+// stampOf is one build arg: the override a caller passed, or the Dockerfile's own default.
+func stampOf(stamps map[string]string, name, def string) string {
+	if v, ok := stamps[name]; ok {
+		return v
+	}
+	return def
+}
+
+// shippedBinaryBuildLine is the Dockerfile's line that builds the shipped binary, as
+// written: the shell command docker hands to /bin/sh -c.
+func shippedBinaryBuildLine(t *testing.T) string {
+	t.Helper()
+	for _, r := range withCmd(dockerfile(t), "RUN") {
+		if strings.Contains(r.args, "-o /out/orc.man") {
+			return r.args
+		}
+	}
+	t.Fatal("the Dockerfile builds no /out/orc.man")
+	return ""
+}
+
+// ldflagsOfTheShippedBinary is the -ldflags argument of the build line, which is where the
+// stripping and the stamping both live.
+func ldflagsOfTheShippedBinary(t *testing.T) string {
+	t.Helper()
+	words := buildFlagsOfTheShippedBinary(t)
+	for i, w := range words {
+		if w == "-ldflags" {
+			if i+1 >= len(words) {
+				t.Fatalf("-ldflags has no argument: %v", words)
+			}
+			return words[i+1]
+		}
+	}
+	t.Fatal("the build of the shipped binary passes no -ldflags")
+	return ""
 }
 
 // The two numbers README states about the image's size, as the document writes them.
@@ -964,4 +1040,52 @@ func TestReadMeDocumentsTheImage(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestImageBuildLineCarriesTheStamp runs the Dockerfile's own build line twice — once with
+// the args a release build passes, once with nothing at all — and reads the answer back out
+// of each binary.
+//
+// This is the one place the image's identity can be checked, because everywhere else it is
+// only written down. A -X naming a variable nobody reads links. An ARG the line forgot to
+// reference expands to nothing. A ldflags string that lost its quotes splits into arguments
+// the go command refuses, or worse, accepts. The linked file is what knows.
+//
+// Both answers are wanted. With args, the binary says what it was told. With none it says
+// dev — which is what `docker build .` in a tree nobody named has to say, and the reason the
+// ARG defaults are the dev stamp rather than something that reads better in a log.
+func TestImageBuildLineCarriesTheStamp(t *testing.T) {
+	if testing.Short() {
+		t.Skip("building the shipped binary twice, and -short means something fast")
+	}
+	ins := dockerfile(t)
+	for _, name := range []string{"ORCMAN_VERSION", "ORCMAN_BUILD_TIME"} {
+		if got := argDefault(t, ins, name); got != devStamp {
+			t.Errorf("ARG %s defaults to %q, want %q: an image built with no --build-arg is a tree "+
+				"nobody named and must not read like one somebody did", name, got, devStamp)
+		}
+	}
+
+	const (
+		stamp = "v1.4-22-g0d2e1ab-dirty"
+		when  = "2026-12-29T04:37:11Z"
+	)
+
+	t.Run("a build told what it is says that", func(t *testing.T) {
+		bin := runShippedBinaryBuildLine(t, map[string]string{
+			"ORCMAN_VERSION":    stamp,
+			"ORCMAN_BUILD_TIME": when,
+		})
+		if got, want := runOrcMan(t, bin, "version"), "commit="+stamp+" built="+when; got != want {
+			t.Errorf("the image's binary says %q, want the stamp it was built with (%q)", got, want)
+		}
+	})
+
+	t.Run("a build nobody told says dev", func(t *testing.T) {
+		bin := runShippedBinaryBuildLine(t, nil)
+		if got, want := runOrcMan(t, bin, "version"), "commit="+devStamp+" built="+devStamp; got != want {
+			t.Errorf("the image's binary says %q, want %q: the defaults are the honest answer, not "+
+				"the flattering one", got, want)
+		}
+	})
 }

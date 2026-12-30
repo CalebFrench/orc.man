@@ -1,7 +1,19 @@
 # The image that runs orc.man: one static binary, and a directory for conversations.
 #
-#   docker build -t orc-man-server:latest .
-#   docker run -d --name orc.man -p 127.0.0.1:8090:8090 -v orc-man-data:/data orc-man-server:latest
+#   docker build --build-arg ORCMAN_VERSION=$(git describe --always --dirty) \
+#                --build-arg ORCMAN_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+#                -t orc-man-server:$(git rev-parse --short HEAD) .
+#   docker run -d --name orc.man -p 127.0.0.1:8090:8090 -v orc-man-data:/data \
+#                orc-man-server:$(git rev-parse --short HEAD)
+#
+# The tag is the commit and the commit is in the binary, so `docker logs` of the running
+# container and `docker images` agree about which build is which. An existing deployment
+# mounts its own config and data dir in place of the named volume above:
+# `-v /srv/orc.man/config.yaml:/etc/orc.man/config.yaml:ro -v /srv/orc.man/data:/data`.
+#
+# The two build args are the binary's own identity: `orc.man version` prints them and the
+# server logs them as it comes up. Leave them out and it says `dev`, which is true but
+# useless - see the paragraph on them below ARG SOURCE_DATE_EPOCH.
 #
 # It is Dockerfile, and Dockerfile.agent is the other image - the one an agent works in and
 # the merge check runs in, with a Go toolchain and pi inside. This one ships neither: the
@@ -20,15 +32,32 @@
 # quietly downloading some other Go instead.
 ARG GO_VERSION=1.27.3
 
+# Which build this is, stamped into the binary by the build stage below. The image build
+# context carries no .git - see .dockerignore, and a build that read a repository would
+# read whoever's repository it was - so the commit has to be handed in from outside:
+#
+#   docker build \
+#     --build-arg ORCMAN_VERSION=$(git describe --always --dirty) \
+#     --build-arg ORCMAN_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+#     --build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
+#     -t orc-man-server:$(git rev-parse --short HEAD) .
+#
+# `scripts/build` stamps the same two values into a binary built outside docker, and
+# `scripts/install` refuses one that says dev; the defaults here are dev rather than a
+# guess, because `docker build .` in a tree nobody named has no better answer, and
+# `docker logs` on a container built without the args says so on its first line.
+#
+# Both are for the link step, and both are reproducible: pass the commit's own time
+# (`git log -1 --format=%cI`) instead of "now" and two builds of one commit link the same
+# bytes. See TestImageBuildLineCarriesTheStamp, which runs the build stage's line with
+# the args set and reads the answer back out of the binary it produced.
+#
 # BuildKit clamps the timestamps of the files it writes into layers, so a rebuild of an
 # unchanged tree produces the same layers instead of layers that differ only by the minute
 # they were built. The value has to reach BuildKit as a build arg; this declaration is what
-# lets it through without an "unused build arg" warning. The commit decides the value:
-#
-#   docker build --build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) -t orc-man-server:latest .
-#
-# The epoch is reproducible too, and it is the default; it just does not say which commit the
-# image came from. `docker image inspect --format '{{.Created}}'` on two rebuilds is the check.
+# lets it through without an "unused build arg" warning. The commit decides the value, as
+# in the command above. `docker image inspect --format '{{.Created}}'` on two rebuilds is
+# the check.
 ARG SOURCE_DATE_EPOCH=0
 
 # ---- build -------------------------------------------------------------
@@ -40,6 +69,12 @@ FROM golang:${GO_VERSION} AS build
 # Local, so a go.mod that names a newer Go than this image stops the build with a message
 # about the toolchain rather than fetching one over the network.
 ENV GOTOOLCHAIN=local
+
+# Declared here rather than above the first FROM: an ARG before it is visible to FROM
+# lines only, and these two belong to the link step in this stage. Their defaults are the
+# dev stamp, which is what `orc.man version` says about a binary nobody stamped.
+ARG ORCMAN_VERSION=dev
+ARG ORCMAN_BUILD_TIME=dev
 
 WORKDIR /src
 
@@ -55,15 +90,23 @@ COPY . .
 RUN ./scripts/check
 
 # Static: no libc to carry into the final stage, and no cgo for the linker to reach for.
-# -trimpath keeps this machine's paths out of the binary, -buildvcs=false keeps the commit
-# stamp out of it, and -s -w drops the symbol table and DWARF. Two builds of an unchanged
-# tree with these flags come out byte-identical - a test builds it twice and compares.
+# -trimpath keeps this machine's paths out of the binary, -buildvcs=false keeps the
+# toolchain's own automatic VCS stamp out of it, -s -w drops the symbol table and DWARF,
+# and the two -X flags put this build's identity where the running server can read it:
+# `main.commit` and `main.buildTime` are the variables `orc.man version` prints and the
+# server logs as it comes up. The commit arrives from the build arg above because the
+# context has no .git to ask.
+#
+# Two builds of an unchanged tree with the same stamp come out byte-identical - a test
+# builds it twice and compares. The stamp is the one part of a build that is not a function
+# of the tree, so it is the one part worth pinning: ORCMAN_BUILD_TIME from the commit
+# (`git log -1 --format=%cI`) rather than the minute the build happened to run.
 #
 # This is set here, after the gate, on purpose: `go test -race` needs cgo, so turning it off
 # before the check would turn the gate's race detector off with it. The builder image carries
 # gcc, which is what the race runtime links against.
 ENV CGO_ENABLED=0
-RUN go build -trimpath -buildvcs=false -ldflags "-s -w" -o /out/orc.man .
+RUN go build -trimpath -buildvcs=false -ldflags "-s -w -X main.commit=$ORCMAN_VERSION -X main.buildTime=$ORCMAN_BUILD_TIME" -o /out/orc.man .
 
 # /data, owned by the uid the container runs as and open to nobody else. It is made here
 # rather than at run time because scratch has no shell to make it in, and because a volume
