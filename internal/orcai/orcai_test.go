@@ -35,6 +35,10 @@ type stubEndpoint struct {
 	sse      bool // answer every POST as one event-stream event
 	slow     time.Duration
 
+	// listFails, when set, is the error tools/list answers with: a test for the state where
+	// the endpoint is up but its command list cannot be read.
+	listFails string
+
 	// session is the Mcp-Session-Id this stub minted at initialize, and what it
 	// demands on every request afterwards. orc.ai is a stateful endpoint and answers
 	// a method call that names no session with "invalid during session
@@ -62,10 +66,14 @@ func newStub(t *testing.T) *stubEndpoint {
 	st.calls["projects"] = func(string, map[string]any) (any, string) {
 		return map[string]any{"structuredContent": map[string]any{"projects": []string{"orc.man", "other.proj"}}}, ""
 	}
+	// Two shapes on purpose. orc.man answers the way the live endpoint does - one name per
+	// line of text, nothing else - because a client tested only against structured content
+	// has never met the answer it will get; other.proj keeps the structured shape so the
+	// reader that accepts both is not proven on one and trusted for the other.
 	st.calls["agents"] = func(_ string, args map[string]any) (any, string) {
 		switch args["project"] {
 		case "orc.man":
-			return map[string]any{"structuredContent": map[string]any{"agents": []string{"coder", "reviewer"}}}, ""
+			return map[string]any{"content": []map[string]any{{"type": "text", "text": "coder\nreviewer\n"}}}, ""
 		case "other.proj":
 			return map[string]any{"structuredContent": map[string]any{"agents": []string{"packager"}}}, ""
 		}
@@ -181,7 +189,14 @@ func (st *stubEndpoint) serve(w http.ResponseWriter, r *http.Request) {
 			"serverInfo":      map[string]any{"name": "stub-operator"},
 		}
 	case "tools/list":
-		result = map[string]any{"tools": defaultTools()}
+		st.mu.Lock()
+		boom := st.listFails
+		st.mu.Unlock()
+		if boom != "" {
+			rpcErr = boom
+		} else {
+			result = map[string]any{"tools": defaultTools()}
+		}
 	case "tools/call":
 		if fn, ok := st.calls[sr.call]; ok {
 			var errStr string
@@ -318,6 +333,14 @@ func mustJSON(t *testing.T, v any) string {
 	return string(b)
 }
 
+// failLists makes tools/list answer an error, which is how a test arranges "the endpoint is up
+// and the command list cannot be read" without tearing the server down.
+func (st *stubEndpoint) failLists(msg string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.listFails = msg
+}
+
 // expire stops recognising the session it issued, which is what a server does when
 // it stops tracking one: the id in the client's header becomes a stranger's id.
 func (st *stubEndpoint) expire() {
@@ -388,8 +411,10 @@ func connectStubAt(t *testing.T, url string, st *stubEndpoint, tweak func(*Confi
 	return c
 }
 
-// The handshake: initialize, the initialized notification, the tool list,
-// and the catalog reads — projects once, agents once per project. Every
+// The handshake: initialize, the initialized notification, the tool list, and
+// nothing else. Connect does not read the projects or the agents of every
+// project on the machine to be ready: the agent list is read for the project a
+// call names, and project names are orc.ai's to refuse. Every
 // request carries the bearer token, and the tool declarations come out
 // named and ordered the way the endpoint named them.
 func TestConnectHandshakeAndCatalog(t *testing.T) {
@@ -413,10 +438,6 @@ func TestConnectHandshakeAndCatalog(t *testing.T) {
 	if !c.IsTicketTool("complete") || c.IsTicketTool("set_timer") {
 		t.Error("IsTicketTool does not follow the endpoint's list")
 	}
-	if pj := c.ProjectNames(); len(pj) != 2 || pj[0] != "orc.man" {
-		t.Errorf("ProjectNames() = %v", pj)
-	}
-
 	reqs := st.seen()
 	if len(reqs) == 0 || reqs[0].method != "initialize" {
 		t.Fatalf("first request = %+v, want initialize", reqs)
@@ -424,7 +445,7 @@ func TestConnectHandshakeAndCatalog(t *testing.T) {
 	if len(reqs) < 2 || reqs[1].method != "notifications/initialized" {
 		t.Fatalf("second request = %+v, want the initialized notification", reqs)
 	}
-	wants := []string{"tools/list", "tools/call:projects", "tools/call:agents", "tools/call:agents"}
+	wants := []string{"tools/list"}
 	var gotSeq []string
 	for _, r := range reqs[2:] {
 		if r.method == "tools/call" {
@@ -443,9 +464,12 @@ func TestConnectHandshakeAndCatalog(t *testing.T) {
 	}
 }
 
-// An endpoint that lists neither catalog command cannot be guarded, so it is
-// not driven at all: Connect refuses it, naming what is missing.
-func TestConnectRefusesEndpointWithoutCatalogCommands(t *testing.T) {
+// An endpoint with no `agents` command cannot have its agent names checked, which is the one
+// guardrail no server-side refusal substitutes for - a ticket sent to an agent nobody runs sits in
+// active/ with nothing wrong printed about it. So Connect refuses to drive such an endpoint at all
+// rather than offer tools whose arguments it cannot check. It says which command is missing, and
+// does not pretend the projects are the problem: they were never this client's list to hold.
+func TestConnectRefusesAnEndpointWithNoAgentsCommand(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req map[string]any
 		json.NewDecoder(r.Body).Decode(&req)
@@ -462,8 +486,31 @@ func TestConnectRefusesEndpointWithoutCatalogCommands(t *testing.T) {
 	defer srv.Close()
 
 	_, err := Connect(context.Background(), Config{BaseURL: srv.URL, TokenFile: tokenFile(t), Warn: func(string, ...any) {}})
-	if err == nil || !strings.Contains(err.Error(), "projects and agents") {
-		t.Fatalf("Connect error = %v, want a refusal naming the missing projects and agents commands", err)
+	if err == nil || !strings.Contains(err.Error(), "agents") {
+		t.Fatalf("Connect error = %v, want a refusal naming the missing agents command", err)
+	}
+	if strings.Contains(err.Error(), "projects") {
+		t.Errorf("Connect complained about projects, which this client does not list: %v", err)
+	}
+
+	// An endpoint that offers agents and nothing else is drivable: it answers the
+	// handshake, lists one read and one agents command, and gets a client.
+	agents := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req["method"] {
+		case "initialize":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{"protocolVersion":"%s"}}`, req["id"], protocolVersion)
+		case "tools/list":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{"tools":[{"name":"agents"},{"name":"status"}]}}`, req["id"])
+		default:
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{}}`, req["id"])
+		}
+	}))
+	defer agents.Close()
+	if _, err := Connect(context.Background(), Config{BaseURL: agents.URL, TokenFile: tokenFile(t), Warn: func(string, ...any) {}}); err != nil {
+		t.Errorf("Connect refused an endpoint that offers agents and no project list: %v", err)
 	}
 }
 
@@ -602,36 +649,49 @@ func TestCompleteLeadsWithTheVerdict(t *testing.T) {
 	}
 }
 
-// A project the caller does not operate is refused from the local catalog,
-// naming the projects that ARE on record — with no request sent, which the
-// stub's counter proves.
-func TestUnknownProjectRefusedLocally(t *testing.T) {
+// A project nobody operates is orc.ai's to refuse, and this client's job is to hand its answer on
+// as it came: the endpoint names the projects that do exist, and the call was made once.
+//
+// It used to be refused here, from a local copy of the list. That copy is gone: it could agree
+// with the server or lag behind it, and lagging meant a project added minutes earlier was refused
+// by a stale cache while the process holding the true answer was one request away.
+func TestUnknownProjectIsRefusedByOrcAiAndTheRefusalSurvives(t *testing.T) {
 	st := newStub(t)
-	st.calls["task_remove"] = func(string, map[string]any) (any, string) {
+	st.calls["task_remove"] = func(_ string, args map[string]any) (any, string) {
+		// The live sentence, copied off fwd1's :8766 rather than invented, so this test drifts
+		// when the endpoint's prose drifts instead of agreeing with a guess about it.
+		if p, _ := args["project"].(string); p != "orc.man" && p != "other.proj" {
+			return nil, `"` + p + `" is not a project this machine serves. server.projects was checked and holds 2:
+  orc.man  /srv/orc.man
+  other.proj  /srv/other.proj
+Name one of those - the name, or the whole path.`
+		}
 		return map[string]any{"content": []map[string]any{{"type": "text", "text": "gone"}}}, ""
 	}
 	c := connectStub(t, st, nil)
-	before := st.callsMade("")
 
 	out := c.Call(context.Background(), "task_remove", `{"id":"91bd0","project":"someone.elses.repo"}`)
-	if !strings.Contains(out, "someone.elses.repo") ||
-		!strings.Contains(out, "orc.man") || !strings.Contains(out, "other.proj") {
-		t.Errorf("refusal %q must name the attempted project and the real choices", out)
+	if !strings.Contains(out, "someone.elses.repo") {
+		t.Errorf("refusal %q must name the project that was tried", out)
 	}
-	if !strings.Contains(out, "Nothing was sent to orc.ai") {
-		t.Errorf("refusal %q must say nothing left the process", out)
+	if !strings.Contains(out, "is not a project this machine serves") || !strings.Contains(out, "other.proj") {
+		t.Errorf("refusal %q must carry orc.ai's own sentence and the list inside it", out)
 	}
-	if got := st.callsMade(""); got != before {
-		t.Errorf("refused project still sent %d tools/call requests, want none", got-before)
+	if got := st.callsMade("task_remove"); got != 1 {
+		t.Errorf("task_remove was sent %d times, want exactly 1: a refusal is an answer, not a reason to resend", got)
 	}
 }
 
-// The agent guardrail, same proof: an agent the named project does not run
-// is refused with that project's agents listed, and no call goes out.
+// The agent guardrail is the one that survives locally, because a wrong agent is not a refusal
+// anywhere: `task send` to an agent a project never configured leaves a ticket in active/ with
+// nothing wrong printed about it. So the name is checked against that project's own list before
+// the write is sent, and the command the person was trying to run never goes out.
+//
+// The read of `agents` that makes the check possible does go out - it is a read, and it happens
+// before the write, so nothing about the no-retry rule is bent by it.
 func TestUnknownAgentRefusedLocally(t *testing.T) {
 	st := newStub(t)
 	c := connectStub(t, st, nil)
-	before := st.callsMade("")
 
 	out := c.Call(context.Background(), "task_assign", `{"id":"a11ce","project":"orc.man","agent":"ghost"}`)
 	if !strings.Contains(out, `"ghost"`) ||
@@ -641,8 +701,11 @@ func TestUnknownAgentRefusedLocally(t *testing.T) {
 	if !strings.Contains(out, "orc.man") {
 		t.Errorf("refusal %q must name the project the agent list belongs to", out)
 	}
-	if got := st.callsMade(""); got != before {
-		t.Errorf("refused agent still sent %d tools/call requests, want none", got-before)
+	if got := st.callsMade("task_assign"); got != 0 {
+		t.Errorf("refused agent still sent task_assign %d times, want it never sent", got)
+	}
+	if got := st.callsMade(AgentsCommand); got == 0 {
+		t.Error("the agent check was made without reading the endpoint's own list, which is a guess")
 	}
 }
 
@@ -778,34 +841,34 @@ func TestConnectDown(t *testing.T) {
 	}
 }
 
-// The catalog is refreshed when it has aged: a project added at the endpoint
-// becomes acceptable, and one removed stops being; a refresh that fails
-// keeps the old names standing and says so once, rather than refusing every
-// real project on a network blip.
-func TestCatalogRefresh(t *testing.T) {
+// The agent list ages with the tool set: an agent the project gained becomes usable once the
+// window has passed, and a refresh that fails keeps the tool set read at the last success
+// standing, says so once, and goes on checking agents - rather than refusing real names because
+// one round trip was unlucky.
+func TestAgentListAgesWithTheToolSet(t *testing.T) {
 	st := newStub(t)
-	var extra []string
 	var mu sync.Mutex
-	st.calls["projects"] = func(string, map[string]any) (any, string) {
-		mu.Lock()
-		defer mu.Unlock()
-		return map[string]any{"structuredContent": map[string]any{"projects": append([]string{"orc.man", "other.proj"}, extra...)}}, ""
-	}
-	agentFor := func(p string) []string {
-		if p == "new.proj" {
-			return []string{"mover"}
-		}
-		return []string{"coder"}
-	}
+	added := false
 	st.calls["agents"] = func(_ string, args map[string]any) (any, string) {
 		p, _ := args["project"].(string)
-		return map[string]any{"structuredContent": map[string]any{"agents": agentFor(p)}}, ""
+		mu.Lock()
+		later := added
+		mu.Unlock()
+		names := "coder"
+		if later {
+			names = "coder\nmover"
+		}
+		switch p {
+		case "orc.man", "other.proj":
+			return map[string]any{"content": []map[string]any{{"type": "text", "text": names + "\n"}}}, ""
+		}
+		return nil, "unknown project"
 	}
-	st.calls["task_remove"] = func(string, map[string]any) (any, string) {
-		return map[string]any{"content": []map[string]any{{"type": "text", "text": "gone"}}}, ""
+	st.calls["task_assign"] = func(string, map[string]any) (any, string) {
+		return map[string]any{"content": []map[string]any{{"type": "text", "text": "sent to mover"}}}, ""
 	}
-	// Refuse new.proj while the catalog is young. The clock and the warn sink
-	// are wired through the Config so the age the client reads is the test's.
+	// The clock and the warn sink are wired through the Config, so the age the client reads is
+	// the test's and a window costs no real minutes.
 	var warns []string
 	stubClock := &fakeNow{t: time.Now()}
 	c := connectStub(t, st, func(cfg *Config) {
@@ -813,33 +876,47 @@ func TestCatalogRefresh(t *testing.T) {
 		cfg.Now = stubClock.Now
 		cfg.Warn = func(f string, v ...any) { warns = append(warns, fmt.Sprintf(f, v...)) }
 	})
-	if out := c.Call(context.Background(), "task_remove", `{"id":"x","project":"new.proj"}`); !strings.Contains(out, "not one of your orc.ai projects") {
-		t.Fatalf("new.proj must be refused before the refresh: %q", out)
+
+	const toMover = `{"id":"x","project":"orc.man","agent":"mover"}`
+	if out := c.Call(context.Background(), "task_assign", toMover); !strings.Contains(out, "not one of the agents project") {
+		t.Fatalf("mover must be refused while the list says coder only: %q", out)
+	}
+	readFirst := st.callsMade(AgentsCommand)
+	if readFirst != 1 {
+		t.Errorf("agents was read %d times for one project in one window, want once: the list is cached", readFirst)
+	}
+	// A second call in the same window is checked against the cached list, unread again.
+	c.Call(context.Background(), "task_assign", toMover)
+	if got := st.callsMade(AgentsCommand); got != readFirst {
+		t.Errorf("agents was read %d times, want the cached list used inside the window", got)
 	}
 
 	mu.Lock()
-	extra = append(extra, "new.proj")
+	added = true
 	mu.Unlock()
 
 	stubClock.advance(2 * time.Minute)
 	c.RefreshIfStale(context.Background())
-	if out := c.Call(context.Background(), "task_remove", `{"id":"x","project":"new.proj"}`); strings.Contains(out, "not one of your orc.ai projects") {
-		t.Errorf("after the refresh new.proj must be accepted, got %q", out)
+	if out := c.Call(context.Background(), "task_assign", toMover); !strings.Contains(out, "sent to mover") {
+		t.Errorf("after the window the agent the project gained must be usable, got %q", out)
+	}
+	if got := st.callsMade(AgentsCommand); got != readFirst+1 {
+		t.Errorf("agents was read %d times after a refresh, want the cache aged out and re-read once", got)
 	}
 	if len(warns) != 0 {
 		t.Errorf("a good refresh said: %v", warns)
 	}
 
-	// Now make the endpoint ill and age the catalog again: the refresh fails,
-	// the names read at the last success stand, and the failure is said once.
-	st.calls["projects"] = func(string, map[string]any) (any, string) { return nil, "operator is busy" }
+	// A refresh that fails keeps the tool set standing and is said once. The agent guardrail
+	// does not go with it: the check is against the endpoint, which is still answering.
+	st.failLists("operator is busy")
 	stubClock.advance(2 * time.Minute)
 	c.RefreshIfStale(context.Background())
 	if len(warns) != 1 || !strings.Contains(warns[0], "the names read at the last success stand") {
-		t.Errorf("failed refresh warns = %v, want one line saying the old catalog stands", warns)
+		t.Errorf("failed refresh warns = %v, want one line saying the last good read stands", warns)
 	}
-	if out := c.Call(context.Background(), "task_remove", `{"id":"x","project":"new.proj"}`); strings.Contains(out, "not one of your orc.ai projects") {
-		t.Errorf("the stale-but-true catalog must keep new.proj acceptable: %q", out)
+	if out := c.Call(context.Background(), "task_assign", toMover); strings.Contains(out, "offers no command of that name") {
+		t.Errorf("a failed refresh emptied the tool set, which the warning promises it will not: %q", out)
 	}
 }
 

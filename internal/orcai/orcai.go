@@ -77,13 +77,22 @@ const (
 	// echo of it goes into the MCP-Protocol-Version header of every later call.
 	protocolVersion = "2025-06-18"
 
-	// ProjectsCommand lists the projects the caller operates. Its structured
-	// result is {"projects": [...]} (or one name per line of text).
-	ProjectsCommand = "projects"
-
 	// AgentsCommand lists the agents one project runs, given {"project": name}.
-	// Its structured result is {"agents": [...]} (or one name per line).
+	// Its structured result is {"agents": [...]}; orc.ai answers one name per line
+	// of text, and readNames takes either.
 	AgentsCommand = "agents"
+
+	// There is no ProjectsCommand, and that is a decision rather than an omission.
+	// The endpoint refuses a project it does not serve by naming the ones it does -
+	// the same sentence a conversation needs to hear - so a local copy of that list
+	// could only ever agree with the server or lag behind it, and lagging is the
+	// failure worth avoiding: a project added five minutes ago refused by a cache
+	// while the process that owns the answer was right there, reachable, correct.
+	//
+	// The agent list is kept because no refusal substitutes for it. `task_send` to
+	// an agent a project never configured is a ticket nobody claims, sitting in
+	// active/ with nothing wrong printed about it, which is a different shape of
+	// failure from "gamma is not a project this machine serves".
 
 	// clientName identifies this caller in the initialize handshake.
 	clientName = "orc.man"
@@ -217,13 +226,13 @@ type Client struct {
 	warn    func(format string, v ...any)
 
 	mu         sync.Mutex
-	tools      []model.Tool        // declarations, sorted by name — a stable prefix
-	known      map[string]bool     // the same names, for IsTicketTool
-	projects   []string            // the catalog: every project the caller operates
-	agents     map[string][]string // project → the agents it runs
-	fetched    time.Time           // when the catalog and tool set were last read
-	refreshing bool                // one refresh walk at a time; the second returns
-	id         int                 // JSON-RPC request id counter
+	tools      []model.Tool         // declarations, sorted by name — a stable prefix
+	known      map[string]bool      // the same names, for IsTicketTool
+	agents     map[string][]string  // project → the agents it runs, read when first named
+	agentRead  map[string]time.Time // when each list above was read, for its age
+	fetched    time.Time            // when the tool set was last read
+	refreshing bool                 // one refresh walk at a time; the second returns
+	id         int                  // JSON-RPC request id counter
 
 	// sessionID is the Mcp-Session-Id the endpoint handed back at initialize, and
 	// the thing every request after it has to name. A server that is stateful — the
@@ -237,8 +246,7 @@ type Client struct {
 	hsMu sync.Mutex
 }
 
-// Connect dials the endpoint, shakes hands, lists the commands and reads the
-// project and agent catalog. Every failure it returns says what went wrong on
+// Connect dials the endpoint, shakes hands and lists the commands. Every failure it returns says what went wrong on
 // the way to orc.ai — none of them is a reason not to serve chat, and the
 // caller's job is the one startup line that says which tools are missing and
 // why.
@@ -248,16 +256,17 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, err
 	}
 	c := &Client{
-		baseURL: strings.TrimSpace(cfg.BaseURL),
-		token:   token,
-		proto:   protocolVersion,
-		http:    cfg.HTTP,
-		timeout: cfg.Timeout,
-		refresh: cfg.RefreshAfter,
-		now:     cfg.Now,
-		warn:    cfg.Warn,
-		known:   map[string]bool{},
-		agents:  map[string][]string{},
+		baseURL:   strings.TrimSpace(cfg.BaseURL),
+		token:     token,
+		proto:     protocolVersion,
+		http:      cfg.HTTP,
+		timeout:   cfg.Timeout,
+		refresh:   cfg.RefreshAfter,
+		now:       cfg.Now,
+		warn:      cfg.Warn,
+		known:     map[string]bool{},
+		agents:    map[string][]string{},
+		agentRead: map[string]time.Time{},
 	}
 	if c.http == nil {
 		c.http = &http.Client{}
@@ -278,12 +287,12 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 	if err := c.initialize(ctx); err != nil {
 		return nil, err
 	}
-	tools, projects, agents, err := c.fetchAll(ctx)
+	tools, err := c.fetchAll(ctx)
 	if err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
-	c.tools, c.projects, c.agents = tools, projects, agents
+	c.tools = tools
 	c.known = make(map[string]bool, len(tools))
 	for _, t := range tools {
 		c.known[t.Function.Name] = true
@@ -363,16 +372,21 @@ func (c *Client) dropSession() {
 	c.sessionID = ""
 }
 
-// fetchAll reads the tool set and the catalog: tools/list (following cursors),
-// then the `projects` command, then `agents` for each project it listed. The
-// two catalog commands are required to be on the list — without them every
-// project name in a call is unverifiable and the guardrail this package exists
-// for is not there — so an endpoint missing either fails here the way one that
-// will not answer fails.
-func (c *Client) fetchAll(ctx context.Context) ([]model.Tool, []string, map[string][]string, error) {
+// fetchAll reads the tool set: tools/list, following cursors to the end.
+//
+// `agents` has to be on the list for this client to drive the endpoint at all. Without it an
+// agent name cannot be checked before it is sent, and the failure that guardrail exists for - a
+// ticket handed to an agent the project never configured, sitting in active/ with nothing wrong
+// printed about it - is exactly what would then happen. So an endpoint without that command fails
+// here the way one that will not answer fails.
+//
+// Project names are not read at all, and Connect no longer fails for their absence: the endpoint
+// refuses an unlisted project with the list, which is the answer a conversation wants in the
+// first place. See the note on AgentsCommand.
+func (c *Client) fetchAll(ctx context.Context) ([]model.Tool, error) {
 	tools, err := c.listTools(ctx)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	decls := make([]model.Tool, 0, len(tools))
 	have := map[string]bool{}
@@ -391,33 +405,53 @@ func (c *Client) fetchAll(ctx context.Context) ([]model.Tool, []string, map[stri
 		return strings.Compare(a.Function.Name, b.Function.Name)
 	})
 
-	if !have[ProjectsCommand] || !have[AgentsCommand] {
-		var missing []string
-		if !have[ProjectsCommand] {
-			missing = append(missing, ProjectsCommand)
-		}
-		if !have[AgentsCommand] {
-			missing = append(missing, AgentsCommand)
-		}
-		return nil, nil, nil, fmt.Errorf(
-			"the operator endpoint offers no %s command, so project and agent names cannot be checked "+
-				"before they reach orc.ai; it is not driven from a conversation without it",
-			strings.Join(missing, " and "))
+	if !have[AgentsCommand] {
+		return nil, fmt.Errorf(
+			"the operator endpoint offers no %s command, so an agent name cannot be checked against the "+
+				"project it is being sent to before the call leaves; it is not driven from a conversation "+
+				"without it", AgentsCommand)
+	}
+	return decls, nil
+}
+
+// agentsFor reads the agents one project runs, from the endpoint, and caches the answer for as
+// long as the tool set is kept fresh. It is the read that makes the agent guardrail mean
+// something against a live server rather than against a fixture's guess.
+//
+// The second result says whether the list is known at all. A read that failed - the endpoint ill,
+// or a project that runs nothing and so refuses - returns false, and the caller passes the name
+// on for orc.ai to check rather than refusing it: "my read of your config failed" is not a
+// reason to tell a person their ticket cannot be sent, and the endpoint holds the config.
+//
+// Nothing is held under the lock across the read, and a failure is not cached, so a project whose
+// read failed is tried again on the next call. That costs a read, never a write: this happens
+// before tools/call, so no retry rule is bent.
+func (c *Client) agentsFor(ctx context.Context, project string) ([]string, bool) {
+	now := c.now()
+	c.mu.Lock()
+	names, ok := c.agents[project]
+	fresh := ok && now.Sub(c.agentRead[project]) < c.refresh
+	c.mu.Unlock()
+	if fresh {
+		return names, true
 	}
 
-	projects, err := c.readNames(ctx, ProjectsCommand, map[string]any{})
+	read, err := c.readNames(ctx, AgentsCommand, map[string]any{"project": project})
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("read the project list: %w", err)
+		c.warn("orcai: reading the agents of project %q failed, so %s checks it instead: %v", project, AgentsCommand, err)
+		return nil, false
 	}
-	agents := make(map[string][]string, len(projects))
-	for _, p := range projects {
-		a, err := c.readNames(ctx, AgentsCommand, map[string]any{"project": p})
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("read the agents of project %q: %w", p, err)
-		}
-		agents[p] = a
+	c.mu.Lock()
+	if c.agents == nil {
+		c.agents = map[string][]string{}
 	}
-	return decls, projects, agents, nil
+	if c.agentRead == nil {
+		c.agentRead = map[string]time.Time{}
+	}
+	c.agents[project] = read
+	c.agentRead[project] = c.now()
+	c.mu.Unlock()
+	return read, true
 }
 
 // listEntry is one entry of tools/list in the shape MCP writes it: a name, a
@@ -517,22 +551,16 @@ func (c *Client) IsTicketTool(name string) bool {
 	return c.known[name]
 }
 
-// ProjectNames is the catalog's project list, for the startup line that says
-// what this endpoint is operating.
-func (c *Client) ProjectNames() []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return slices.Clone(c.projects)
-}
-
-// RefreshIfStale re-reads the tool set and the catalog when they have aged
-// past the freshness window, and does nothing otherwise — so a turn's start
-// can call it unconditionally and pays for it at most once per window. A
-// refresh that fails keeps the old catalog standing and says so once on Warn:
-// a project list a few minutes staler beats a turn that spent its timeout
-// re-reading a dead endpoint. A failed attempt counts as an attempt — the
-// next try waits a full window too, so a down endpoint is poked once per
-// window and not once per message.
+// RefreshIfStale re-reads the tool set when it has aged past the freshness window, and does
+// nothing otherwise — so a turn's start can call it unconditionally and pays for it at most once
+// per window. A refresh that fails keeps the tool set read at the last success standing and says
+// so once on Warn: a list a few minutes staler beats a turn that spent its timeout re-reading a
+// dead endpoint. A failed attempt counts as an attempt — the next try waits a full window too, so
+// a down endpoint is poked once per window and not once per message.
+//
+// A successful refresh drops the cached agent lists with it, which is what gives them the same
+// age they would have had if they had been read here eagerly: the next call that names a project
+// reads that project's list once, and the window starts again.
 func (c *Client) RefreshIfStale(ctx context.Context) {
 	c.mu.Lock()
 	stale := c.now().Sub(c.fetched) >= c.refresh
@@ -548,13 +576,15 @@ func (c *Client) RefreshIfStale(ctx context.Context) {
 		return
 	}
 
-	tools, projects, agents, err := c.fetchAll(ctx)
+	tools, err := c.fetchAll(ctx)
 
 	c.mu.Lock()
 	c.refreshing = false
 	c.fetched = c.now()
 	if err == nil {
-		c.tools, c.projects, c.agents = tools, projects, agents
+		c.tools = tools
+		c.agents = map[string][]string{}
+		c.agentRead = map[string]time.Time{}
 		c.known = make(map[string]bool, len(tools))
 		for _, t := range tools {
 			c.known[t.Function.Name] = true
@@ -563,7 +593,7 @@ func (c *Client) RefreshIfStale(ctx context.Context) {
 	c.mu.Unlock()
 
 	if err != nil {
-		c.warn("orcai: refreshing the operator endpoint's catalog failed; the names read at the last success stand: %v", err)
+		c.warn("orcai: refreshing the operator endpoint's command list failed; the names read at the last success stand: %v", err)
 	}
 }
 
@@ -574,14 +604,14 @@ func (c *Client) RefreshIfStale(ctx context.Context) {
 // refused set_timer takes, and the endpoint is never handed a failure it
 // explains worse than the assistant does.
 //
-// The order is deliberate: the name and argument checks happen against the
-// local catalog before any request is built, so a project that is not the
-// caller's never crosses the process. The write itself is made exactly once.
+// The order is deliberate. A name the endpoint does not offer is refused with no request built at
+// all, and an agent is checked against the project's own list before the write is sent - which
+// may cost one read of `agents` first, never a second write. Project names go to orc.ai: it owns
+// the list, it refuses what is not on it by naming what is, and that sentence is the one the
+// person needs to hear anyway. The write itself is made exactly once.
 func (c *Client) Call(ctx context.Context, name, arguments string) string {
 	c.mu.Lock()
 	known := c.known[name]
-	projects := c.projects
-	agents := c.agents
 	c.mu.Unlock()
 
 	if !known {
@@ -593,18 +623,14 @@ func (c *Client) Call(ctx context.Context, name, arguments string) string {
 		return fmt.Sprintf("%s: %v. Nothing was sent to orc.ai.", name, err)
 	}
 
-	if proj, ok := stringArg(args, "project"); ok && !knownName(projects, proj) {
-		return fmt.Sprintf("%s: project %q is not one of your orc.ai projects. The projects on record are %s. "+
-			"Nothing was sent to orc.ai — use one of those names or ask the person which project they meant.",
-			name, proj, listOrNone(projects, "none — orc.ai lists no projects for this caller"))
-	}
 	if agent, ok := stringArg(args, "agent"); ok {
 		// An agent is only checkable against a project: an endpoint command
 		// that takes an agent without one is the endpoint's to validate, and
 		// an uncheckable name passes to it rather than being refused on a
-		// guess about which project was meant.
+		// guess about which project was meant. The same is true when the list
+		// could not be read - a failed read is no evidence about a name.
 		if proj, hasProj := stringArg(args, "project"); hasProj {
-			if runs, listed := agents[proj]; listed && !knownName(runs, agent) {
+			if runs, listed := c.agentsFor(ctx, proj); listed && !knownName(runs, agent) {
 				return fmt.Sprintf("%s: agent %q is not one of the agents project %q runs. Its agents are %s. "+
 					"Nothing was sent to orc.ai — use one of those or ask the person which agent they meant.",
 					name, agent, proj, listOrNone(runs, "none — this endpoint lists no agents for that project"))

@@ -140,9 +140,13 @@ func TestStartWithUnreachableOrcAIServesChatAnyway(t *testing.T) {
 	}
 }
 
-// Configured and answered: the handshake happened, the catalog was read, and
-// the log says what is on offer and for which projects — with the endpoint's
-// own names, since nothing here hard-codes them.
+// Configured and answered: the handshake happened, the commands were listed, and the log says how
+// many tools the turn gained — under the endpoint's own names, since nothing here hard-codes them.
+//
+// What start does NOT do is read anything else. No project list, no agent per project: the first
+// tool/call leaves here when a conversation names a project, not when the process boots. That is
+// worth pinning in both directions, because the version this replaced cost two calls per boot for
+// a catalog it then kept warm, and the projects were orc.ai's to name all along.
 func TestStartWithReachableOrcAIOffersItsTools(t *testing.T) {
 	stub, requests := orcAIStub(t)
 
@@ -151,16 +155,18 @@ func TestStartWithReachableOrcAIOffersItsTools(t *testing.T) {
 	if !strings.Contains(logs, "3 ticket tools offered") {
 		t.Errorf("startup log = %q, want the tool count the endpoint listed", logs)
 	}
-	if !strings.Contains(logs, "projects: orc.man, yard.work") {
-		t.Errorf("startup log = %q, want the projects the endpoint listed", logs)
+	if strings.Contains(logs, "projects: ") {
+		t.Errorf("startup log = %q, want no project list: project_list answers that, at orc.ai", logs)
 	}
 	seen := requests()
 	joined := strings.Join(seen, ",")
-	for _, want := range []string{"initialize", "notifications/initialized", "tools/list",
-		"tools/call/projects", "tools/call/agents"} {
+	for _, want := range []string{"initialize", "notifications/initialized", "tools/list"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("the handshake the start performed = %v, want it to include %s", seen, want)
 		}
+	}
+	if strings.Contains(joined, "tools/call") {
+		t.Errorf("starting up read catalogs it does not need: %v", seen)
 	}
 }
 

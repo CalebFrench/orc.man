@@ -467,10 +467,15 @@ func serve(ctx context.Context, cfg config.Config) error {
 		tickets = tc
 		// The turn's tools grow by exactly the commands the endpoint lists,
 		// named as the endpoint names them; the getter is what keeps a later
-		// catalog refresh visible to the next turn without any restart.
+		// refresh visible to the next turn without any restart.
+		//
+		// The projects are not listed here, which a reader of a startup log will
+		// look for. They belong to orc.ai: it refuses a name that is not one by
+		// printing the list, so a copy here would be a second answer to a question
+		// the first one already answers better, and the one that can be wrong.
 		mc.SetExtraTurnTools(tc.Tools)
-		log.Printf("orc.man: orc.ai operator endpoint %s: %d ticket tools offered; projects: %s",
-			cfg.OrcAI.BaseURL, len(tc.Tools()), strings.Join(tc.ProjectNames(), ", "))
+		log.Printf("orc.man: orc.ai operator endpoint %s: %d ticket tools offered (orc.ai owns the project list; project_list says what it serves)",
+			cfg.OrcAI.BaseURL, len(tc.Tools()))
 	}
 
 	// The listener is opened here, not inside ListenAndServe, so a bind failure
