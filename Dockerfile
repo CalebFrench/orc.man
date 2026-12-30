@@ -115,6 +115,13 @@ RUN go build -trimpath -buildvcs=false -ldflags "-s -w -X main.commit=$ORCMAN_VE
 # anywhere else on the root filesystem.
 RUN install -d -m 0700 -o 65532 -g 65532 /out/rootfs/data
 
+# /etc/orc.man, at a mode of its own, made here for the same reason: scratch has no shell, and
+# a directory COPY would otherwise create gets the mode of the file copied through it. A config
+# copied at 0644 behind a created directory arrives behind a directory that is also 0644 -
+# readable, and not passable - so the server cannot open its own default config as the USER this
+# image names. Root never notices, because root does not need the execute bit.
+RUN install -d -m 0755 /out/rootfs/etc/orc.man
+
 # ---- final -------------------------------------------------------------
 FROM scratch
 
@@ -138,6 +145,12 @@ COPY --from=build /out/orc.man /orc.man
 
 # 0700 and uid 65532, as made above. The conversations live here and nowhere else.
 COPY --from=build --chown=65532:65532 --chmod=0700 /out/rootfs/data /data
+
+# The directories under / first, at the mode they asked for, so the config below copies into an
+# /etc/orc.man that is already there and already passable. Without this line the COPY underneath
+# creates the directory and gives it the config's own 0644, and the image cannot read its own
+# default config as its own user.
+COPY --from=build --chown=root:root --chmod=0755 /out/rootfs/etc /etc
 
 # The default config: /data for the conversations and 0.0.0.0 for the listener. A run that
 # names its own config replaces this one; see deploy/container-config.yaml.

@@ -485,7 +485,45 @@ func TestFinalStageShipsTheBinaryAndNothingElse(t *testing.T) {
 		"/usr/share/zoneinfo/zoneinfo.zip",   // the zones reminders resolve in
 		"/orc.man",                           // the server
 		"/data",                              // the empty, owned data dir
+		"/etc",                               // the empty directory the default config sits in
 		"/etc/orc.man/config.yaml",           // the default config
+	}
+	// /etc is on that list for one reason, and the reason is checked below rather than
+	// trusted: a COPY whose destination is /etc is a copy that could put anything in the
+	// most load-bearing directory in the image. It is allowed to be the rootfs directory the
+	// build stage makes with install -d, copied at a directory's own mode, because COPY
+	// --chmod gives a directory it creates the mode of the file being copied - and a config
+	// at 0644 behind a directory at 0644 is an image that cannot read its own default config
+	// as the user it runs as. Root never sees that; uid 65532 cannot get past it.
+	for _, c := range withCmd(final, "COPY") {
+		fields := strings.Fields(c.args)
+		if dest := fields[len(fields)-1]; dest == "/etc" {
+			source := ""
+			for _, f := range fields {
+				if !strings.HasPrefix(f, "--") {
+					source = f // the flags come first; the first thing after them is what is copied
+					break
+				}
+			}
+			if source != "/out/rootfs/etc" {
+				t.Errorf("line %d copies %s into /etc: only the empty rootfs directory may be "+
+					"shipped there", c.line, source)
+			}
+			if !strings.Contains(c.args, "--chmod=0755") {
+				t.Errorf("line %d: /etc is copied without --chmod=0755, so the directory the config "+
+					"sits in takes the config's mode and stops being passable", c.line)
+			}
+		}
+	}
+	made := false
+	for _, r := range dockerfile(t) {
+		if r.cmd == "RUN" && strings.Contains(r.args, "install -d -m 0755 /out/rootfs/etc") {
+			made = true
+		}
+	}
+	if !made {
+		t.Error("the build stage makes no /out/rootfs/etc at 0755, so the /etc the image ships "+
+			"is a directory some COPY invented at some other file's mode")
 	}
 	for _, c := range withCmd(final, "COPY") {
 		fields := strings.Fields(c.args)
