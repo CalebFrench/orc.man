@@ -80,6 +80,38 @@ func fileInstructions(t *testing.T, path string) []instruction {
 
 func dockerfile(t *testing.T) []instruction { return fileInstructions(t, "Dockerfile") }
 
+// Every flag the Dockerfile passes is one a real builder accepts.
+//
+// The parser in this file is ours, and it reads an invented flag without complaint: a COPY
+// naming --mode satisfies every assertion here about ownership and mode, and then the first
+// host that builds the image gets a parse error instead of an image. Nothing in a tree of
+// this shape builds the image on every run - the harness has no daemon - so the flag words
+// are what stands between a typo and a deploy that does not happen, and they are checked
+// against the set each instruction actually takes rather than against what this file said
+// the last time a person read it.
+func TestEveryFlagIsOneADaemonAccepts(t *testing.T) {
+	accepted := map[string]map[string]bool{
+		"FROM":        {"platform": true, "as": true},
+		"COPY":        {"from": true, "chown": true, "chmod": true, "link": true, "parents": true, "check": true},
+		"ADD":         {"from": true, "chown": true, "chmod": true, "link": true, "checksum": true},
+		"RUN":         {"mount": true, "network": true, "security": true, "keepcache": true, "ssh": true},
+		"HEALTHCHECK": {"interval": true, "timeout": true, "retries": true, "start-period": true, "start-interval": true},
+	}
+
+	for _, in := range dockerfile(t) {
+		for _, field := range strings.Fields(in.args) {
+			if !strings.HasPrefix(field, "--") {
+				break // the flags come first; everything after is the instruction's body
+			}
+			name, _, _ := strings.Cut(strings.TrimPrefix(field, "--"), "=")
+			if !accepted[in.cmd][name] {
+				t.Errorf("line %d: %s --%s is no flag any builder takes; the image does not get built, "+
+					"and only here would anyone have said so", in.line, in.cmd, name)
+			}
+		}
+	}
+}
+
 // finalStage is everything after the last FROM: the stage that ships, as opposed to the
 // stages that build.
 func finalStage(ins []instruction) []instruction {
@@ -661,7 +693,7 @@ func TestContainerConfigNamesTheVolumeTheImageWrites(t *testing.T) {
 		t.Errorf("line %d: /data is not owned by the USER %s the container runs as, so a volume "+
 			"inheriting it would not be writable", dataCopy.line, u.args)
 	}
-	if !strings.Contains(dataCopy.args, "--mode=0700") {
+	if !strings.Contains(dataCopy.args, "--chmod=0700") {
 		t.Errorf("line %d: /data is not 0700", dataCopy.line)
 	}
 

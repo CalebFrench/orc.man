@@ -508,6 +508,15 @@ func TestWarningsCarryNoTokenAndNoHash(t *testing.T) {
 	// authenticate — a lost minute of timestamps is not the caller's fault —
 	// and the warning line may name the token's name and the file, nothing
 	// else.
+	//
+	// That refusal is a permission one, and root is not refused: a directory at 0500
+	// renames fine for uid 0, so in the image build - where the gate runs as root -
+	// the touch lands, nothing is warned, and this half of the test reports a failure
+	// of the code rather than of the premise. The clean half above runs everywhere.
+	if os.Geteuid() == 0 {
+		t.Skip("the unwritable directory is a refusal root does not take")
+	}
+
 	e := readEntry(t, tk)
 	e.LastUsed = time.Now().UTC().Add(-2 * time.Minute)
 	writeEntries(t, tk, []entry{e})

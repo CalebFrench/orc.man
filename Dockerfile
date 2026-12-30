@@ -23,7 +23,7 @@
 # holds the binary, the CA bundle, the default config and an empty /data. A front end goes in
 # the same way, with go:embed, and changes nothing here.
 #
-# Requires BuildKit, which docker has used by default since 23.0: COPY --mode and
+# Requires BuildKit, which docker has used by default since 23.0: COPY --chmod and
 # SOURCE_DATE_EPOCH below are BuildKit's, and both fail loudly rather than quietly under
 # DOCKER_BUILDKIT=0.
 
@@ -137,11 +137,11 @@ ENV ZONEINFO=/usr/share/zoneinfo/zoneinfo.zip
 COPY --from=build /out/orc.man /orc.man
 
 # 0700 and uid 65532, as made above. The conversations live here and nowhere else.
-COPY --from=build --chown=65532:65532 --mode=0700 /out/rootfs/data /data
+COPY --from=build --chown=65532:65532 --chmod=0700 /out/rootfs/data /data
 
 # The default config: /data for the conversations and 0.0.0.0 for the listener. A run that
 # names its own config replaces this one; see deploy/container-config.yaml.
-COPY --from=build --chown=root:root --mode=0644 /src/deploy/container-config.yaml /etc/orc.man/config.yaml
+COPY --from=build --chown=root:root --chmod=0644 /src/deploy/container-config.yaml /etc/orc.man/config.yaml
 ENV ORCMAN_CONFIG=/etc/orc.man/config.yaml
 
 # A number rather than a name: scratch has no /etc/passwd to look a name up in, and a uid
