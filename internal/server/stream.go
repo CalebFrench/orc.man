@@ -280,7 +280,7 @@ func (s *Server) streamTurn(w http.ResponseWriter, r *http.Request, author, id s
 	// continuation is not optional: it is what keeps "a connection that shows
 	// a delta has a turn behind it" true of the second round's deltas too.
 	if err == nil {
-		reply, err = s.resolveTimerCalls(r.Context(), id, meta.DeviceZone, tl, messages, reply,
+		reply, err = s.resolveToolCalls(r.Context(), id, meta.DeviceZone, tl, messages, reply,
 			func(ctx context.Context, msgs []transcript.Message) (*model.Reply, error) {
 				if cerr := st.commit(); cerr != nil {
 					return nil, cerr

@@ -38,6 +38,12 @@ server:
 #     file it mounts and points ORCMAN_CONFIG at. Model calls are ticket
 #     model-wiring-and-budget-c97e3b18; nothing reaches for the router today.
 #   model.default is the built-in Qwen3.8-Flash-Next.
+#   orcai.base_url and orcai.token_file are empty, so the image reaches no orc.ai at all and offers
+#     no ticket tools. A deployment that drives tickets from the phone sets both in the file it
+#     mounts: the operator endpoint's address, and the path of a file holding the bearer token -
+#     mode 0600, owner-read only in practice, or the server refuses the start and names the file.
+#     The token itself goes in no config file, mounted or baked: an orcai.token key is refused
+#     unread, because the clear text of a secret is not a config value.
 #
 # No secrets here, and none belongs in an image: a file mounted over this path lands in a
 # container, not in a layer. The password hash is not the password, but it is still the

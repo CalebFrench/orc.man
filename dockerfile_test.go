@@ -522,7 +522,7 @@ func TestFinalStageShipsTheBinaryAndNothingElse(t *testing.T) {
 		}
 	}
 	if !made {
-		t.Error("the build stage makes no /out/rootfs/etc at 0755, so the /etc the image ships "+
+		t.Error("the build stage makes no /out/rootfs/etc at 0755, so the /etc the image ships " +
 			"is a directory some COPY invented at some other file's mode")
 	}
 	for _, c := range withCmd(final, "COPY") {

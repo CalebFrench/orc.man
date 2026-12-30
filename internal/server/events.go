@@ -200,6 +200,12 @@ func (s *Server) runSourceTurn(convID string, res sources.Result) {
 		messages = append(messages, transcript.Message{Role: store.RoleUser, Content: res.Prompt})
 	}
 
+	// The catalog check the person's turn makes at its start, on the same
+	// background context this turn's model calls run on: a ticket command in
+	// an event turn is checked against a catalog at least as fresh as the one
+	// the last person-facing turn used.
+	s.refreshTickets(context.Background())
+
 	// No request context: this call outlives the request that started it by design,
 	// and the configured model timeout is what bounds it.
 	reply, err := s.Model.Complete(context.Background(), model.Request{
@@ -221,7 +227,7 @@ func (s *Server) runSourceTurn(convID string, res sources.Result) {
 	// the reply. The context is the background one this turn runs on by
 	// design — the configured model timeout bounds each call.
 	tl := &timerRounds{}
-	reply, err = s.resolveTimerCalls(context.Background(), convID, meta.DeviceZone, tl, messages, reply,
+	reply, err = s.resolveToolCalls(context.Background(), convID, meta.DeviceZone, tl, messages, reply,
 		func(ctx context.Context, msgs []transcript.Message) (*model.Reply, error) {
 			return s.Model.Complete(ctx, model.Request{Model: meta.Model, Conversation: convID, Messages: msgs})
 		})

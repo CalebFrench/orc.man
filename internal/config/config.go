@@ -107,6 +107,7 @@ type Config struct {
 	Compaction Compaction `yaml:"compaction"`
 	Delivery   Delivery   `yaml:"delivery"`
 	Push       Push       `yaml:"push"`
+	OrcAI      OrcAI      `yaml:"orcai"`
 }
 
 // Server is how the process faces its host.
@@ -223,6 +224,29 @@ type Push struct {
 	Subject string `yaml:"subject"`
 }
 
+// OrcAI is the orc.ai mailbox's operator endpoint: the MCP endpoint the ticket
+// tools a conversation can use are served by. Both keys default to empty, and
+// empty means orc.ai is not configured at all — which is not an error: the
+// server starts, chats, and simply does not offer the ticket tools (the line
+// it logs at start says so; internal/orcai is the client).
+type OrcAI struct {
+	// BaseURL is the MCP endpoint's URL, path included, as in
+	// https://orc.ai/mcp: every JSON-RPC call is POSTed to exactly this URL.
+	// A value that is not an http(s) URL with a host is refused at start,
+	// naming the key.
+	BaseURL string `yaml:"base_url"`
+
+	// TokenFile names the file holding the bearer token the endpoint is
+	// authorised with — nothing else. The file must be readable by nobody but
+	// its owner (mode 0600; group or world bits set refuse the start naming the
+	// file and its mode), must exist, and must hold a token: like the login's
+	// hash file, these are mistakes in files, and files get fixed from the line
+	// the server refuses to start with. A token in the config file itself is
+	// refused outright (see clearTokenKeyError): this repo's config.yaml is
+	// committed, and a secret that lands there is in git.
+	TokenFile string `yaml:"token_file"`
+}
+
 // Default is the built-in configuration: what Load returns when no source
 // supplies a value.
 func Default() Config {
@@ -309,8 +333,11 @@ func (c *Config) mergeFile(path string) error {
 
 	// Before any of the file is taken in: a clear password is refused however
 	// the rest of it reads, and before KnownFields would report the key as
-	// merely unknown. See clearPasswordKeyError.
+	// merely unknown. See clearPasswordKeyError and clearTokenKeyError.
 	if err := clearPasswordKeyError(path, body); err != nil {
+		return err
+	}
+	if err := clearTokenKeyError(path, body); err != nil {
 		return err
 	}
 
@@ -360,6 +387,34 @@ func clearPasswordKeyError(path string, body []byte) error {
 			return fmt.Errorf("config %s: auth.password is a password in the clear, which this server never reads; "+
 				"put its bcrypt hash in auth.password_hash, or in the file auth.password_hash_file names "+
 				"(`orc.man passwd` reads a password and prints the hash)", path)
+		}
+	}
+}
+
+// clearTokenKeyError refuses a file that carries an orcai.token key: the
+// operator endpoint's bearer token is a secret exactly like the login password,
+// and a config file that lands in git is where a secret must never sit. The
+// refusal is by key name, before any decoding — `token:` with no value after it
+// is still someone reaching for the key that must never work — and it names
+// the key that does work: orcai.token_file, pointing at a file only the owner
+// can read. The scan shape and the pass-quietly-on-unparsable-YAML rule are
+// clearPasswordKeyError's; one rule per secret, written twice because the two
+// refusals name different files and tools.
+func clearTokenKeyError(path string, body []byte) error {
+	dec := yaml.NewDecoder(bytes.NewReader(body))
+	for {
+		var doc struct {
+			OrcAI struct {
+				Token yaml.Node `yaml:"token"`
+			} `yaml:"orcai"`
+		}
+		if err := dec.Decode(&doc); err != nil {
+			return nil
+		}
+		if doc.OrcAI.Token.Kind != 0 {
+			return fmt.Errorf("config %s: orcai.token is a token in the clear, which this server never reads; "+
+				"put the token in a file only its owner can read (mode 0600) and name that file in orcai.token_file",
+				path)
 		}
 	}
 }
@@ -422,5 +477,11 @@ func (c *Config) merge(f Config) {
 	}
 	if f.Push.Subject != "" {
 		c.Push.Subject = f.Push.Subject
+	}
+	if f.OrcAI.BaseURL != "" {
+		c.OrcAI.BaseURL = f.OrcAI.BaseURL
+	}
+	if f.OrcAI.TokenFile != "" {
+		c.OrcAI.TokenFile = f.OrcAI.TokenFile
 	}
 }

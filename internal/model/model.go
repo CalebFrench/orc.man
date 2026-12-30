@@ -212,8 +212,42 @@ type Client struct {
 	warn             func(format string, v ...any)
 	now              func() time.Time
 
+	// extraTurnTools is the read-only wiring of the optional half of a turn's
+	// tools — see SetExtraTurnTools. Written once at startup before the first
+	// request and read by every turn; no lock, because the startup write
+	// happens-before every Serve goroutine.
+	extraTurnTools func() []Tool
+
 	mu     sync.Mutex
 	pinned map[string]bool
+}
+
+// SetExtraTurnTools declares a source of tools that every ordinary turn offers
+// in addition to the five of TurnTools — today the orc.ai ticket tools, whose
+// declarations are read from the operator endpoint and can change only when
+// that endpoint's command list does (see internal/orcai). Compaction's own
+// Chat request is untouched: it declares its one function and nothing else.
+//
+// The getter is asked on every call, so the list it hands back is the current
+// one; like everything else in the tools array its bytes must be stable while
+// nothing has changed, because they sit in the prefix the prompt cache keys on.
+//
+// Set it once at startup, before any request is made; changing the wiring
+// while a server is answering is not supported. nil — the zero state — leaves
+// a turn exactly the five tools it has always had.
+func (c *Client) SetExtraTurnTools(getter func() []Tool) { c.extraTurnTools = getter }
+
+// turnTools is what an ordinary turn declares: the five of TurnTools, then
+// whatever the extra wiring declares, in that order — the fixed five are the
+// stable head of the array and the endpoint-read declarations follow, so a
+// turn without extras sends byte-identical tools to a turn of any other
+// build.
+func (c *Client) turnTools() []Tool {
+	tools := TurnTools()
+	if c.extraTurnTools == nil {
+		return tools
+	}
+	return append(tools, c.extraTurnTools()...)
 }
 
 // New checks the wiring and returns the client. What it refuses is what would
@@ -370,7 +404,7 @@ type Reply struct {
 func (c *Client) Complete(ctx context.Context, req Request) (*Reply, error) {
 	// The turn's tools, offered to be taken or left: the ordinary turn of a
 	// conversation, which is the only thing this entry point has ever been.
-	return c.complete(ctx, req.Model, req.Conversation, req.Messages, TurnTools(), ToolChoiceAuto)
+	return c.complete(ctx, req.Model, req.Conversation, req.Messages, c.turnTools(), ToolChoiceAuto)
 }
 
 // ChatRequest is one completion whose tools the caller declares. It is Request with
@@ -537,7 +571,7 @@ func (c *Client) Stream(ctx context.Context, req Request, onDelta func(string) e
 		Stream:         true,
 		StreamOptions:  &streamOptions{IncludeUsage: true},
 		PromptCacheKey: req.Conversation,
-		Tools:          TurnTools(),
+		Tools:          c.turnTools(),
 		ToolChoice:     "auto",
 	})
 	if err != nil {

@@ -97,9 +97,19 @@ func (t *timerRounds) flush(st *store.Store, id string) error {
 	return nil
 }
 
-// resolveTimerCalls answers the timer calls of a reply and lets the model
+// resolveToolCalls answers the server-run calls of a reply — the timer tools
+// and the orc.ai ticket commands alike, in this one loop — and lets the model
 // speak again, until the reply says something it can end on or the round
 // limit runs out.
+//
+// Both kinds resolve together because the turn's rules are the same for both:
+// an offer outranks them, a batch is all-runnable or unrun, the round cap is
+// one budget a model cannot stretch by mixing kinds, and every result — a
+// timer's sentence, a ticket's rendered prose — comes back to the model as one
+// tool message and to the log as one readable entry. Where the kinds differ
+// is who runs a name (runTimerTool, Tickets.Call) and what the result is
+// stored as (timerEntry, ticketCallResult), and that difference lives only
+// inside the batch's dispatch.
 //
 // again is the second and later model calls, and only the caller knows what
 // one is: the waited path completes, the streamed path streams (and commits
@@ -131,7 +141,7 @@ func (t *timerRounds) flush(st *store.Store, id string) error {
 // The entries then land in a private buffer that outlives nothing — quiet
 // data loss — so the line below says so at the moment it becomes true, and
 // the turn goes on working rather than dying over a missing slice.
-func (s *Server) resolveTimerCalls(ctx context.Context, conversation, deviceZone string,
+func (s *Server) resolveToolCalls(ctx context.Context, conversation, deviceZone string,
 	tl *timerRounds, messages []transcript.Message, reply *model.Reply,
 	again func(context.Context, []transcript.Message) (*model.Reply, error),
 ) (*model.Reply, error) {
@@ -140,9 +150,12 @@ func (s *Server) resolveTimerCalls(ctx context.Context, conversation, deviceZone
 			conversation)
 		tl = &timerRounds{}
 	}
-	if s.Timers == nil {
-		// No scheduler wired: timer calls become what calls to a function
-		// this server never offered became — raw text, plus the log line.
+	if s.Timers == nil && s.Tickets == nil {
+		// Neither server-run kind is wired: calls naming the tools become what
+		// calls to a function this server never offered became — raw text,
+		// plus the log line. Either wiring on its own resolves its own kind;
+		// a timer call with no scheduler fails the gate below as a name not
+		// run here, exactly as it did before the ticket tools existed.
 		return reply, nil
 	}
 	// history is everything the continuation is asked with: the caller's
@@ -156,24 +169,28 @@ func (s *Server) resolveTimerCalls(ctx context.Context, conversation, deviceZone
 			return reply, nil
 		}
 		if _, offering := model.AskUserCall(reply.ToolCalls); offering {
-			// An offer in the reply outranks the timers: the reply goes to the
-			// offer path unchanged, and the unrun timer calls are named rather
-			// than silently taken or silently dropped.
-			if anyTimerCall(reply.ToolCalls) {
-				s.warnf("conversation %s: the model called ask_user beside %s; the offer stands, the timers are not run",
-					conversation, droppedTimerCallsLine(reply.ToolCalls))
+			// An offer in the reply outranks the server-run calls of either
+			// kind: the reply goes to the offer path unchanged, and the unrun
+			// calls are named rather than silently taken or silently dropped —
+			// above all the ticket commands, whose side effects live at orc.ai
+			// and which no later answer to the question ever authorised.
+			if unrun := s.serverRunNames(reply.ToolCalls); len(unrun) > 0 {
+				hasTimer, hasTicket := s.callKinds(reply.ToolCalls)
+				s.warnf("conversation %s: the model called ask_user beside %s; the offer stands, %s are not run",
+					conversation, strings.Join(unrun, ", "), kindsPhrase(hasTimer, hasTicket))
 			}
 			return reply, nil
 		}
-		if !allTimerCalls(reply.ToolCalls) {
-			if anyTimerCall(reply.ToolCalls) {
-				// Timer calls beside a call to some function nobody offers:
-				// running the timers of a malformed call would honour half a
-				// reply the model never finished making. The whole reply goes
+		if !s.allServerCalls(reply.ToolCalls) {
+			if names := s.serverRunNames(reply.ToolCalls); len(names) > 0 {
+				// Server-run calls beside a call to some function nobody
+				// offers: running the runnable half of a malformed call would
+				// honour half a reply the model never finished making — and one
+				// of those halves may be a write at orc.ai. The whole reply goes
 				// to the existing not-an-offer path; this line says which half
 				// was real.
-				s.warnf("conversation %s: the model called %s; timer calls beside a call to a function "+
-					"this server does not offer are not run", conversation, calledNames(reply.ToolCalls))
+				s.warnf("conversation %s: the model called %s; calls this server runs beside a call to a function "+
+					"this server does not offer are not run", conversation, strings.Join(names, ", "))
 			}
 			return reply, nil
 		}
@@ -188,18 +205,37 @@ func (s *Server) resolveTimerCalls(ctx context.Context, conversation, deviceZone
 			ToolCalls: reply.ToolCalls,
 		})
 		for _, call := range reply.ToolCalls {
-			result, entry := s.runTimerTool(conversation, deviceZone, call)
+			if model.IsTimerTool(call.Function.Name) {
+				result, entry := s.runTimerTool(conversation, deviceZone, call)
+				roundMsgs = append(roundMsgs, transcript.Message{
+					Role:       "tool",
+					Content:    result,
+					ToolCallID: call.ID,
+					Name:       call.Function.Name,
+				})
+				if entry != nil {
+					// A call that changed something has a log entry to leave;
+					// a read and a refusal have none, and neither says so here.
+					tl.record(*entry)
+				}
+				continue
+			}
+			// A ticket command. Call answers in prose whatever happened — the
+			// rendered result, the local refusal of a project or agent this
+			// endpoint does not list (made before a byte left the process), or
+			// orc.ai's own reason — and it is made exactly once: a write that
+			// failed may have landed, and repeating it on the model's initiative
+			// would do orc.ai's work with nobody's authority. The prose is a
+			// tool result here and a stored readable line there; an unreachable
+			// orc.ai is a result the model tells the person about, never a 502.
+			text := s.Tickets.Call(ctx, call.Function.Name, call.Function.Arguments)
 			roundMsgs = append(roundMsgs, transcript.Message{
 				Role:       "tool",
-				Content:    result,
+				Content:    text,
 				ToolCallID: call.ID,
 				Name:       call.Function.Name,
 			})
-			if entry != nil {
-				// A call that changed something has a log entry to leave;
-				// a read and a refusal have none, and neither says so here.
-				tl.record(*entry)
-			}
+			ticketCallResult(tl, call, text)
 		}
 
 		next, err := again(ctx, roundMsgs)
@@ -212,8 +248,15 @@ func (s *Server) resolveTimerCalls(ctx context.Context, conversation, deviceZone
 
 	// The limit, reached. Whatever the model's last reply is stands as the
 	// turn; appendTurn will store it the way it stores any reply, and this
-	// line is what tells the log why a timer call is in it unanswered.
-	s.warnf("conversation %s: the model answered %d replies in a row with timer calls; "+
+	// line is what tells the log why a call is in it unanswered. The timer
+	// sentence is kept for a run that was all timers — the phrase a reader of
+	// this log knows — and the general one says the same fact for a mixed run.
+	if timerOnlyCalls(reply.ToolCalls) {
+		s.warnf("conversation %s: the model answered %d replies in a row with timer calls; "+
+			"the turn ends here, and this last call is not run", conversation, maxTimerToolRounds)
+		return reply, nil
+	}
+	s.warnf("conversation %s: the model answered %d replies in a row with calls this server runs; "+
 		"the turn ends here, and this last call is not run", conversation, maxTimerToolRounds)
 	return reply, nil
 }
@@ -424,43 +467,16 @@ func zoneSourceSaid(src timers.ZoneSource) string {
 	}
 }
 
-// allTimerCalls reports whether every call names a timer tool and there is
-// at least one. Mixed calls are not resolved (see resolveTimerCalls); this
-// distinguishes "the whole reply is timer business" from "half of it is".
-func allTimerCalls(calls []transcript.ToolCall) bool {
-	if len(calls) == 0 {
-		return false
-	}
+// timerOnlyCalls reports whether every call of a reply names a timer tool.
+// It is asked only of a reply the gate already found to be all server-run
+// calls, and it keeps the round-limit sentence as specific as it was before
+// the ticket kinds joined the loop: "timer calls" when the whole run really
+// was timers, "calls this server runs" when it was not.
+func timerOnlyCalls(calls []transcript.ToolCall) bool {
 	for _, c := range calls {
 		if !model.IsTimerTool(c.Function.Name) {
 			return false
 		}
 	}
-	return true
-}
-
-// anyTimerCall reports whether any call names a timer tool, for the log
-// lines that need to tell timer calls from invented ones.
-func anyTimerCall(calls []transcript.ToolCall) bool {
-	return len(timerCallNames(calls)) > 0
-}
-
-// timerCallNames is the names of the calls that are timer tools, in order.
-func timerCallNames(calls []transcript.ToolCall) []string {
-	var names []string
-	for _, c := range calls {
-		if model.IsTimerTool(c.Function.Name) {
-			names = append(names, c.Function.Name)
-		}
-	}
-	return names
-}
-
-// droppedTimerCallsLine is the log sentence for appendTurn's raw-text path
-// when the calls were timer tools: it names the situation — offered,
-// recognised, and not run — because a log line that called set_timer "not a
-// tool this application offers" after the application offered it would send
-// whoever reads it looking for a config that is not wrong.
-func droppedTimerCallsLine(calls []transcript.ToolCall) string {
-	return strings.Join(timerCallNames(calls), ", ")
+	return len(calls) > 0
 }

@@ -1,0 +1,773 @@
+// Tests for the orc.ai operator endpoint client: the handshake, the tool
+// list, the two guardrails (refused locally, with the real names, and with no
+// byte sent), the no-retry rule around every failure, and the prose every
+// outcome arrives as.
+package orcai
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// stubEndpoint is a stand-in MCP operator endpoint: it answers the handshake,
+// lists a fixed command set with a catalog behind it, and answers tools/call
+// from a table a test writes. Every request is recorded, so a refusal that
+// must not reach the network can be PROVEN not to have, and a failed call can
+// be counted exactly once.
+type stubEndpoint struct {
+	t *testing.T
+
+	mu       sync.Mutex
+	handlers map[string]func(params map[string]any) (result any, rpcErr string)
+	calls    map[string]func(name string, args map[string]any) (result any, toolErr string)
+
+	requests []stubRequest
+	sse      bool // answer every POST as one event-stream event
+	slow     time.Duration
+}
+
+type stubRequest struct {
+	method string // the JSON-RPC method
+	call   string // for tools/call: the command named
+	auth   string // the Authorization header as sent
+	proto  string // the MCP-Protocol-Version header as sent
+	id     any    // the JSON-RPC id as received (number or absent)
+}
+
+func newStub(t *testing.T) *stubEndpoint {
+	st := &stubEndpoint{
+		t:        t,
+		handlers: map[string]func(params map[string]any) (any, string){},
+		calls:    map[string]func(name string, args map[string]any) (any, string){},
+	}
+	st.calls["projects"] = func(string, map[string]any) (any, string) {
+		return map[string]any{"structuredContent": map[string]any{"projects": []string{"orc.man", "other.proj"}}}, ""
+	}
+	st.calls["agents"] = func(_ string, args map[string]any) (any, string) {
+		switch args["project"] {
+		case "orc.man":
+			return map[string]any{"structuredContent": map[string]any{"agents": []string{"coder", "reviewer"}}}, ""
+		case "other.proj":
+			return map[string]any{"structuredContent": map[string]any{"agents": []string{"packager"}}}, ""
+		}
+		return nil, "unknown project"
+	}
+	return st
+}
+
+// defaultTools is the command list the stub answers tools/list with, written
+// the way MCP writes it — the endpoint's own inputSchema, raw, is what must
+// reappear in the turn's tool declaration unchanged.
+func defaultTools() []map[string]any {
+	obj := func(props map[string]any, required ...string) map[string]any {
+		m := map[string]any{"type": "object", "properties": props}
+		if len(required) > 0 {
+			m["required"] = required
+		}
+		return m
+	}
+	return []map[string]any{
+		{"name": "projects", "description": "List the projects you operate",
+			"inputSchema": obj(nil)},
+		{"name": "agents", "description": "List the agents a project runs",
+			"inputSchema": obj(map[string]any{"project": map[string]any{"type": "string"}})},
+		{"name": "task_list", "description": "List the open tickets of a project",
+			"inputSchema": obj(map[string]any{"project": map[string]any{"type": "string"}}, "project")},
+		{"name": "task_create", "description": "Open a ticket",
+			"inputSchema": obj(map[string]any{
+				"project": map[string]any{"type": "string"},
+				"title":   map[string]any{"type": "string"},
+				"agent":   map[string]any{"type": "string"},
+			}, "project", "title")},
+		{"name": "task_assign", "description": "Name the agent a ticket belongs to",
+			"inputSchema": obj(map[string]any{
+				"id":      map[string]any{"type": "string"},
+				"project": map[string]any{"type": "string"},
+				"agent":   map[string]any{"type": "string"},
+			}, "id")},
+		{"name": "complete", "description": "Move a ticket to done and merge it",
+			"inputSchema": obj(map[string]any{"id": map[string]any{"type": "string"}}, "id")},
+		{"name": "task_remove", "description": "Delete a ticket",
+			"inputSchema": obj(map[string]any{"id": map[string]any{"type": "string"}}, "id")},
+	}
+}
+
+func (st *stubEndpoint) server() *httptest.Server {
+	srv := httptest.NewServer(http.HandlerFunc(st.serve))
+	st.t.Cleanup(srv.Close)
+	return srv
+}
+
+func (st *stubEndpoint) serve(w http.ResponseWriter, r *http.Request) {
+	if st.slow > 0 {
+		time.Sleep(st.slow)
+	}
+	var req struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      any             `json:"id"`
+		Method  string          `json:"method"`
+		Params  json.RawMessage `json:"params"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		st.t.Errorf("stub: request body does not parse: %v", err)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	var params map[string]any
+	if len(req.Params) > 0 {
+		_ = json.Unmarshal(req.Params, &params)
+	}
+	sr := stubRequest{method: req.Method, auth: r.Header.Get("Authorization"),
+		proto: r.Header.Get("MCP-Protocol-Version"), id: req.ID}
+	if req.Method == "tools/call" {
+		sr.call, _ = params["name"].(string)
+	}
+	st.mu.Lock()
+	st.requests = append(st.requests, sr)
+	st.mu.Unlock()
+
+	// A notification carries no id: the answer is "accepted", nothing else.
+	if req.ID == nil {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
+	var result any
+	var rpcErr string
+	switch req.Method {
+	case "initialize":
+		result = map[string]any{
+			"protocolVersion": protocolVersion,
+			"capabilities":    map[string]any{},
+			"serverInfo":      map[string]any{"name": "stub-operator"},
+		}
+	case "tools/list":
+		result = map[string]any{"tools": defaultTools()}
+	case "tools/call":
+		if fn, ok := st.calls[sr.call]; ok {
+			var errStr string
+			result, errStr = fn(sr.call, argsOf(params))
+			if errStr != "" {
+				result = map[string]any{
+					"content": []map[string]any{{"type": "text", "text": errStr}},
+					"isError": true,
+				}
+			}
+		} else {
+			rpcErr = "unknown tool: " + sr.call
+		}
+	default:
+		if fn, ok := st.handlers[req.Method]; ok {
+			result, rpcErr = fn(params)
+		} else {
+			rpcErr = "method not found: " + req.Method
+		}
+	}
+
+	body := map[string]any{"jsonrpc": "2.0", "id": req.ID}
+	if rpcErr != "" {
+		body["error"] = map[string]any{"code": -32601, "message": rpcErr}
+	} else {
+		body["result"] = result
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if st.sse {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "event: message\ndata: %s\n\n", mustJSON(st.t, body))
+		return
+	}
+	fmt.Fprint(w, mustJSON(st.t, body))
+}
+
+func argsOf(params map[string]any) map[string]any {
+	if a, ok := params["arguments"].(map[string]any); ok {
+		return a
+	}
+	return map[string]any{}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("stub body: %v", err)
+	}
+	return string(b)
+}
+
+func (st *stubEndpoint) seen() []stubRequest {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	out := make([]stubRequest, len(st.requests))
+	copy(out, st.requests)
+	return out
+}
+
+// callsMade counts the tools/call requests, all of them or the ones naming
+// one command.
+func (st *stubEndpoint) callsMade(name string) int {
+	n := 0
+	for _, r := range st.seen() {
+		if r.method == "tools/call" && (name == "" || r.call == name) {
+			n++
+		}
+	}
+	return n
+}
+
+func tokenFile(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(p, []byte("s3cret-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func connectStub(t *testing.T, st *stubEndpoint, tweak func(*Config)) *Client {
+	t.Helper()
+	return connectStubAt(t, st.server().URL, st, tweak)
+}
+
+func connectStubAt(t *testing.T, url string, st *stubEndpoint, tweak func(*Config)) *Client {
+	t.Helper()
+	cfg := Config{BaseURL: url, TokenFile: tokenFile(t), Timeout: 2 * time.Second}
+	if st != nil {
+		cfg.Warn = func(string, ...any) {}
+	}
+	if tweak != nil {
+		tweak(&cfg)
+	}
+	c, err := Connect(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	return c
+}
+
+// The handshake: initialize, the initialized notification, the tool list,
+// and the catalog reads — projects once, agents once per project. Every
+// request carries the bearer token, and the tool declarations come out
+// named and ordered the way the endpoint named them.
+func TestConnectHandshakeAndCatalog(t *testing.T) {
+	st := newStub(t)
+	st.calls["task_list"] = func(string, map[string]any) (any, string) {
+		return map[string]any{"content": []map[string]any{{"type": "text", "text": "7c4e: fix header row (active)"}}}, ""
+	}
+	c := connectStub(t, st, nil)
+
+	wantOrder := []string{"agents", "complete", "projects", "task_assign", "task_create", "task_list", "task_remove"}
+	var got []string
+	for _, tool := range c.Tools() {
+		got = append(got, tool.Function.Name)
+	}
+	if !reflect.DeepEqual(got, wantOrder) {
+		t.Errorf("Tools() = %v, want the endpoint's names sorted: %v", got, wantOrder)
+	}
+	if p := c.Tools()[3].Function.Parameters; p.Type != "object" || p.Properties["project"].Type != "string" {
+		t.Errorf("the endpoint's inputSchema did not survive into the declaration: %+v", p)
+	}
+	if !c.IsTicketTool("complete") || c.IsTicketTool("set_timer") {
+		t.Error("IsTicketTool does not follow the endpoint's list")
+	}
+	if pj := c.ProjectNames(); len(pj) != 2 || pj[0] != "orc.man" {
+		t.Errorf("ProjectNames() = %v", pj)
+	}
+
+	reqs := st.seen()
+	if len(reqs) == 0 || reqs[0].method != "initialize" {
+		t.Fatalf("first request = %+v, want initialize", reqs)
+	}
+	if len(reqs) < 2 || reqs[1].method != "notifications/initialized" {
+		t.Fatalf("second request = %+v, want the initialized notification", reqs)
+	}
+	wants := []string{"tools/list", "tools/call:projects", "tools/call:agents", "tools/call:agents"}
+	var gotSeq []string
+	for _, r := range reqs[2:] {
+		if r.method == "tools/call" {
+			gotSeq = append(gotSeq, "tools/call:"+r.call)
+		} else {
+			gotSeq = append(gotSeq, r.method)
+		}
+	}
+	if !reflect.DeepEqual(gotSeq, wants) {
+		t.Errorf("catalog reads = %v, want %v", gotSeq, wants)
+	}
+	for _, r := range reqs {
+		if r.auth != "Bearer s3cret-token" {
+			t.Errorf("request %s carried %q, want the bearer token", r.method, r.auth)
+		}
+	}
+}
+
+// An endpoint that lists neither catalog command cannot be guarded, so it is
+// not driven at all: Connect refuses it, naming what is missing.
+func TestConnectRefusesEndpointWithoutCatalogCommands(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req["method"] {
+		case "initialize":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{"protocolVersion":"%s"}}`, req["id"], protocolVersion)
+		case "tools/list":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{"tools":[{"name":"task_list"}]}}`, req["id"])
+		default:
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{}}`, req["id"])
+		}
+	}))
+	defer srv.Close()
+
+	_, err := Connect(context.Background(), Config{BaseURL: srv.URL, TokenFile: tokenFile(t), Warn: func(string, ...any) {}})
+	if err == nil || !strings.Contains(err.Error(), "projects and agents") {
+		t.Fatalf("Connect error = %v, want a refusal naming the missing projects and agents commands", err)
+	}
+}
+
+// The config checks: the address, and the token file's existence, privacy
+// and content. An empty base URL passes — that is orc.ai not configured,
+// which is not a mistake anybody has to edit.
+func TestCheckConfig(t *testing.T) {
+	if err := CheckConfig("", ""); err != nil {
+		t.Errorf("unset orcai must pass CheckConfig, got %v", err)
+	}
+	if err := CheckConfig("orc.ai", tokenFile(t)); err == nil || !strings.Contains(err.Error(), "orcai.base_url") {
+		t.Errorf("schemeless base_url error = %v, want one naming orcai.base_url", err)
+	}
+	if err := CheckConfig("https://orc.ai/mcp", ""); err == nil || !strings.Contains(err.Error(), "orcai.token_file") {
+		t.Errorf("missing token_file error = %v, want one naming orcai.token_file", err)
+	}
+
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "gone")
+	if err := CheckConfig("https://orc.ai/mcp", missing); err == nil || !strings.Contains(err.Error(), "gone") {
+		t.Errorf("missing file error = %v, want one naming the file", err)
+	}
+
+	loose := filepath.Join(dir, "loose")
+	if err := os.WriteFile(loose, []byte("tok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := CheckConfig("https://orc.ai/mcp", loose)
+	if err == nil || !strings.Contains(err.Error(), "0600") || !strings.Contains(err.Error(), "0644") {
+		t.Errorf("group-readable file error = %v, want one naming mode 0644 and the 0600 it wants", err)
+	}
+
+	empty := filepath.Join(dir, "empty")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckConfig("https://orc.ai/mcp", empty); err == nil || !strings.Contains(err.Error(), "no token") {
+		t.Errorf("empty file error = %v, want one saying it holds no token", err)
+	}
+}
+
+// Each ticket command, answered through the client against the stub: what
+// the model reads is prose, never JSON, and for `complete` the first word is
+// the verdict.
+func TestCallEveryCommandRendersProse(t *testing.T) {
+	st := newStub(t)
+	st.calls["task_list"] = func(string, map[string]any) (any, string) {
+		return map[string]any{"content": []map[string]any{
+			{"type": "text", "text": "7c4eacc0 fix header row (active)"},
+			{"type": "text", "text": "91bd0 open: ship the mailbox (backlog)"},
+		}}, ""
+	}
+	st.calls["task_create"] = func(string, map[string]any) (any, string) {
+		return map[string]any{
+			"structuredContent": map[string]any{
+				"id": "a11ce", "title": "water the plants", "project": "orc.man",
+				"summary": "Opened", "next": "the runner picks it up when a lane is free",
+			},
+		}, ""
+	}
+	st.calls["task_assign"] = func(string, map[string]any) (any, string) {
+		return map[string]any{
+			"structuredContent": map[string]any{
+				"id": "a11ce", "project": "orc.man", "agent": "coder",
+				"summary": "Assigned to coder",
+			},
+		}, ""
+	}
+	st.calls["complete"] = func(string, map[string]any) (any, string) {
+		return map[string]any{
+			"structuredContent": map[string]any{
+				"id": "7c4eacc0", "title": "fix header row",
+				"merged": true, "from": "active", "to": "complete",
+				"next": "the runner pushes the branch",
+			},
+		}, ""
+	}
+	st.calls["task_remove"] = func(string, map[string]any) (any, string) {
+		return map[string]any{
+			"structuredContent": map[string]any{"id": "91bd0", "summary": "Removed"},
+		}, ""
+	}
+	c := connectStub(t, st, nil)
+
+	cases := []struct {
+		name, args, want string
+		start            string // a required first word, when there is one
+	}{
+		{"task_list", `{"project":"orc.man"}`, "fix header row", ""},
+		{"task_create", `{"project":"orc.man","title":"water the plants"}`, "Opened.", "Opened."},
+		{"task_assign", `{"id":"a11ce","project":"orc.man","agent":"coder"}`, "Assigned to coder.", "Assigned to coder."},
+		{"complete", `{"id":"7c4eacc0"}`, "Merged.", "Merged."},
+		{"task_remove", `{"id":"91bd0"}`, "Removed.", "Removed."},
+	}
+	for _, tc := range cases {
+		out := c.Call(context.Background(), tc.name, tc.args)
+		if !strings.Contains(out, tc.want) {
+			t.Errorf("%s prose %q lacks %q", tc.name, out, tc.want)
+		}
+		if tc.start != "" && !strings.HasPrefix(out, tc.start) {
+			t.Errorf("%s prose = %q, want it to start with %q", tc.name, out, tc.start)
+		}
+		if strings.Contains(out, "{") || strings.Contains(out, "structuredContent") {
+			t.Errorf("%s prose carries JSON: %q", tc.name, out)
+		}
+	}
+
+	// The merged task's line names what moved and from where to where, and
+	// closes with what orc.ai does next.
+	out := c.Call(context.Background(), "complete", `{"id":"7c4eacc0"}`)
+	for _, want := range []string{"task 7c4eacc0", "moved active → complete", "Next: the runner pushes the branch"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("complete prose %q lacks %q", out, want)
+		}
+	}
+}
+
+// complete is the one command whose result is a fork, and the prose starts
+// at the fork both ways: merged, or stopped by the project's checks with the
+// checks' own reason under it.
+func TestCompleteLeadsWithTheVerdict(t *testing.T) {
+	st := newStub(t)
+	st.calls["complete"] = func(string, map[string]any) (any, string) {
+		return map[string]any{
+			"structuredContent": map[string]any{
+				"id": "7c4eacc0", "title": "fix header row",
+				"merged": false, "checks": "the build failed: go vet complains about tickets.go",
+			},
+		}, ""
+	}
+	c := connectStub(t, st, nil)
+	out := c.Call(context.Background(), "complete", `{"id":"7c4eacc0"}`)
+	want := "Not merged: the project's checks stopped it — the build failed: go vet complains about tickets.go."
+	if !strings.HasPrefix(out, want) {
+		t.Errorf("complete prose = %q, want it to start with %q", out, want)
+	}
+}
+
+// A project the caller does not operate is refused from the local catalog,
+// naming the projects that ARE on record — with no request sent, which the
+// stub's counter proves.
+func TestUnknownProjectRefusedLocally(t *testing.T) {
+	st := newStub(t)
+	st.calls["task_remove"] = func(string, map[string]any) (any, string) {
+		return map[string]any{"content": []map[string]any{{"type": "text", "text": "gone"}}}, ""
+	}
+	c := connectStub(t, st, nil)
+	before := st.callsMade("")
+
+	out := c.Call(context.Background(), "task_remove", `{"id":"91bd0","project":"someone.elses.repo"}`)
+	if !strings.Contains(out, "someone.elses.repo") ||
+		!strings.Contains(out, "orc.man") || !strings.Contains(out, "other.proj") {
+		t.Errorf("refusal %q must name the attempted project and the real choices", out)
+	}
+	if !strings.Contains(out, "Nothing was sent to orc.ai") {
+		t.Errorf("refusal %q must say nothing left the process", out)
+	}
+	if got := st.callsMade(""); got != before {
+		t.Errorf("refused project still sent %d tools/call requests, want none", got-before)
+	}
+}
+
+// The agent guardrail, same proof: an agent the named project does not run
+// is refused with that project's agents listed, and no call goes out.
+func TestUnknownAgentRefusedLocally(t *testing.T) {
+	st := newStub(t)
+	c := connectStub(t, st, nil)
+	before := st.callsMade("")
+
+	out := c.Call(context.Background(), "task_assign", `{"id":"a11ce","project":"orc.man","agent":"ghost"}`)
+	if !strings.Contains(out, `"ghost"`) ||
+		!strings.Contains(out, "coder") || !strings.Contains(out, "reviewer") {
+		t.Errorf("refusal %q must name the attempted agent and the project's real ones", out)
+	}
+	if !strings.Contains(out, "orc.man") {
+		t.Errorf("refusal %q must name the project the agent list belongs to", out)
+	}
+	if got := st.callsMade(""); got != before {
+		t.Errorf("refused agent still sent %d tools/call requests, want none", got-before)
+	}
+}
+
+// A tool result marked failed comes back as orc.ai's own reason in prose —
+// and the call was made exactly once. Nothing in this client retries, least
+// of all a `complete` or a `task_remove` that may have landed anyway.
+func TestErrorReplyIsProseAndNeverRetried(t *testing.T) {
+	st := newStub(t)
+	st.calls["complete"] = func(string, map[string]any) (any, string) {
+		return nil, "7c4eacc0 is blocked behind review"
+	}
+	c := connectStub(t, st, nil)
+
+	out := c.Call(context.Background(), "complete", `{"id":"7c4eacc0"}`)
+	if !strings.Contains(out, "blocked behind review") {
+		t.Errorf("failed call prose %q must carry orc.ai's reason", out)
+	}
+	if !strings.Contains(out, "not retried") {
+		t.Errorf("failed call prose %q must tell the model not to repeat it", out)
+	}
+	if got := st.callsMade("complete"); got != 1 {
+		t.Errorf("complete was sent %d times, want exactly 1", got)
+	}
+}
+
+// A JSON-RPC error (not a tool result) is the same: prose, orc.ai's words,
+// one attempt.
+func TestRPCErrorIsProse(t *testing.T) {
+	st := newStub(t)
+	c := connectStub(t, st, nil)
+	out := c.Call(context.Background(), "task_remove", `{"id":"nope"}`) // no handler: RPC error
+	if !strings.Contains(out, "unknown tool") {
+		t.Errorf("RPC error prose %q must carry the endpoint's message", out)
+	}
+	if got := st.callsMade("task_remove"); got != 1 {
+		t.Errorf("task_remove was sent %d times, want exactly 1", got)
+	}
+}
+
+// An endpoint that answers HTTP 500 with a sentence: the sentence arrives,
+// once. (The 500 page is flattened rather than pasted.)
+func TestHTTPFailureOnceWithReason(t *testing.T) {
+	var hits int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		json.NewDecoder(r.Body).Decode(&req)
+		if req["id"] == nil { // the initialized notification: accepted, and done
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		switch req["method"] {
+		case "initialize", "tools/list":
+			w.Header().Set("Content-Type", "application/json")
+			if req["method"] == "initialize" {
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{"protocolVersion":"%s"}}`, req["id"], protocolVersion)
+			} else {
+				b := mustJSON(t, map[string]any{"tools": defaultTools()})
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":%s}`, req["id"], b)
+			}
+			return
+		case "tools/call":
+			if n, _ := req["params"].(map[string]any)["name"].(string); n == "projects" || n == "agents" {
+				w.Header().Set("Content-Type", "application/json")
+				res := `{"projects":["orc.man"]}`
+				if n == "agents" {
+					res = `{"agents":["coder"]}`
+				}
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{"structuredContent":%s}}`, req["id"], res)
+				return
+			}
+		}
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, "<html><body>   operator down for maintenance   </body></html>")
+	}))
+	defer srv.Close()
+
+	c := connectStubAt(t, srv.URL, nil, nil)
+	out := c.Call(context.Background(), "task_remove", `{"id":"91bd0"}`)
+	if !strings.Contains(out, "operator down for maintenance") {
+		t.Errorf("failure prose %q must carry the endpoint's own words", out)
+	}
+	if strings.Contains(out, "<html>") {
+		t.Errorf("failure prose %q carries raw markup", out)
+	}
+	if strings.Contains(out, "{") {
+		t.Errorf("failure prose %q carries JSON", out)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if hits != 1 {
+		t.Errorf("the failing call was attempted %d times, want exactly 1", hits)
+	}
+}
+
+// An endpoint that stops answering is not called again either: the timeout
+// is a failure like any other, told once, in prose.
+func TestTimeoutIsProseAndNeverRetried(t *testing.T) {
+	st := newStub(t)
+	st.calls["complete"] = func(string, map[string]any) (any, string) {
+		time.Sleep(120 * time.Millisecond)
+		return map[string]any{"content": []map[string]any{{"type": "text", "text": "late"}}}, ""
+	}
+	c := connectStub(t, st, func(cfg *Config) { cfg.Timeout = 40 * time.Millisecond })
+
+	out := c.Call(context.Background(), "complete", `{"id":"7c4eacc0"}`)
+	if !strings.Contains(out, "not retried") {
+		t.Errorf("timeout prose %q must tell the model not to repeat the call", out)
+	}
+	if got := st.callsMade("complete"); got != 1 {
+		t.Errorf("complete was sent %d times across a timeout, want exactly 1", got)
+	}
+}
+
+// Connect against an address where nothing listens fails with a sentence a
+// startup line can use — and a caller that degrades past it still serves
+// chat (the startup tests in package main drive that half).
+func TestConnectDown(t *testing.T) {
+	dead := httptest.NewServer(nil)
+	url := dead.URL
+	dead.Close()
+
+	_, err := Connect(context.Background(), Config{BaseURL: url, TokenFile: tokenFile(t),
+		Timeout: time.Second, Warn: func(string, ...any) {}})
+	if err == nil {
+		t.Fatal("Connect to a closed port must fail")
+	}
+	if strings.Contains(err.Error(), "s3cret-token") {
+		t.Errorf("the token leaked into the error: %v", err)
+	}
+}
+
+// The catalog is refreshed when it has aged: a project added at the endpoint
+// becomes acceptable, and one removed stops being; a refresh that fails
+// keeps the old names standing and says so once, rather than refusing every
+// real project on a network blip.
+func TestCatalogRefresh(t *testing.T) {
+	st := newStub(t)
+	var extra []string
+	var mu sync.Mutex
+	st.calls["projects"] = func(string, map[string]any) (any, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		return map[string]any{"structuredContent": map[string]any{"projects": append([]string{"orc.man", "other.proj"}, extra...)}}, ""
+	}
+	agentFor := func(p string) []string {
+		if p == "new.proj" {
+			return []string{"mover"}
+		}
+		return []string{"coder"}
+	}
+	st.calls["agents"] = func(_ string, args map[string]any) (any, string) {
+		p, _ := args["project"].(string)
+		return map[string]any{"structuredContent": map[string]any{"agents": agentFor(p)}}, ""
+	}
+	st.calls["task_remove"] = func(string, map[string]any) (any, string) {
+		return map[string]any{"content": []map[string]any{{"type": "text", "text": "gone"}}}, ""
+	}
+	// Refuse new.proj while the catalog is young. The clock and the warn sink
+	// are wired through the Config so the age the client reads is the test's.
+	var warns []string
+	stubClock := &fakeNow{t: time.Now()}
+	c := connectStub(t, st, func(cfg *Config) {
+		cfg.RefreshAfter = time.Minute
+		cfg.Now = stubClock.Now
+		cfg.Warn = func(f string, v ...any) { warns = append(warns, fmt.Sprintf(f, v...)) }
+	})
+	if out := c.Call(context.Background(), "task_remove", `{"id":"x","project":"new.proj"}`); !strings.Contains(out, "not one of your orc.ai projects") {
+		t.Fatalf("new.proj must be refused before the refresh: %q", out)
+	}
+
+	mu.Lock()
+	extra = append(extra, "new.proj")
+	mu.Unlock()
+
+	stubClock.advance(2 * time.Minute)
+	c.RefreshIfStale(context.Background())
+	if out := c.Call(context.Background(), "task_remove", `{"id":"x","project":"new.proj"}`); strings.Contains(out, "not one of your orc.ai projects") {
+		t.Errorf("after the refresh new.proj must be accepted, got %q", out)
+	}
+	if len(warns) != 0 {
+		t.Errorf("a good refresh said: %v", warns)
+	}
+
+	// Now make the endpoint ill and age the catalog again: the refresh fails,
+	// the names read at the last success stand, and the failure is said once.
+	st.calls["projects"] = func(string, map[string]any) (any, string) { return nil, "operator is busy" }
+	stubClock.advance(2 * time.Minute)
+	c.RefreshIfStale(context.Background())
+	if len(warns) != 1 || !strings.Contains(warns[0], "the names read at the last success stand") {
+		t.Errorf("failed refresh warns = %v, want one line saying the old catalog stands", warns)
+	}
+	if out := c.Call(context.Background(), "task_remove", `{"id":"x","project":"new.proj"}`); strings.Contains(out, "not one of your orc.ai projects") {
+		t.Errorf("the stale-but-true catalog must keep new.proj acceptable: %q", out)
+	}
+}
+
+type fakeNow struct{ t time.Time }
+
+func (f *fakeNow) Now() time.Time          { return f.t }
+func (f *fakeNow) advance(d time.Duration) { f.t = f.t.Add(d) }
+
+// The streamable transport may answer a POST as one event-stream event; the
+// client reads that shape too — connect, list and call all through it.
+func TestEventStreamResponses(t *testing.T) {
+	st := newStub(t)
+	st.sse = true
+	st.calls["task_create"] = func(string, map[string]any) (any, string) {
+		return map[string]any{"structuredContent": map[string]any{"id": "b7", "summary": "Opened"}}, ""
+	}
+	c := connectStub(t, st, nil)
+	if out := c.Call(context.Background(), "task_create", `{"project":"orc.man","title":"x"}`); !strings.Contains(out, "Opened") {
+		t.Errorf("event-stream call = %q", out)
+	}
+}
+
+// A name the endpoint never listed is refused in prose without a request,
+// and arguments that are not a JSON object likewise.
+func TestUnknownNameAndBadArguments(t *testing.T) {
+	st := newStub(t)
+	c := connectStub(t, st, nil)
+	before := st.callsMade("")
+
+	out := c.Call(context.Background(), "drop_database", `{}`)
+	if !strings.Contains(out, "offers no command of that name") || !strings.Contains(out, "drop_database") {
+		t.Errorf("unknown name prose = %q", out)
+	}
+	out = c.Call(context.Background(), "task_remove", `[1,2]`)
+	if !strings.Contains(out, "not a JSON object") {
+		t.Errorf("bad arguments prose = %q", out)
+	}
+	if got := st.callsMade(""); got != before {
+		t.Errorf("refused name or bad arguments still sent %d requests, want none", got-before)
+	}
+}
+
+// A result carrying neither facts nor text is said plainly, in prose, and no
+// non-text block is passed through as data.
+func TestResultsWithNothingToRead(t *testing.T) {
+	st := newStub(t)
+	st.calls["task_remove"] = func(string, map[string]any) (any, string) {
+		return map[string]any{"content": []map[string]any{{"type": "text", "text": "   "}}}, ""
+	}
+	st.calls["task_assign"] = func(string, map[string]any) (any, string) {
+		return map[string]any{"content": []map[string]any{{"type": "image", "text": "iVBORw0KGgo="}}}, ""
+	}
+	c := connectStub(t, st, nil)
+	if out := c.Call(context.Background(), "task_remove", `{"id":"91bd0"}`); out != "task_remove: orc.ai accepted the call and returned no result to read." {
+		t.Errorf("empty result = %q", out)
+	}
+	out := c.Call(context.Background(), "task_assign", `{"id":"a11ce"}`)
+	if strings.Contains(out, "iVBORw0KGgo") {
+		t.Errorf("image bytes leaked into prose: %q", out)
+	}
+	if !strings.Contains(out, "[image not shown]") {
+		t.Errorf("non-text block not named: %q", out)
+	}
+}

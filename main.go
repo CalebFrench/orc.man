@@ -28,6 +28,7 @@ import (
 	"orc.man/internal/config"
 	"orc.man/internal/delivery"
 	"orc.man/internal/model"
+	"orc.man/internal/orcai"
 	"orc.man/internal/push"
 	"orc.man/internal/server"
 	"orc.man/internal/store"
@@ -393,6 +394,17 @@ func serve(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 
+	// And so are the two orc.ai keys, checked the same way and for the same
+	// reason: an address that is not a URL, and a token file that is missing,
+	// group-readable, or empty, are mistakes in files, and the person who has
+	// to edit them reads the refusal naming the key or the file — before the
+	// data dir is opened and before the router is asked anything. An unset
+	// orcai.base_url is not a mistake and passes: that is orc.ai not being
+	// configured, which gets its own startup line below rather than a refusal.
+	if err := orcai.CheckConfig(cfg.OrcAI.BaseURL, cfg.OrcAI.TokenFile); err != nil {
+		return err
+	}
+
 	// And if the router is there to be asked, it is asked whether it carries the
 	// default model with a context length on its entry. A router that does not
 	// answer at boot is not a mistake in a file — it may be restarting after this
@@ -437,6 +449,30 @@ func serve(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 
+	// The orc.ai operator endpoint: the MCP endpoint the ticket tools call.
+	// One line at start says where this server stands with it — not
+	// configured, or configured and refused — because a person who later asks
+	// the model to close a ticket and hears "no such tool" will look for
+	// exactly that line, and it is said once, at the start, never per turn.
+	// Neither case stops the chat: an orc.ai that is down may be back before
+	// the next message, and a phone still needs the assistant it called;
+	// what is missing are the ticket tools, and the line names them.
+	var tickets *orcai.Client
+	if strings.TrimSpace(cfg.OrcAI.BaseURL) == "" {
+		log.Print("orc.man: orc.ai not configured (orcai.base_url is unset): the ticket tools are not offered")
+	} else if tc, err := orcai.Connect(ctx, orcai.Config{BaseURL: cfg.OrcAI.BaseURL, TokenFile: cfg.OrcAI.TokenFile}); err != nil {
+		log.Printf("orc.man: the orc.ai operator endpoint at %s could not be put to use: %v; the ticket tools are not offered",
+			cfg.OrcAI.BaseURL, err)
+	} else {
+		tickets = tc
+		// The turn's tools grow by exactly the commands the endpoint lists,
+		// named as the endpoint names them; the getter is what keeps a later
+		// catalog refresh visible to the next turn without any restart.
+		mc.SetExtraTurnTools(tc.Tools)
+		log.Printf("orc.man: orc.ai operator endpoint %s: %d ticket tools offered; projects: %s",
+			cfg.OrcAI.BaseURL, len(tc.Tools()), strings.Join(tc.ProjectNames(), ", "))
+	}
+
 	// The listener is opened here, not inside ListenAndServe, so a bind failure
 	// is reported before anything claims the server is up, and so an address on
 	// port 0 reports the port it actually got.
@@ -445,7 +481,7 @@ func serve(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("listen %s: %w", cfg.Server.Listen, err)
 	}
 
-	handler, notifier, pushNotifier, timerScheduler := newMux(cfg, dataDir, mc, tokens, strategy, passwordHash, pushKeys)
+	handler, notifier, pushNotifier, timerScheduler := newMux(cfg, dataDir, mc, tokens, strategy, passwordHash, pushKeys, tickets)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -712,7 +748,8 @@ func modelClient(cfg config.Config) (*model.Client, error) {
 // assembled: a path carrying "." or ".." is refused before ServeMux can clean
 // it into the path of something else and redirect — see static.go.
 func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.Tokens,
-	strategy compact.Strategy, passwordHash string, pushKeys *push.Keys) (http.Handler, *delivery.Notifier, *push.Notifier, *timers.Scheduler) {
+	strategy compact.Strategy, passwordHash string, pushKeys *push.Keys,
+	tickets *orcai.Client) (http.Handler, *delivery.Notifier, *push.Notifier, *timers.Scheduler) {
 	mux := http.NewServeMux()
 	st := store.New(dataDir)
 	notifier := delivery.New(st)
@@ -733,6 +770,13 @@ func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.T
 	timerScheduler.Notify = pushNotifier.NotifyTimer
 	srv := server.New(st, mc)
 	srv.Timers = timerScheduler
+	// The ticket wiring, handed to the turn through the narrow TicketRunner
+	// interface. The nil of the typed pointer is checked here rather than
+	// stored as an interface's non-nil nil: no wiring, and a call naming a
+	// ticket command reads the way a call to a never-offered function reads.
+	if tickets != nil {
+		srv.Tickets = tickets
+	}
 	srv.Tokens = tokens
 	srv.Web = webFS
 	srv.Deliver = notifier

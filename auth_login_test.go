@@ -73,7 +73,7 @@ func loginMux(t *testing.T, dir, hash string, trust bool) (http.Handler, *authz.
 	if err != nil {
 		t.Fatalf("LoadOrCreateKeys: %v", err)
 	}
-	h, _, _, _ := newMux(cfg, dir, mc, tokens, strategy, hash, pushKeys)
+	h, _, _, _ := newMux(cfg, dir, mc, tokens, strategy, hash, pushKeys, nil)
 	return server.RejectDotSegments(h), tokens
 }
 

@@ -171,6 +171,17 @@ type Server struct {
 	// behaves exactly as it did before timers existed.
 	Timers *timers.Scheduler
 
+	// Tickets is the orc.ai operator endpoint the ticket tools call: the
+	// *orcai.Client main.go connects at startup, wired the way Timers is.
+	//
+	// nil — orc.ai not configured, or not reachable when the process started,
+	// which is the case the startup log line announces — leaves the ticket
+	// tools undeclared and unrunnable: a call naming one of the endpoint's
+	// commands takes the path a call to a function this server never offered
+	// always took, the reply stored as text with the log line naming it. Chat
+	// itself runs identically without it; see tickets.go.
+	Tickets TicketRunner
+
 	// Warn receives one line per failure a person is told about in general
 	// terms only — the store's detail, which may quote a path, is for the log.
 	// Defaults to log.Printf; set it (tests, or a caller with its own logger)
@@ -849,6 +860,12 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, author stri
 	// yet: see the note on the order above.
 	messages = append(messages, transcript.Message{Role: store.RoleUser, Content: content})
 
+	// The catalog check a turn's start makes when ticket tools are wired, and
+	// a timestamp subtraction when they are not: a command this turn goes on
+	// to call is then checked against project and agent names read minutes
+	// ago, not against the ones read at process start (see TicketRunner).
+	s.refreshTickets(r.Context())
+
 	if body.Stream {
 		// The same call and the same turn, answered through an ndjson body that
 		// commits at the first delta and terminates once; the doc comment on
@@ -913,7 +930,7 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, author stri
 	// timer pending, unheard-of by the log, because a buffer nobody flushes
 	// goes where the errored turn goes).
 	tl := &timerRounds{}
-	reply, err = s.resolveTimerCalls(r.Context(), conversation, meta.DeviceZone, tl, messages, reply,
+	reply, err = s.resolveToolCalls(r.Context(), conversation, meta.DeviceZone, tl, messages, reply,
 		func(ctx context.Context, msgs []transcript.Message) (*model.Reply, error) {
 			return s.Model.Complete(ctx, model.Request{Model: meta.Model, Conversation: conversation, Messages: msgs})
 		})
@@ -1043,15 +1060,20 @@ func (s *Server) appendTurn(id string, reply *model.Reply) (store.Entry, bool, e
 
 	call, ok := model.AskUserCall(reply.ToolCalls)
 	if !ok {
-		if anyTimerCall(reply.ToolCalls) {
-			// The timer tools are offered and were recognised; reaching here
-			// means resolveTimerCalls did not run them — its round limit ran
-			// out, or no scheduler is wired. Either way this is not the mistake
-			// below, and a log line calling set_timer "not a tool this
-			// application offers" would send a reader hunting a config that is
-			// not wrong.
+		if names := s.recognizedCallNames(reply.ToolCalls); len(names) > 0 {
+			// The calls are offered and were recognised; reaching here means
+			// resolveToolCalls did not run them — its round limit ran out, an
+			// offer stood beside them, or the wiring for that kind is not in.
+			// Either way this is not the mistake below, and a log line calling
+			// set_timer "not a tool this application offers" after the
+			// application offered it would send a reader hunting a config that
+			// is not wrong. Timer names count as recognised whether or not a
+			// scheduler is wired — the application offers them either way —
+			// while a ticket command is only recognised where an endpoint
+			// listed it: an unwired server never offered one, and a name from
+			// somewhere else is exactly the mistake below.
 			s.warnf("conversation %s: the model's call to %s was not run; storing what it said as text",
-				id, droppedTimerCallsLine(reply.ToolCalls))
+				id, strings.Join(names, ", "))
 		} else {
 			s.warnf("conversation %s: the model called %s, which is not a tool this application offers; "+
 				"storing what it said as text", id, calledNames(reply.ToolCalls))

@@ -420,6 +420,43 @@ restart, and either can be cancelled by id — one list, one cancel path, one fa
   log, no notification, no line. Cancelling a timer whose conversation is gone is the same quiet
   no-pending-id refusal.
 
+## Tickets (orc.ai)
+
+The mailbox is a phone into somebody's work, and much of that work lives in orc.ai: tickets opened,
+assigned, merged, dropped. With `orcai.base_url` set, the model can do that work from an ordinary
+conversation, through tools discovered from the orc.ai operator endpoint rather than typed into
+this repository: the endpoint's own `tools/list` is the ticket tools, **named exactly as the
+endpoint names its commands** — `task_create`, `complete`, whatever it offers the day it is asked —
+so an endpoint that gains a command gains it here with no rebuild, and an endpoint that renames one
+takes the old name away.
+
+- **What a turn does with them.** A ticket call is a server-run call, routed the way a timer call
+  is: the call is made here, its result goes back to the model as a tool result, and the model
+  answers afterwards in the same turn. `ask_user` still outranks it — a reply that asks the person
+  a question *and* calls `complete` makes the offer and leaves the ticket where it is, and the log
+  says so — and ticket calls share one round budget with timer calls, so a model stuck in a
+  tool-call loop ends at the same four rounds either way.
+- **Prose, not payloads.** The result the model hears and the line the log keeps are the same
+  human-readable sentence: `complete` opens with its verdict — merged, or not merged and why, with
+  the project's own checks under it — and nothing else about orc.ai's reply shape survives into
+  the conversation. Raw JSON from the endpoint never reaches a phone.
+- **Refused before a byte leaves.** Two of the endpoint's commands, `projects` and `agents`, are
+  read at start and re-read occasionally; an endpoint that lists neither is refused as an orc.ai
+  at all, because the guardrails are what they feed. A call naming a project the person does not
+  operate, or an agent the named project does not run, is refused locally, with the real choices
+  listed, and the refusal says plainly that nothing was sent. An endpoint without the two catalog
+  commands would make that refusal impossible to honour, which is why it is not connected.
+- **Once is the rule.** A ticket call is made exactly once and never retried, `complete` and
+  `task_remove` least of all: a write that failed on the wire may have landed anyway, and repeating
+  it on a model's second breath would do orc.ai's work with nobody's authority. Failures arrive as
+  prose carrying orc.ai's own reason and the instruction not to send it again.
+- **Starting without it.** An unset `orcai.base_url` is not a mistake and passes; the start logs
+  one line saying orc.ai is not configured and the ticket tools are not offered. An endpoint that
+  cannot be reached or put to use logs one line naming it and the reason, and starts the same way:
+  the chat does not depend on the ticket desk. A token file that exists but cannot be trusted —
+  not mode 0600, or empty — is different: that is a config mistake with an answer, and the start
+  refuses it before the listener opens.
+
 ## Projection for the model
 
 One pure function — `transcript.Project(entries)` — turns the log into the messages of one model
@@ -743,6 +780,12 @@ push:
   vapid_key_file: ""              # the VAPID keypair; empty means <data_dir>/vapid.json, minted
                                   # on first start and never rotated silently, see "Receiving offers"
   subject: mailto:you@example.com # the contact VAPID tokens carry as `sub`; replace it in production
+orcai:
+  base_url: ""                    # the orc.ai operator endpoint whose commands become the ticket
+                                  # tools; empty means orc.ai is not used, see "Tickets (orc.ai)"
+  token_file: ""                  # a file holding the bearer token for that endpoint, mode 0600
+                                  # or the start is refused; the token itself never goes in this
+                                  # file — an orcai.token key is refused, unread, as a mistake
 ```
 
 Precedence is flag, then environment, then file, then built-in default. One YAML document per
@@ -786,6 +829,17 @@ password still just starts, because that is one user at their own machine.
 for the cookie's `Secure` flag, for the scheme `/health` reports, and for which address the login
 throttle counts. False is the safe answer and the default: a client cannot claim `https` to a
 plain-http listener and be handed a cookie it would then only send to a real one.
+
+`orcai.base_url` and `orcai.token_file` are the whole of the orc.ai wiring, and the token belongs
+on the second one only. `orcai.token_file` must name a file that exists, holds a non-empty token,
+and is readable by nobody but its owner — mode 0600, checked rather than hoped for, because a
+readable token is a published token and the file's mode is the only promise about it a config
+loader can keep. Writing the token into the config itself is refused the same way a typo is: an
+`orcai.token` key is an error before the file is decoded, naming the key and pointing at
+`orcai.token_file`, because a key that would hold the secret in the clear is the one key this
+server will never read, and it should not survive the edit that introduced it. Both keys empty —
+the default — is orc.ai simply not configured: no request is ever made to any orc.ai, and the only
+trace is the start's one line saying the ticket tools are not offered. See "Tickets (orc.ai)".
 
 `data_dir` is created 0700 and holds `orc.man.lock`, removed on clean exit, so a second server on
 the same data dir refuses to start and reports the pid in the lock instead of working on the same
@@ -1018,7 +1072,7 @@ the zip the Go distribution carries — with `ZONEINFO` pointing at it, because 
 `/usr/share/zoneinfo` of its own and a reminder for `Europe/Berlin` resolves through
 `time.LoadLocation` — `/etc/orc.man/config.yaml` and an empty `/data`. Nothing else: no shell, no
 package manager, no toolchain. Measured on linux/amd64 with the Go version `go.mod` pins: the
-stripped static binary is 8,806,560 bytes — a test rebuilds it with the Dockerfile's own build
+stripped static binary is 8,978,592 bytes — a test rebuilds it with the Dockerfile's own build
 line and holds this sentence near the result — and the builder's CA bundle, the 408,467-byte
 zoneinfo zip and the shipped config add around 0.6 MiB between them; the final stage is about 9.1 MiB uncompressed
 and nearer 3.9 MiB once gzipped — a zip inside a layer does not compress again. docker is not installed
