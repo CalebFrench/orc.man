@@ -450,6 +450,27 @@ takes the old name away.
   `task_remove` least of all: a write that failed on the wire may have landed anyway, and repeating
   it on a model's second breath would do orc.ai's work with nobody's authority. Failures arrive as
   prose carrying orc.ai's own reason and the instruction not to send it again.
+- **Nothing changes without a person.** The named reads — `status`, `task_show`, `watch`, `agents`,
+  `project_list`, `file_read`, `file_grep` — run free; every other command, including ones this
+  client has never seen, stops before it runs. The model gets a tool result opening `not executed`
+  naming the tool, the turn answers on without waiting, and the ask lands in the conversation's
+  own meta: tool, exact arguments, project/ticket ref, created, deadline (`approvals.ask_expiry`,
+  30 m by default), state. It survives a restart and dies with the conversation, and a reconnecting
+  client reads the outstanding ones straight from `GET /v1/conversations/{id}`.
+- **Deciding is a person's route.** `POST /v1/conversations/{id}/pending/{action}/decision` with
+  `approve` or `decline` — the guarded, person-authenticated surface only: no tool dispatches
+  there, the source-token surface does not carry it, and a model's "yes, approve it" is a sentence,
+  not an approval. Approval runs exactly the stored arguments — the record is settled and its
+  result becomes a conversation line; a changed field is a different action needing its own ask.
+  One decision wins per ask (a second is refused), an expired one is not runnable by anyone (410,
+  and the conversation hears it went stale), and an ask allowed but left mid-flight by a dying
+  process is said at startup, not re-sent.
+- **Standing allows, with a floor.** `POST /v1/conversations/{id}/grants` (and `DELETE` to undo)
+  allows one tool for the rest of that chat, visible in the transcript; `complete` and
+  `project_add` — plus whatever `approvals.never_grantable` adds — can never be granted, and an
+  addition to that set outranks a grant made before it. The endpoint's own `tools/list` annotations
+  can only tighten this: `destructiveHint: true` forces an ask even for a named read, and a
+  `readOnlyHint: true` on a known write changes nothing and is logged as the contradiction it is.
 - **Starting without it.** An unset `orcai.base_url` is not a mistake and passes; the start logs
   one line saying orc.ai is not configured and the ticket tools are not offered. An endpoint that
   cannot be reached or put to use logs one line naming it and the reason, and starts the same way:
@@ -786,6 +807,12 @@ orcai:
   token_file: ""                  # a file holding the bearer token for that endpoint, mode 0600
                                   # or the start is refused; the token itself never goes in this
                                   # file — an orcai.token key is refused, unread, as a mistake
+approvals:
+  ask_expiry: 30m                 # how long an unanswered ask to run a changing tool stays runnable;
+                                  # unset means 30m, and a decision past the deadline answers 410
+  never_grantable: []             # extra tools no per-conversation allow may cover, beside the
+                                  # built-in complete and project_add; the list adds to that set
+                                  # and can take nothing from it
 ```
 
 Precedence is flag, then environment, then file, then built-in default. One YAML document per
@@ -874,7 +901,11 @@ with every message. A zone this server can load is recorded on the conversation
 it cannot load is refused with a log line and the previous record stands, and the message is
 answered either way. `POST
 /v1/conversations/{id}/answers` is the person's other write and carries the two ids of a choice;
-`POST /v1/offers/{id}/redeliver` is the held delivery's manual retry, named by its offer id alone.
+`POST /v1/conversations/{id}/pending/{action}/decision` is the third, and the only door to a waiting
+tool call — `approve` runs exactly the stored action, `decline` buries it, and neither the source-token
+surface nor any model tool reaches it (see "Tickets (orc.ai)"). `POST /v1/conversations/{id}/grants`
+and `DELETE /v1/conversations/{id}/grants/{tool}` stand one tool up for, or drop it from, the rest of
+that chat. `POST /v1/offers/{id}/redeliver` is the held delivery's manual retry, named by its offer id alone.
 `DELETE /v1/conversations/{id}` throws one conversation away for good: 204 with no body — there is
 nothing left to describe — 404 for an id that names no conversation or cannot be one, and 409 naming
 the reason while a model turn runs in it or another delete holds it. The removal is one `RemoveAll`

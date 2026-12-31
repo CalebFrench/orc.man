@@ -36,6 +36,11 @@
   <p id="announce" class="visually-hidden" role="status" aria-live="polite"></p>
   <p id="status" class="status"></p>
   <button id="push" type="button" hidden>Turn on notifications for new offers</button>
+  <!-- The gate's waiting room: one line per call stopped before it changed
+       anything, with the buttons that answer it. It draws from the
+       conversation's own meta, so a page that reconnects and re-reads the
+       conversation finds the same asks standing where they were. -->
+  <section id="pending" aria-label="Waiting for your decision" hidden></section>
   <form id="composer">
     <!-- The jump-to-latest control: app.js shows it whenever the view has left
          the bottom, hides it on arrival, and its tap is the page's own

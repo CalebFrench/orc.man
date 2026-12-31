@@ -22,6 +22,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"orc.man/internal/approvals"
 	"orc.man/internal/auth"
 	"orc.man/internal/authz"
 	"orc.man/internal/compact"
@@ -486,7 +487,7 @@ func serve(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("listen %s: %w", cfg.Server.Listen, err)
 	}
 
-	handler, notifier, pushNotifier, timerScheduler := newMux(cfg, dataDir, mc, tokens, strategy, passwordHash, pushKeys, tickets)
+	handler, notifier, pushNotifier, timerScheduler, askGate := newMux(cfg, dataDir, mc, tokens, strategy, passwordHash, pushKeys, tickets)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -518,6 +519,17 @@ func serve(ctx context.Context, cfg config.Config) error {
 	// due entirely while the process was down still rings once; one that had
 	// time left keeps the time it had.
 	go timerScheduler.Run(runCtx)
+
+	// The approval gate starts with the server for the same reasons the timer
+	// scheduler does — and its start is load-bearing in the same way: the
+	// first act is recovery, so an ask that was allowed and whose call the old
+	// process never finished says so in its conversation now. It is not sent
+	// again: a write that may have landed does not get repeated on the
+	// machine's own initiative. After that first walk the loop is the expiry
+	// sweep, and an ask nobody answered goes stale on it — a line in the
+	// conversation, not a silence.
+	askGate.RecoverInterrupted()
+	go askGate.Run(runCtx)
 
 	errs := make(chan error, 1)
 	go func() {
@@ -754,7 +766,7 @@ func modelClient(cfg config.Config) (*model.Client, error) {
 // it into the path of something else and redirect — see static.go.
 func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.Tokens,
 	strategy compact.Strategy, passwordHash string, pushKeys *push.Keys,
-	tickets *orcai.Client) (http.Handler, *delivery.Notifier, *push.Notifier, *timers.Scheduler) {
+	tickets *orcai.Client) (http.Handler, *delivery.Notifier, *push.Notifier, *timers.Scheduler, *approvals.Manager) {
 	mux := http.NewServeMux()
 	st := store.New(dataDir)
 	notifier := delivery.New(st)
@@ -773,8 +785,19 @@ func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.T
 	// so set_timer works and nothing rings by itself.
 	timerScheduler := timers.New(dataDir, st)
 	timerScheduler.Notify = pushNotifier.NotifyTimer
+	// The change gate over the same store: a ticket call that changes anything
+	// asks the person before it runs, and the ask lives in that conversation's
+	// own meta — restart-proof, deleted with the conversation. The Run nobody
+	// starts here is serve's, the way the delivery loop's and the timer
+	// scheduler's are; a test of the endpoints gets the gate wired and idle.
+	askGate := approvals.New(st, cfg.Approvals.AskExpiry.Std(), cfg.Approvals.NeverGrantable)
 	srv := server.New(st, mc)
 	srv.Timers = timerScheduler
+	srv.Approvals = askGate
+	// The gate's voice is the server's: expiry and interrupted-allow lines are
+	// conversation prose, and the server is who writes conversation prose.
+	askGate.OnExpired = srv.AnnounceExpired
+	askGate.OnInterrupted = srv.AnnounceInterrupted
 	// The ticket wiring, handed to the turn through the narrow TicketRunner
 	// interface. The nil of the typed pointer is checked here rather than
 	// stored as an interface's non-nil nil: no wiring, and a call naming a
@@ -810,5 +833,5 @@ func newMux(cfg config.Config, dataDir string, mc *model.Client, tokens *authz.T
 			dataDir, cfg.Model.Default,
 			server.RequestScheme(r, cfg.Server.TrustProxyHeaders), cfg.Server.TrustProxyHeaders)
 	})
-	return server.RejectDotSegments(mux), notifier, pushNotifier, timerScheduler
+	return server.RejectDotSegments(mux), notifier, pushNotifier, timerScheduler, askGate
 }

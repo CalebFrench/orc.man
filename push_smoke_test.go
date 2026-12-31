@@ -194,7 +194,7 @@ func TestSubscriptionSmokeThroughThePageScript(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compaction strategy: %v", err)
 	}
-	h, _, _, _ := newMux(cfg, dataDir, mc, authz.NewTokens(dataDir), strategy, "", pushKeys, nil)
+	h, _, _, _, _ := newMux(cfg, dataDir, mc, authz.NewTokens(dataDir), strategy, "", pushKeys, nil)
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 

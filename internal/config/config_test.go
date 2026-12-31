@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +40,7 @@ func TestNoConfigFileIsNotAnError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load of a missing file: %v", err)
 	}
-	if got != Default() {
+	if !reflect.DeepEqual(got, Default()) {
 		t.Errorf("missing file gave %+v, want the defaults %+v", got, Default())
 	}
 }
@@ -51,7 +52,7 @@ func TestNoConfigPathAnywhereIsNotAnError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load with no path named: %v", err)
 	}
-	if got != Default() {
+	if !reflect.DeepEqual(got, Default()) {
 		t.Errorf("no path gave %+v, want the defaults %+v", got, Default())
 	}
 }
@@ -77,6 +78,10 @@ delivery:
 push:
   vapid_key_file: /etc/orc.man/vapid.json
   subject: mailto:ops@example.org
+approvals:
+  ask_expiry: 45m
+  never_grantable:
+    - project_archive
 `)
 
 	got, err := Load(path)
@@ -95,8 +100,9 @@ push:
 		Compaction: Compaction{Method: "text"},
 		Delivery:   Delivery{Attempts: AttemptsOf(3)},
 		Push:       Push{VapidKeyFile: "/etc/orc.man/vapid.json", Subject: "mailto:ops@example.org"},
+		Approvals:  Approvals{AskExpiry: Duration(45 * time.Minute), NeverGrantable: []string{"project_archive"}},
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Load gave %+v, want %+v", got, want)
 	}
 }
@@ -166,7 +172,7 @@ func TestEmptyFileIsTheDefaults(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Load: %v", err)
 			}
-			if got != Default() {
+			if !reflect.DeepEqual(got, Default()) {
 				t.Errorf("Load gave %+v, want the defaults %+v", got, Default())
 			}
 		})
@@ -371,7 +377,7 @@ func TestHarnessConfigInTheWorkingDirectoryIsIgnored(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Load with %s present in %s: %v (%s)", filepath.Join(repo, "config.yaml"), repo, err, tc.why)
 			}
-			if got != Default() {
+			if !reflect.DeepEqual(got, Default()) {
 				t.Errorf("Load took values from the harness's ./config.yaml: %+v, want the defaults %+v", got, Default())
 			}
 			if p := DefaultPath(); p == filepath.Join(repo, "config.yaml") || p == "config.yaml" {

@@ -58,6 +58,7 @@ import (
 	"strings"
 	"time"
 
+	"orc.man/internal/approvals"
 	"orc.man/internal/auth"
 	"orc.man/internal/authz"
 	"orc.man/internal/compact"
@@ -182,6 +183,18 @@ type Server struct {
 	// itself runs identically without it; see tickets.go.
 	Tickets TicketRunner
 
+	// Approvals is the change gate: internal/approvals over the same store,
+	// wired the way Tickets is, and main.go wires it whenever the server can
+	// change anything at all.
+	//
+	// A gated call never reaches Tickets.Call: the model reads a tool result
+	// that starts "not executed", the ask waits in the conversation's meta for
+	// the person, and the decision routes run the stored bytes if they allow.
+	// nil leaves ticket calls running as they did before the gate existed —
+	// what a hand-assembled server (a test of something else) gets; no wiring
+	// main.go does has that hole.
+	Approvals *approvals.Manager
+
 	// Warn receives one line per failure a person is told about in general
 	// terms only — the store's detail, which may quote a path, is for the log.
 	// Defaults to log.Printf; set it (tests, or a caller with its own logger)
@@ -253,6 +266,15 @@ func (s *Server) Register(mux *http.ServeMux) {
 		{http.MethodGet, "/v1/conversations/{id}", s.guard(s.handleGet, false)},
 		{http.MethodPost, "/v1/conversations/{id}/messages", s.guard(s.handlePostMessage, true)},
 		{http.MethodPost, "/v1/conversations/{id}/answers", s.guard(s.handleAnswer, true)},
+		// One pending ask, decided by its id on the person's own authenticated
+		// surface — the guard's rules and nothing looser, because this is the one
+		// route that lets a call through that the model was stopped from making.
+		// There is no model-facing door to it: no tool dispatches here, and the
+		// source token surface does not carry it (see approval.go).
+		{http.MethodPost, "/v1/conversations/{id}/pending/{action}/decision", s.guard(s.handlePendingDecision, true)},
+		// A standing allow for one tool in this conversation, and its removal.
+		{http.MethodPost, "/v1/conversations/{id}/grants", s.guard(s.handleGrantAdd, true)},
+		{http.MethodDelete, "/v1/conversations/{id}/grants/{tool}", s.guard(s.handleGrantRevoke, true)},
 		// Throw one conversation away for good. State-changing in the guard's sense
 		// like every write: with a login configured it needs the session and the
 		// fetch header, and gets the 401 and the 403 those checks already hand out.
@@ -627,6 +649,16 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	if entries == nil {
 		entries = []store.Entry{}
 	}
+	// The asks are shown runnable, not merely stored: an expired ask whose
+	// sweep has not come round yet is not a thing this person can answer, and
+	// a reconnecting client offered one would click into a 410. The sweep
+	// still removes the row and says the stale line; this only declines to
+	// present what the deadline has already decided.
+	now := time.Now()
+	if s.Approvals != nil {
+		now = s.Approvals.Current()
+	}
+	meta.PendingActions = approvals.StillRunnable(meta.PendingActions, now)
 	s.replyJSON(w, http.StatusOK, transcriptBody{Meta: meta, Entries: entries})
 }
 
