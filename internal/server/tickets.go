@@ -13,6 +13,7 @@ import (
 	"context"
 	"strings"
 
+	"orc.man/internal/approvals"
 	"orc.man/internal/model"
 	"orc.man/internal/store"
 	"orc.man/internal/transcript"
@@ -50,6 +51,12 @@ type TicketRunner interface {
 	// most once per freshness window. Failures keep the old catalog standing
 	// and are the implementation's to log, never the turn's to fail on.
 	RefreshIfStale(ctx context.Context)
+
+	// ToolAnnotations reports the MCP hints the endpoint listed beside a name,
+	// and whether it listed the name at all. The approval gate reads it for the
+	// one direction hints are allowed to move it: tightening. A runner with
+	// nothing to say returns the zero Annotations and false.
+	ToolAnnotations(name string) (approvals.Annotations, bool)
 }
 
 // refreshTickets gives the ticket wiring its once-per-window catalog check at

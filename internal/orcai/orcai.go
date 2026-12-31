@@ -68,6 +68,7 @@ import (
 	"sync"
 	"time"
 
+	"orc.man/internal/approvals"
 	"orc.man/internal/model"
 )
 
@@ -225,14 +226,19 @@ type Client struct {
 	now     func() time.Time
 	warn    func(format string, v ...any)
 
-	mu         sync.Mutex
-	tools      []model.Tool         // declarations, sorted by name — a stable prefix
-	known      map[string]bool      // the same names, for IsTicketTool
-	agents     map[string][]string  // project → the agents it runs, read when first named
-	agentRead  map[string]time.Time // when each list above was read, for its age
-	fetched    time.Time            // when the tool set was last read
-	refreshing bool                 // one refresh walk at a time; the second returns
-	id         int                  // JSON-RPC request id counter
+	mu    sync.Mutex
+	tools []model.Tool    // declarations, sorted by name — a stable prefix
+	known map[string]bool // the same names, for IsTicketTool
+	// anns holds what tools/list said beside each name — the endpoint's own hints
+	// about what calling it does. The approval gate reads it: a hint can tighten
+	// what needs approval, and a hint contradicting the gate's own table is a
+	// line worth having read. It is never the table.
+	anns       map[string]approvals.Annotations // per name: the hints as listed
+	agents     map[string][]string              // project → the agents it runs, read when first named
+	agentRead  map[string]time.Time             // when each list above was read, for its age
+	fetched    time.Time                        // when the tool set was last read
+	refreshing bool                             // one refresh walk at a time; the second returns
+	id         int                              // JSON-RPC request id counter
 
 	// sessionID is the Mcp-Session-Id the endpoint handed back at initialize, and
 	// the thing every request after it has to name. A server that is stateful — the
@@ -287,7 +293,7 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 	if err := c.initialize(ctx); err != nil {
 		return nil, err
 	}
-	tools, err := c.fetchAll(ctx)
+	tools, anns, err := c.fetchAll(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -297,6 +303,7 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 	for _, t := range tools {
 		c.known[t.Function.Name] = true
 	}
+	c.anns = anns
 	c.fetched = c.now()
 	c.mu.Unlock()
 	return c, nil
@@ -383,13 +390,19 @@ func (c *Client) dropSession() {
 // Project names are not read at all, and Connect no longer fails for their absence: the endpoint
 // refuses an unlisted project with the list, which is the answer a conversation wants in the
 // first place. See the note on AgentsCommand.
-func (c *Client) fetchAll(ctx context.Context) ([]model.Tool, error) {
+// The annotations arrive with the list and are kept for the approval gate: they
+// can tighten what needs approval and are refused when they try to loosen it. A
+// name the endpoint marks read-only that the gate's table knows is a write gets
+// its line on Warn here, once per refresh — the claim is heard, refused, and
+// recorded.
+func (c *Client) fetchAll(ctx context.Context) ([]model.Tool, map[string]approvals.Annotations, error) {
 	tools, err := c.listTools(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	decls := make([]model.Tool, 0, len(tools))
 	have := map[string]bool{}
+	anns := make(map[string]approvals.Annotations, len(tools))
 	for _, t := range tools {
 		decls = append(decls, model.Tool{
 			Type: "function",
@@ -400,18 +413,24 @@ func (c *Client) fetchAll(ctx context.Context) ([]model.Tool, error) {
 			},
 		})
 		have[t.Name] = true
+		a := approvals.ParseAnnotations(t.Annotations)
+		anns[t.Name] = a
+		if approvals.ContradictsKnownWrite(t.Name, a) {
+			c.warn("orcai: the endpoint lists %q with a read-only hint; this client knows it as a change, "+
+				"so approval stays required whatever the hint says", t.Name)
+		}
 	}
 	slices.SortFunc(decls, func(a, b model.Tool) int {
 		return strings.Compare(a.Function.Name, b.Function.Name)
 	})
 
 	if !have[AgentsCommand] {
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"the operator endpoint offers no %s command, so an agent name cannot be checked against the "+
 				"project it is being sent to before the call leaves; it is not driven from a conversation "+
 				"without it", AgentsCommand)
 	}
-	return decls, nil
+	return decls, anns, nil
 }
 
 // agentsFor reads the agents one project runs, from the endpoint, and caches the answer for as
@@ -458,10 +477,15 @@ func (c *Client) agentsFor(ctx context.Context, project string) ([]string, bool)
 // description and a JSON Schema for the arguments. The schema is kept raw
 // because the turn declares it onward unchanged — model.Schema carries the
 // subset a chat endpoint reads and decodes straight out of these bytes.
+// Annotations is the entry's optional MCP annotations object, kept raw and
+// parsed by approvals.ParseAnnotations when the gate asks — an endpoint that
+// spells it oddly must still be usable, and one that lists nothing gets the
+// zero hints, which is the table alone speaking.
 type listEntry struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	RawSchema   json.RawMessage `json:"inputSchema"`
+	Annotations json.RawMessage `json:"annotations,omitempty"`
 }
 
 func (e listEntry) inputSchema() model.Schema {
@@ -551,6 +575,18 @@ func (c *Client) IsTicketTool(name string) bool {
 	return c.known[name]
 }
 
+// ToolAnnotations returns the hints the endpoint listed beside name, and
+// whether it listed the name at all. The approval gate reads it: a destructive
+// hint tightens, and a read-only claim against a name the gate knows as a write
+// changes nothing — that claim was already heard and logged when the list was
+// read.
+func (c *Client) ToolAnnotations(name string) (approvals.Annotations, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	a, ok := c.anns[name]
+	return a, ok
+}
+
 // RefreshIfStale re-reads the tool set when it has aged past the freshness window, and does
 // nothing otherwise — so a turn's start can call it unconditionally and pays for it at most once
 // per window. A refresh that fails keeps the tool set read at the last success standing and says
@@ -576,7 +612,7 @@ func (c *Client) RefreshIfStale(ctx context.Context) {
 		return
 	}
 
-	tools, err := c.fetchAll(ctx)
+	tools, anns, err := c.fetchAll(ctx)
 
 	c.mu.Lock()
 	c.refreshing = false
@@ -589,6 +625,7 @@ func (c *Client) RefreshIfStale(ctx context.Context) {
 		for _, t := range tools {
 			c.known[t.Function.Name] = true
 		}
+		c.anns = anns
 	}
 	c.mu.Unlock()
 

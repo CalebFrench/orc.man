@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -243,7 +244,7 @@ func TestConfigFromFlags(t *testing.T) {
 		if healthcheck {
 			t.Error("with no flags the process is asked to serve, not to check")
 		}
-		if got != config.Default() {
+		if !reflect.DeepEqual(got, config.Default()) {
 			t.Errorf("config = %+v, want the defaults %+v", got, config.Default())
 		}
 	})
@@ -274,8 +275,11 @@ func TestConfigFromFlags(t *testing.T) {
 			// file that never mentions push still gets — push works out of the
 			// box, with the keypair minted into the data dir.
 			Push: config.Push{Subject: config.DefaultPushSubject},
+			// And so approvals.ask_expiry: the file that never mentions the gate
+			// still gets its half hour — an ask nobody answers dies on that.
+			Approvals: config.Approvals{AskExpiry: config.DefaultAskExpiry},
 		}
-		if got != want {
+		if !reflect.DeepEqual(got, want) {
 			t.Errorf("config = %+v, want %+v", got, want)
 		}
 	})
@@ -335,7 +339,7 @@ func TestHarnessConfigInTheWorkingDirectoryIsIgnored(t *testing.T) {
 			if err != nil {
 				t.Fatalf("configFromFlags with %s present: %v (%s)", filepath.Join(repo, "config.yaml"), err, tc.why)
 			}
-			if got != config.Default() {
+			if !reflect.DeepEqual(got, config.Default()) {
 				t.Errorf("the server took values from the harness's ./config.yaml: %+v, want the defaults %+v",
 					got, config.Default())
 			}
@@ -1248,7 +1252,7 @@ func newMuxWithModel(t *testing.T, cfg config.Config, dataDir string) http.Handl
 	// The notifier newMux wires is left unstarted: these tests ask the surface
 	// questions and never run the delivery loop. The tests that do drive deliveries
 	// start it themselves and say so.
-	h, _, _, _ := newMux(cfg, dataDir, mc, authz.NewTokens(dataDir), strategy, "", nil, nil)
+	h, _, _, _, _ := newMux(cfg, dataDir, mc, authz.NewTokens(dataDir), strategy, "", nil, nil)
 	return h
 }
 

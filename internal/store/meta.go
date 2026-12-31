@@ -91,6 +91,21 @@ type Meta struct {
 	// offer id. Storage does not interpret it; the notifier owns the lifecycle.
 	Deliveries map[string]Delivery `json:"deliveries,omitempty"`
 
+	// PendingActions are the tool calls waiting on the person's decision, oldest
+	// ask first. Storage keeps the value and interprets nothing — what a call must
+	// look like to still be askable, and what deciding one does, belongs to
+	// internal/approvals. They live here because they belong to exactly this
+	// conversation: meta.json is where a pending ask is when the server restarts,
+	// and deleting the conversation takes the asks with it.
+	PendingActions []PendingAction `json:"pending_actions,omitempty"`
+
+	// Grants are the tool names this conversation may run without asking again —
+	// per-conversation standing allows, one name each. Like the asks, storage only
+	// keeps the value; internal/approvals owns which names may be granted and what
+	// a grant unlocks. It disappears with the conversation, because the grant is
+	// "for the rest of this chat" and deleting the chat ends it.
+	Grants []string `json:"grants,omitempty"`
+
 	// NextSeq is the seq the next append gets, and it is load-bearing: it is not in
 	// the field list the ticket named, and a log's counter cannot be recovered from
 	// its lines alone. It lives here so a dropped tail line never frees its seq — the
@@ -141,6 +156,39 @@ type Compaction struct {
 	// still the one the request was measured against, and it is reported rather than
 	// corrected here — see internal/compact's note on the same figure.
 	HandoffTokens int `json:"handoff_tokens"`
+}
+
+// PendingAction is one tool call recorded and waiting for the person to allow or
+// decline it. The fields are the whole record: the tool name, the exact arguments
+// bytes as the model wrote them, the project or ticket ref they point at, the
+// conversation the ask belongs to, when it was asked, and when it stops being
+// runnable. Approval binds to what is stored here — a later call with a changed
+// field is a different action with its own id — so Arguments is kept as it
+// arrived and never re-encoded.
+//
+// State is "waiting" from the moment the ask is recorded and "running" once the
+// person has allowed it and the call is on its way out; a value this file does not
+// name is read as waiting. Decided asks leave the list entirely: a decline, an
+// execution or an expiry is a line in the log, not a row here.
+type PendingAction struct {
+	// ID names this ask alone; the decision route acts by it.
+	ID string `json:"id"`
+	// Tool is the command name as the endpoint spells it.
+	Tool string `json:"tool"`
+	// Arguments are the model's argument bytes, stored exactly and executed
+	// exactly — what was approved is what runs.
+	Arguments string `json:"arguments"`
+	// Ref is the project or ticket the call points at, read off the arguments for
+	// the human line and the audit; empty when the arguments name neither.
+	Ref string `json:"ref,omitempty"`
+	// Conversation is the conversation the ask belongs to.
+	Conversation string `json:"conversation"`
+	// Created is when the ask was recorded; Expires when it stops being runnable.
+	// A pending ask nobody answers is not a held call forever.
+	Created time.Time `json:"created"`
+	Expires time.Time `json:"expires"`
+	// State is "waiting" or "running"; see the type note.
+	State string `json:"state,omitempty"`
 }
 
 // Delivery is the delivery record for one offer's answer. Status and retry counts

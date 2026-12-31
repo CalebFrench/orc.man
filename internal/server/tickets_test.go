@@ -22,6 +22,7 @@ import (
 	"sync"
 	"testing"
 
+	"orc.man/internal/approvals"
 	"orc.man/internal/fakeupstream"
 	"orc.man/internal/store"
 )
@@ -36,6 +37,7 @@ type fakeTickets struct {
 	result   func(name, arguments string) string
 	refresh  int
 	refreshP func() // extra behaviour at each turn start, for streaming tests
+	anns     map[string]string
 }
 
 type fakeTicketCall struct {
@@ -63,6 +65,28 @@ func (f *fakeTickets) Call(_ context.Context, name, arguments string) string {
 		return fn(name, arguments)
 	}
 	return name + ": done."
+}
+
+// ToolAnnotations answers the way the real runner does: what tools/list said
+// about the tool, if anything. Tests annotate with ann so the approval gate
+// sees the same contradiction and tightening the endpoint's list can give it.
+func (f *fakeTickets) ToolAnnotations(name string) (approvals.Annotations, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	raw, ok := f.anns[name]
+	if !ok {
+		return approvals.Annotations{}, false
+	}
+	return approvals.ParseAnnotations([]byte(raw)), true
+}
+
+func (f *fakeTickets) annotate(name, raw string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.anns == nil {
+		f.anns = map[string]string{}
+	}
+	f.anns[name] = raw
 }
 
 func (f *fakeTickets) RefreshIfStale(_ context.Context) {

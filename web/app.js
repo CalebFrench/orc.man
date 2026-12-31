@@ -58,6 +58,8 @@ const state = {
   entries: [], // what the store holds, in seq order
   liveOffer: "", // meta.live_offer: the one offer a click can still answer
   deliveries: {}, // meta.deliveries: how each offer's answer got back, by offer id
+  pending: [], // meta.pending_actions: calls stopped at the gate, waiting on this person
+  grants: [], // meta.grants: tools this chat may run without asking again
   conversations: [], // the list's rows: {id, title, updated, last}, touched newest first
   drawerOpen: false, // the left drawer; setDrawer is the only writer of this and of the DOM it means
   sending: false, // one turn at a time, because there is one log
@@ -81,6 +83,7 @@ const backdropEl = document.getElementById("backdrop");
 const mainEl = document.querySelector("main");
 const mastheadEl = document.getElementById("masthead");
 const newMessagesEl = document.getElementById("new-messages");
+const pendingEl = document.getElementById("pending");
 
 // ── The transcript's one scroll owner ──────────────────────────────────────
 //
@@ -662,6 +665,8 @@ async function refreshConversation() {
   state.entries = doc.entries || [];
   state.liveOffer = (doc.meta && doc.meta.live_offer) || "";
   state.deliveries = (doc.meta && doc.meta.deliveries) || {};
+  state.pending = (doc.meta && doc.meta.pending_actions) || [];
+  state.grants = (doc.meta && doc.meta.grants) || [];
   state.status = statusNote(doc.meta && doc.meta.last_prompt_tokens);
   render();
 }
@@ -701,7 +706,165 @@ function render() {
   if (following) scrollToLatest();
   statusEl.textContent = state.status;
   newChatBtn.disabled = state.sending;
+  renderPending();
   renderConversations();
+}
+
+// renderPending draws the asks the gate left waiting on this person's decision:
+// one line each — the tool, what it aims at, and until when it is runnable —
+// with the two buttons that answer it, and a third that stands the tool up for
+// the rest of the chat where that is even possible. The list is the store's
+// meta, so a reconnect that re-reads the conversation re-draws the same asks:
+// nothing here is a second copy of the truth, and an ask that expired while the
+// page slept stops showing the moment the conversation is read again.
+function renderPending() {
+  if (state.pending.length === 0) {
+    pendingEl.hidden = true;
+    pendingEl.replaceChildren();
+    return;
+  }
+  pendingEl.hidden = false;
+  pendingEl.replaceChildren(...state.pending.map(pendingRow));
+}
+
+// pendingRow is one ask: a sentence and its buttons. An ask already allowed and
+// on its way (state running) has no buttons — its decision was made — and says
+// so; the result line arrives in the transcript as soon as it is.
+function pendingRow(ask) {
+  const row = document.createElement("p");
+  row.className = "pending-ask";
+  const label = document.createElement("span");
+  label.className = "pending-label";
+  label.textContent = pendingLabel(ask);
+  row.append(label);
+  if (ask.state === "running") return row;
+
+  const busy = deciding !== "";
+  const approve = document.createElement("button");
+  approve.type = "button";
+  approve.textContent = "Approve";
+  approve.disabled = busy;
+  approve.addEventListener("click", () => decidePending(ask.id, "approve"));
+  const decline = document.createElement("button");
+  decline.type = "button";
+  decline.textContent = "Decline";
+  decline.disabled = busy;
+  decline.addEventListener("click", () => decidePending(ask.id, "decline"));
+  row.append(approve, decline);
+
+  if (!state.grants.includes(ask.tool)) {
+    const allow = document.createElement("button");
+    allow.type = "button";
+    allow.className = "pending-grant";
+    allow.textContent = "Allow " + ask.tool + " for this chat";
+    allow.disabled = busy;
+    allow.addEventListener("click", () => allowInChat(ask.tool));
+    row.append(allow);
+  }
+  return row;
+}
+
+// pendingLabel says the ask in one sentence: who, at what, until when. The
+// times are the browser's own — the deadlines were set by the server's clock
+// and shown for reading, not for arithmetic.
+function pendingLabel(ask) {
+  const what = ask.ref ? ask.tool + " for " + ask.ref : ask.tool;
+  if (ask.state === "running") {
+    return "Running: " + what + " — you allowed it.";
+  }
+  const until = clockTime(ask.expires);
+  return "Waiting for your decision: " + what + (until ? ", runnable until " + until : ".");
+}
+
+function clockTime(stamp) {
+  if (!stamp) return "";
+  const d = new Date(stamp);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+}
+
+// deciding holds the one decision request in flight, the way redeliver holds
+// its redelivery: one click one POST, and every other button knows a decision
+// is already on its way. The conversation it belongs to is claimed before the
+// request, because a decision that lands after a switch belongs to a screen
+// nobody is looking at.
+let deciding = "";
+
+// decidePending answers one ask with approve or decline. Afterwards the screen
+// is re-read rather than imagined: the approved call's result line, or the
+// decline's line, is the server's, appended to the conversation as part of the
+// decision, and the transcript must show that one and not a paraphrase of the
+// POST response.
+async function decidePending(askID, decision) {
+  if (deciding || !askID || state.sending) return;
+  const conversation = state.id;
+  deciding = askID + ":" + decision;
+  render();
+  try {
+    await api("POST",
+      "/v1/conversations/" + encodeURIComponent(conversation) + "/pending/" + encodeURIComponent(askID) + "/decision",
+      {decision});
+    if (state.id !== conversation) return;
+    await refreshConversation();
+  } catch (err) {
+    if (state.id !== conversation) return;
+    if (err.status === 404 || err.status === 409 || err.status === 410) {
+      // The store knows better than this screen: the ask was decided in
+      // another tab, or went stale while this page sat open. Re-read and
+      // show the truth the click missed, the way a 409 answer is handled.
+      try {
+        await refreshConversation();
+      } catch (reload) {
+        if (state.id === conversation) state.failure = "could not reload the conversation: " + describe(reload);
+      }
+    } else {
+      state.failure = "could not record the decision: " + describe(err);
+    }
+  } finally {
+    deciding = "";
+    if (state.id === conversation) render();
+  }
+}
+
+// allowInChat stands one tool up for the rest of this conversation: further
+// calls to it run without asking. It is a button on the person's own session,
+// never something the model can do; and where the tool may never be granted,
+// the server's refusal says that in its own sentence, which this page passes
+// on rather than pre-guessing the set.
+async function allowInChat(tool) {
+  if (deciding || !tool || state.sending) return;
+  const conversation = state.id;
+  deciding = "grant:" + tool;
+  render();
+  try {
+    await api("POST", "/v1/conversations/" + encodeURIComponent(conversation) + "/grants", {tool});
+    if (state.id !== conversation) return;
+    await refreshConversation();
+  } catch (err) {
+    if (state.id === conversation) state.failure = "could not allow " + tool + " for this chat: " + describe(err);
+  } finally {
+    deciding = "";
+    if (state.id === conversation) render();
+  }
+}
+
+// refreshPending re-reads just the asks and grants after a turn: a turn that
+// tried to change something left an ask waiting, and the buttons should be
+// there the moment the reply finishes. The transcript is not touched — the
+// turn's own lines are already on screen — only this panel's list is replaced
+// by the store's, and a failed read leaves the old one standing with a
+// console line, the way the conversation list's refresh does.
+async function refreshPending() {
+  const conversation = state.id;
+  try {
+    const doc = await api("GET", "/v1/conversations/" + encodeURIComponent(conversation));
+    if (state.id !== conversation) return;
+    state.pending = (doc.meta && doc.meta.pending_actions) || [];
+    state.grants = (doc.meta && doc.meta.grants) || [];
+    render();
+  } catch (err) {
+    console.warn("the pending asks did not reload: " + describe(err));
+  }
 }
 
 // renderConversations draws the list. A row shows the conversation's name and
@@ -783,6 +946,8 @@ async function deleteConversation(id) {
   state.entries = [];
   state.liveOffer = "";
   state.deliveries = {};
+  state.pending = [];
+  state.grants = [];
   state.status = "";
   state.failure = "";
   localStorage.removeItem(storageKey);
@@ -952,6 +1117,8 @@ async function openConversation(idHint) {
       state.entries = doc.entries || [];
       state.liveOffer = (doc.meta && doc.meta.live_offer) || "";
       state.deliveries = (doc.meta && doc.meta.deliveries) || {};
+      state.pending = (doc.meta && doc.meta.pending_actions) || [];
+      state.grants = (doc.meta && doc.meta.grants) || [];
       state.status = statusNote(doc.meta && doc.meta.last_prompt_tokens);
       return;
     } catch (err) {
@@ -965,6 +1132,8 @@ async function openConversation(idHint) {
   state.entries = [];
   state.liveOffer = "";
   state.deliveries = {};
+  state.pending = [];
+  state.grants = [];
 }
 
 // loadConversations refreshes the list. It runs at boot and after each turn —
@@ -1020,6 +1189,8 @@ async function selectConversation(id) {
     state.entries = doc.entries || [];
     state.liveOffer = (doc.meta && doc.meta.live_offer) || "";
     state.deliveries = (doc.meta && doc.meta.deliveries) || {};
+    state.pending = (doc.meta && doc.meta.pending_actions) || [];
+    state.grants = (doc.meta && doc.meta.grants) || [];
     state.failure = "";
     state.status = statusNote(doc.meta && doc.meta.last_prompt_tokens);
     localStorage.setItem(storageKey, id);
@@ -1061,6 +1232,8 @@ async function newConversation() {
     state.entries = [];
     state.liveOffer = "";
     state.deliveries = {};
+    state.pending = [];
+    state.grants = [];
     state.failure = "";
     state.status = statusNote();
     localStorage.setItem(storageKey, created.id);
@@ -1251,6 +1424,10 @@ async function send() {
     state.streaming = null;
     render();
     loadConversations();
+    // A turn that tried to change something left an ask waiting in the store;
+    // its buttons appear as soon as this line re-reads the conversation's
+    // meta, without waiting for anybody to reload the page.
+    refreshPending();
   }
 }
 

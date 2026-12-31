@@ -22,6 +22,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -98,6 +99,12 @@ const DefaultCompactionMethod = "tool"
 // reads, which is the entire point of the claim.
 const DefaultPushSubject = "mailto:you@example.com"
 
+// DefaultAskExpiry is approvals.ask_expiry: how long an unanswered ask to run a
+// changing tool stays runnable. Long enough for a person who stepped away to
+// come back and decide; short enough that a call nobody answered is not a
+// landmine waiting on the next distracted click.
+const DefaultAskExpiry = Duration(30 * time.Minute)
+
 // Config is everything the server is told, in the shape of the YAML file.
 type Config struct {
 	Server     Server     `yaml:"server"`
@@ -108,6 +115,7 @@ type Config struct {
 	Delivery   Delivery   `yaml:"delivery"`
 	Push       Push       `yaml:"push"`
 	OrcAI      OrcAI      `yaml:"orcai"`
+	Approvals  Approvals  `yaml:"approvals"`
 }
 
 // Server is how the process faces its host.
@@ -247,6 +255,23 @@ type OrcAI struct {
 	TokenFile string `yaml:"token_file"`
 }
 
+// Approvals is the gate on tools that change anything: every ticket call that
+// writes asks the person first, and these are the two dials the gate reads.
+// What may never be granted for a chat is not a dial: complete and project_add
+// are refused their grant by the gate itself; this section can add to that set
+// and can take nothing from it.
+type Approvals struct {
+	// AskExpiry is how long an unanswered ask stays runnable. A Go duration
+	// string or a number of seconds; unset is DefaultAskExpiry.
+	AskExpiry Duration `yaml:"ask_expiry"`
+
+	// NeverGrantable names extra tools no per-conversation grant may cover,
+	// beside the built-in complete and project_add. The list replaces on merge,
+	// which is what the built-ins survive: additions join them, they do not
+	// replace them.
+	NeverGrantable []string `yaml:"never_grantable"`
+}
+
 // Default is the built-in configuration: what Load returns when no source
 // supplies a value.
 func Default() Config {
@@ -262,6 +287,7 @@ func Default() Config {
 		Compaction: Compaction{Method: DefaultCompactionMethod},
 		Delivery:   Delivery{Attempts: AttemptsOf(DefaultDeliveryAttempts)},
 		Push:       Push{Subject: DefaultPushSubject},
+		Approvals:  Approvals{AskExpiry: DefaultAskExpiry},
 	}
 }
 
@@ -351,7 +377,10 @@ func (c *Config) mergeFile(path string) error {
 			}
 			return fmt.Errorf("config %s: %w", path, err)
 		}
-		if doc > 1 && f != (Config{}) {
+		// Deep-equal emptiness, not ==: Config carries a list now, and a
+		// struct containing one cannot be compared at all — a compiler	aid
+		// trap worth stepping around rather than dropping the check.
+		if doc > 1 && !reflect.DeepEqual(f, Config{}) {
 			return fmt.Errorf("config %s: document %d: orc.man reads one YAML document, "+
 				"so the keys after the first `---` would be ignored; merge them into the first one",
 				path, doc)
@@ -483,5 +512,11 @@ func (c *Config) merge(f Config) {
 	}
 	if f.OrcAI.TokenFile != "" {
 		c.OrcAI.TokenFile = f.OrcAI.TokenFile
+	}
+	if f.Approvals.AskExpiry != 0 {
+		c.Approvals.AskExpiry = f.Approvals.AskExpiry
+	}
+	if len(f.Approvals.NeverGrantable) > 0 {
+		c.Approvals.NeverGrantable = f.Approvals.NeverGrantable
 	}
 }

@@ -220,15 +220,21 @@ func (s *Server) resolveToolCalls(ctx context.Context, conversation, deviceZone 
 				}
 				continue
 			}
-			// A ticket command. Call answers in prose whatever happened — the
-			// rendered result, the local refusal of a project or agent this
-			// endpoint does not list (made before a byte left the process), or
-			// orc.ai's own reason — and it is made exactly once: a write that
-			// failed may have landed, and repeating it on the model's initiative
-			// would do orc.ai's work with nobody's authority. The prose is a
-			// tool result here and a stored readable line there; an unreachable
-			// orc.ai is a result the model tells the person about, never a 502.
-			text := s.Tickets.Call(ctx, call.Function.Name, call.Function.Arguments)
+			// A ticket command, gated: runTicketCommand judges it against
+			// internal/approvals and either runs it — free reads and calls this
+			// conversation holds a standing allow for included — or stops it, with
+			// a tool result whose first words are `not executed` and an ask
+			// waiting in the conversation for the person. A gated call never
+			// reaches the endpoint. What does reach it is answered in prose
+			// whatever happened — the rendered result, the local refusal of a
+			// project or agent this endpoint does not list (made before a byte left
+			// the process), or orc.ai's own reason — and it is made exactly once:
+			// a write that failed may have landed, and repeating it on the model's
+			// initiative would do orc.ai's work with nobody's authority. The prose
+			// is a tool result here and a stored readable line there; an
+			// unreachable orc.ai is a result the model tells the person about,
+			// never a 502.
+			text := s.runTicketCommand(ctx, conversation, call)
 			roundMsgs = append(roundMsgs, transcript.Message{
 				Role:       "tool",
 				Content:    text,

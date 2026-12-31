@@ -1891,13 +1891,15 @@ const announceEl = el("p", "announce");
 const statusEl = el("p", "status");
 const pushBtn = el("button", "push");
 pushBtn.hidden = true;
+const pendingEl = el("section", "pending");
+pendingEl.hidden = true;
 const composerEl = el("form", "composer");
 const newMessagesEl = el("button", "new-messages");
 newMessagesEl.hidden = true;
 const inputEl = el("textarea", "input");
 const sendBtn = el("button");
 composerEl.append(newMessagesEl, inputEl, sendBtn);
-mainEl.append(mastheadEl, chatTitleEl, transcriptEl, announceEl, statusEl, pushBtn, composerEl);
+mainEl.append(mastheadEl, chatTitleEl, transcriptEl, announceEl, statusEl, pushBtn, pendingEl, composerEl);
 
 const conversationsEl = el("div", "conversations");
 const drawerEl = el("nav", "drawer");
@@ -2620,6 +2622,44 @@ func TestViewportScrollBehaviourUnderNode(t *testing.T) {
 	} {
 		if got[step] != true {
 			t.Errorf("the scroll scenario failed at %s\n%s", step, out)
+		}
+	}
+}
+
+// The gate's waiting room in the page. The asks are the conversation's own
+// meta — pending_actions and grants — so a client that reconnects and re-reads
+// the conversation finds them; each one renders with the two buttons that
+// answer it and the third that stands a tool up for the chat; the decision
+// rides the person's guarded route with the fetch header api() already sends;
+// and a turn that left an ask behind re-reads the panel the moment the reply
+// ends, without anybody reloading.
+func TestClientShowsAndDecidesPendingAsks(t *testing.T) {
+	page, err := fs.ReadFile(webFS, "web/index.html")
+	if err != nil {
+		t.Fatalf("read the embedded page: %v", err)
+	}
+	app, err := fs.ReadFile(webFS, "web/app.js")
+	if err != nil {
+		t.Fatalf("read the embedded script: %v", err)
+	}
+	if !strings.Contains(string(page), `id="pending"`) {
+		t.Error(`index.html has no element id="pending" for the outstanding asks`)
+	}
+	for _, want := range []string{
+		`document.getElementById("pending")`, // the page and the script agree on the name
+		`doc.meta.pending_actions`,           // the asks come from the conversation's meta
+		`doc.meta.grants`,                    // and so do the standing allows
+		`"/decision"`,                        // one route per ask, decided by its id
+		`{decision}`,                         // the body says which button
+		`"/grants"`,                          // the standing allow, on the person's own surface
+		`renderPending()`,                    // drawn on every render
+		`refreshPending()`,                   // and re-read after each turn, unasked
+		`textContent = "Approve"`,            // the two buttons, in words
+		`textContent = "Decline"`,
+		`ask.state === "running"`, // and a call already allowed and running says so instead of buttoning
+	} {
+		if !strings.Contains(string(app), want) {
+			t.Errorf("app.js does not contain %q", want)
 		}
 	}
 }

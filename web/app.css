@@ -448,6 +448,45 @@ button:disabled {
   min-height: 1em;
 }
 
+/* The gate's waiting room, drawn above the composer where a person's eyes
+   already are before they send the next thing. A bordered block, one line per
+   ask: the sentence on the left, its buttons on the right, wrapping rather
+   than truncating on a phone. app.js hides the whole section when nothing
+   waits, so the rule that matters visually is the [hidden] the browser
+   already enforces. */
+#pending {
+  flex: 0 0 auto;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--app-bg);
+  padding: 0.4rem 0.6rem;
+  margin: 0 0 0.5rem;
+}
+
+.pending-ask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0.25rem 0;
+  font-size: 0.85rem;
+}
+
+.pending-label {
+  flex: 1 1 14rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pending-ask button {
+  padding: 0.25rem 0.7rem;
+  font-size: 0.8rem;
+}
+
+.pending-grant {
+  border-style: dashed;
+}
+
 /* The composer out of the scroll flow and on the bottom edge: flex 0 0 auto
    means it is never shrunk and never grows the column — the transcript gives
    up exactly the height the composer takes, textarea growth included, so the
