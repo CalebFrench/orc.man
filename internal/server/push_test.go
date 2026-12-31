@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"orc.man/internal/push"
+	"orc.man/internal/store"
 )
 
 // recordPusher is the push service a test programs.
@@ -469,4 +470,131 @@ func TestOfferRequestDoesNotWaitForPushDelivery(t *testing.T) {
 		t.Errorf("creating an offer took %s against a 250ms push service: the request waited for the push", elapsed)
 	}
 	waitPushes(t, rec, 1)
+}
+
+// A phone whose app is closed learns of a new ask exactly one bell later:
+// one notification for the one ask it is, naming the conversation it waits
+// in and the tool it waits on. A bell means "a decision is now owed" — so
+// the moment the gate records a new ask is its one and only ringing.
+func TestPendingAskRingsOneBellNamingConversationAndTool(t *testing.T) {
+	ts := newTestServer(t)
+	ts.withTickets("task_comment")
+	ts.withGate(time.Minute)
+	rec := ts.withPush()
+	ts.subscribePush("https://push.example/fm/ask")
+
+	conv := ts.mustCreate(nil)
+	arguments := `{"project":"orc.man","ticket":"7c4eacc0","body":"nice work"}`
+	ts.gateTurn(t, conv.ID, "task_comment", arguments)
+
+	waitPushes(t, rec, 1)
+	time.Sleep(100 * time.Millisecond)
+	if got := rec.count(); got != 1 {
+		t.Fatalf("%d bells for one recorded ask, want exactly 1", got)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal([]byte(rec.last().payload), &payload); err != nil {
+		t.Fatalf("the ask's payload is not JSON: %v", err)
+	}
+	as := ts.meta(conv.ID).PendingActions
+	if len(as) != 1 {
+		t.Fatalf("pending actions = %+v, want the one ask", as)
+	}
+	askID := as[0].ID
+	if payload["kind"] != "ask" {
+		t.Errorf("payload kind = %q, want ask: a phone tells the three bells apart on this field", payload["kind"])
+	}
+	if payload["conversation_id"] != conv.ID || payload["ask_id"] != askID {
+		t.Errorf("payload ids = %q/%q, want conversation %s and ask %s",
+			payload["conversation_id"], payload["ask_id"], conv.ID, askID)
+	}
+	if payload["tool"] != "task_comment" {
+		t.Errorf("payload tool = %q, want the tool the ask waits on", payload["tool"])
+	}
+	if payload["title"] != conv.Title {
+		t.Errorf("payload title = %q, want the conversation's %q", payload["title"], conv.Title)
+	}
+	if !strings.Contains(payload["prompt"], "task_comment") || !strings.Contains(payload["prompt"], "waiting") {
+		t.Errorf("payload prompt = %q, want a line naming the tool and the waiting", payload["prompt"])
+	}
+
+	// The same call attempted again while its ask waits reuses that ask —
+	// which already had its bell. A phone does not buzz afresh every time
+	// the model nudges the same stopped call.
+	ts.gateTurn(t, conv.ID, "task_comment", arguments)
+	time.Sleep(150 * time.Millisecond)
+	if got := rec.count(); got != 1 {
+		t.Errorf("%d bells after the waiting ask was reused, want the one it began with", got)
+	}
+
+	// Allowing it runs the stored call and closes the ask: an ending asks
+	// nothing, and the phone says nothing.
+	dec := ts.request(http.MethodPost, "/v1/conversations/"+conv.ID+"/pending/"+askID+"/decision",
+		map[string]string{"decision": "approve"})
+	if dec.Code != http.StatusOK {
+		t.Fatalf("approve = %d %s, want 200", dec.Code, dec.Body)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := rec.count(); got != 1 {
+		t.Errorf("%d bells after an approval, want the ask's single one", got)
+	}
+}
+
+// The other endings stay quiet too — decline, a decision found expired, the
+// sweep's stale line — and a genuinely new ask does ring again: the bell is
+// per ask, not per tool, and not per conversation. This is the "no bell on
+// decline, expiry, or a decision made in another tab" of the ticket; every
+// decision route lands in this server whichever tab clicked it, and none of
+// them asks anything of a phone.
+func TestEndingAnAskRingsNothingAndANewAskRings(t *testing.T) {
+	ts := newTestServer(t)
+	ts.withTickets("task_comment")
+	gate := ts.withGate(time.Minute)
+	rec := ts.withPush()
+	ts.subscribePush("https://push.example/fm/ask")
+
+	conv := ts.mustCreate(nil)
+	arguments := `{"project":"orc.man","ticket":"7c4eacc0","body":"nice work"}`
+	ts.gateTurn(t, conv.ID, "task_comment", arguments)
+	waitPushes(t, rec, 1)
+	askID := ts.meta(conv.ID).PendingActions[0].ID
+
+	decl := ts.request(http.MethodPost, "/v1/conversations/"+conv.ID+"/pending/"+askID+"/decision",
+		map[string]string{"decision": "decline"})
+	if decl.Code != http.StatusOK {
+		t.Fatalf("decline = %d %s, want 200", decl.Code, decl.Body)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := rec.count(); got != 1 {
+		t.Errorf("%d bells after a decline, want the declined ask's single one", got)
+	}
+
+	// A fresh call after the decline is a fresh ask — a new decision owed is
+	// a new bell, and a bell that only rang once per conversation's lifetime
+	// would leave the person never hearing about the second decision.
+	ts.gateTurn(t, conv.ID, "task_comment", arguments)
+	waitPushes(t, rec, 2)
+	if got := rec.last(); !strings.Contains(got.payload, `"ask"`) {
+		t.Errorf("the second bell is %q, want another ask payload", got.payload)
+	}
+
+	// Past the deadline, the decision path finds the ask stale: 410, the
+	// stale line in the conversation — and silence on the phone. A bell for
+	// a question that can no longer be answered rings for nobody.
+	askID = ts.meta(conv.ID).PendingActions[0].ID
+	gate.Now = func() time.Time { return time.Now().Add(time.Hour) }
+	exp := ts.request(http.MethodPost, "/v1/conversations/"+conv.ID+"/pending/"+askID+"/decision",
+		map[string]string{"decision": "approve"})
+	if exp.Code != http.StatusGone {
+		t.Fatalf("approving an expired ask = %d %s, want 410", exp.Code, exp.Body)
+	}
+	// And the sweep, which is the expiry nobody clicked for, speaks the same
+	// way: a transcript line, no bell.
+	ts.Server.AnnounceExpired(conv.ID, store.PendingAction{
+		ID: askID, Tool: "task_comment", Conversation: conv.ID,
+	})
+	time.Sleep(150 * time.Millisecond)
+	if got := rec.count(); got != 2 {
+		t.Errorf("%d bells after an expiry, want the two asks' and nothing for their endings", got)
+	}
 }

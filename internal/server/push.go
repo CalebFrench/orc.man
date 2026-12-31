@@ -29,6 +29,12 @@
 // arrived). Both call notifyOffer, which hands the identity of the offer to
 // the internal/push channel and returns — this request is over when the log
 // write is, not when the push services have answered.
+//
+// Asks reach it from exactly one place, and it is the moment an ask begins:
+// runTicketCommand, after the gate records a NEW action, calls notifyAsk on
+// the same hand-off terms. One recorded ask is one bell; rejections, reuses
+// of a waiting ask, declines, expiries and decisions call nothing, because a
+// bell is for the asking and not for the rest of an ask's life.
 
 package server
 
@@ -39,6 +45,7 @@ import (
 	"strings"
 
 	"orc.man/internal/push"
+	"orc.man/internal/store"
 )
 
 // maxPushSubscribeBytes bounds a subscription body. The endpoint alone may
@@ -215,4 +222,16 @@ func (s *Server) notifyOffer(conversationID, offerID string) {
 		return
 	}
 	s.Push.NotifyOffer(conversationID, offerID)
+}
+
+// notifyAsk hands one newly recorded ask to the push notifier, if this
+// server has one — the phone's bell for a decision that just started
+// waiting, naming the conversation and the tool. Like notifyOffer it is a
+// handoff and never a wait, and a server assembled without a push notifier
+// (every approval test that does not ask for one) rings nothing at all.
+func (s *Server) notifyAsk(conversationID string, action store.PendingAction) {
+	if s.Push == nil {
+		return
+	}
+	s.Push.NotifyAsk(conversationID, action.ID, action.Tool)
 }

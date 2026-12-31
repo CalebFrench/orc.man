@@ -214,6 +214,16 @@ that distinction is the first thing anybody chasing a silent notification needs.
 subscription stored logs nothing: nobody listening is the ordinary state of a server nobody has
 subscribed from yet.
 
+**An ask is one bell.** The gate's newly recorded ask notifies once, at the moment the gate records
+it: `{"kind": "ask", "title", "prompt", "conversation_id", "ask_id", "tool"}` — the conversation's
+title and a line naming the tool that waits on this person's decision, tagged with the `ask_id` so
+retries of one ask hold to one notification and no ask replaces the offer's or the timer's bell
+beside it. Endings ring nothing: decline, expiry, approval, the startup's interrupted line, and a
+re-attempt that reuses the waiting ask are all silent, and an ask found already decided, or
+deleted, between the recording and the delivery is dropped before its first byte — a bell for a
+question nobody any longer owes is the kind of noise that trains a person to ignore the phone that
+was trying to reach them.
+
 **The implementation is this project's own, on purpose.** The plan for this ticket named
 `golang.org/x/webpush` as the binary's third non-stdlib module. That module does not exist — the
 vanity path 404s at its own discovery endpoint, and the module proxy has no such path either — so
@@ -225,8 +235,8 @@ specification's own worked example, run through the shipped functions — and it
 loud what that implies for anyone tempted to swap a library in later: the interop tests here assert
 things about the bytes `internal/push` seals, and the day a library seals them they prove nothing.
 
-**The page.** `web/sw.js` carries the `push` listener — one notification per wake-up, tagged by
-offer — and the `notificationclick` listener, which focuses a window already on that
+**The page.** `web/sw.js` carries the `push` listener — one notification per wake-up, tagged by the
+offer's, timer's or ask's own id — and the `notificationclick` listener, which focuses a window already on that
 conversation, moves one that is on another, and opens `/?c=<id>` when there is no window at all;
 the boot honours that `?c=` ahead of `localStorage`, because the tap is the most recent thing this
 person did to this app. `web/app.js` asks in one of two ways: a permission this browser has
@@ -456,7 +466,15 @@ takes the old name away.
   naming the tool, the turn answers on without waiting, and the ask lands in the conversation's
   own meta: tool, exact arguments, project/ticket ref, created, deadline (`approvals.ask_expiry`,
   30 m by default), state. It survives a restart and dies with the conversation, and a reconnecting
-  client reads the outstanding ones straight from `GET /v1/conversations/{id}`.
+  client reads the outstanding ones straight from `GET /v1/conversations/{id}`. What the model is
+  told says only that: the ask waits, its id, and that only the person can allow it — never a
+  prompt that appeared or a notification that rang, because a sentence claiming somebody's screen
+  showed something is a lie whenever nobody is looking, and a model that believes a prompt is up
+  waits for an answer that was never asked for. And the ask arrives without anybody refreshing:
+  a turn streaming to an open page writes the new ask as a `{"pending_ask": ...}` line on that
+  very reply stream — the same record `meta.pending_actions` holds, at the moment the gate writes
+  it — and a phone with the app closed gets one Web Push bell for it (see "The sending" under
+  "Storage, notifications, auth").
 - **Deciding is a person's route.** `POST /v1/conversations/{id}/pending/{action}/decision` with
   `approve` or `decline` — the guarded, person-authenticated surface only: no tool dispatches
   there, the source-token surface does not carry it, and a model's "yes, approve it" is a sentence,
@@ -938,6 +956,10 @@ carried on to a new one, the new id (`compacted_into`) — see "Compaction".
 A body asking `{"content": ..., "stream": true}` gets that same turn arriving in pieces: the answer
 is `application/x-ndjson`, a `{"delta": "..."}` line per piece as it arrives, then exactly one
 terminal line — `{"entry": ...}`, `{"offer": ...}`, or `{"error": ...}` — and the body is over.
+Before that terminal line the body may also carry `{"pending_ask": ...}` lines — one per ask the
+approval gate records while the turn runs, the same record `meta.pending_actions` holds — so a
+person watching the reply is asked the moment the call stops rather than at the end of the turn;
+they are not terminal, and the one-terminal-line rule is unchanged.
 Every line is flushed as written, and the entry the stream ends with holds exactly the deltas
 concatenated: one turn, one append, whether the answer arrived whole or in thirty pieces. The
 person's message and the response head are committed together at the first delta, so a refusal

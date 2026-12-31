@@ -227,10 +227,12 @@ func (s *Server) runSourceTurn(convID string, res sources.Result) {
 	// the reply. The context is the background one this turn runs on by
 	// design — the configured model timeout bounds each call.
 	tl := &timerRounds{}
+	// A source turn has no person watching a connection: onAsk is nil, and
+	// the recorded ask reaches its person through the bell and the meta.
 	reply, err = s.resolveToolCalls(context.Background(), convID, meta.DeviceZone, tl, messages, reply,
 		func(ctx context.Context, msgs []transcript.Message) (*model.Reply, error) {
 			return s.Model.Complete(ctx, model.Request{Model: meta.Model, Conversation: convID, Messages: msgs})
-		})
+		}, nil)
 	if err != nil {
 		s.warnf("model turn for the event in conversation %s after a timer call: %v", convID, err)
 		return

@@ -962,10 +962,13 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, author stri
 	// timer pending, unheard-of by the log, because a buffer nobody flushes
 	// goes where the errored turn goes).
 	tl := &timerRounds{}
+	// No live connection to tell, so no onAsk: the ask this turn may record
+	// still lands in the meta, still gets its bell, and the page's post-turn
+	// read finds it.
 	reply, err = s.resolveToolCalls(r.Context(), conversation, meta.DeviceZone, tl, messages, reply,
 		func(ctx context.Context, msgs []transcript.Message) (*model.Reply, error) {
 			return s.Model.Complete(ctx, model.Request{Model: meta.Model, Conversation: conversation, Messages: msgs})
-		})
+		}, nil)
 	if err != nil {
 		s.replyUpstream(w, conversation, err)
 		return

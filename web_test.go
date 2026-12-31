@@ -2233,6 +2233,54 @@ function growDeepest(node) {
   const newest = transcriptEl.children[transcriptEl.children.length - 1];
   out.newestStillInViewAfterGrowth = atBottom() && overlapInView(newest) >= 20;
 
+  // 12. The gate's ask arrives on the reply channel itself: the pending_ask
+  //     line the server writes the moment it records a new ask puts the
+  //     panel and its buttons on screen while the turn is still streaming —
+  //     no reload, no tap, no waiting for the reply to finish. Before this
+  //     turn the panel is hidden, so a page that never learned of the ask
+  //     fails here rather than blinking.
+  out.noAskBeforeTheTurn = pendingEl.hidden === true;
+  inputEl.value = "draft the ticket, and mind the gate";
+  composerEl.dispatch("submit", {preventDefault() {}});
+  await settle();
+  lastStream.push(JSON.stringify({delta: "one moment — "}) + "\n");
+  await settle();
+  const ask = {
+    id: "aSk01", tool: "task_new", arguments: "{\"project\":\"orc.man\"}",
+    ref: "orc.man", conversation: lastStream.conversation,
+    created: "2026-01-01T00:00:00Z", expires: "2026-01-02T00:00:00Z", state: "waiting",
+  };
+  // The ask reaches the page only through the stream line: the meta mirror
+  // is deliberately NOT yet in place, so no read of the conversation could
+  // satisfy the two assertions below. A page that does not understand the
+  // line can only fail them — and if it aborts the stream over the line, the
+  // post-turn re-read it then performs finds no ask in meta, so the panel
+  // goes back to hidden and the failure still lands here.
+  lastStream.push(JSON.stringify({pending_ask: ask}) + "\n");
+  await settle();
+  out.askShownMidStream = pendingEl.hidden === false &&
+    pendingEl.textContent.includes("task_new");
+  out.askButtonsMidStream = pendingEl.children.length === 1 &&
+    pendingEl.children[0].children.some((b) => b.tagName === "BUTTON" && b.textContent === "Approve") &&
+    pendingEl.children[0].children.some((b) => b.tagName === "BUTTON" && b.textContent === "Decline");
+  // The reply carries on streaming over the ask, and the ask stays.
+  lastStream.push(JSON.stringify({delta: "the call is waiting on you."}) + "\n");
+  await settle();
+  out.askStillShownDuringTurn = pendingEl.hidden === false;
+  // The store has the ask now — the server recorded it before it told
+  // anyone — so the turn's closing meta re-read finds it, exactly as the
+  // entry mirror above stands for the transcript.
+  convos.get(lastStream.conversation).meta.pending_actions = [ask];
+  lastStream.push(JSON.stringify({
+    entry: {role: "assistant", content: "stopped at the gate; the ask waits for you"},
+  }) + "\n");
+  lastStream.close();
+  await settle(16);
+  // The turn's closing meta re-read — the page's standing post-turn state
+  // read — keeps the ask the stream announced rather than clearing it.
+  out.askSurvivesTheTurnEnd = pendingEl.hidden === false &&
+    pendingEl.textContent.includes("task_new");
+
   // A last word about what is on screen, for the failure report.
   out.transcriptTail = transcriptEl.children.slice(-3).map((c) => c.className + "|" +
     c.textContent.slice(0, 40));
@@ -2569,7 +2617,10 @@ func cssPx(t *testing.T, what, value string) float64 {
 //   - the keyboard records which mechanism it used — the honoured
 //     interactive-widget or the visualViewport fallback — and leaves the
 //     composer's bottom edge on the visible band either way, and a growing
-//     textarea shrinks the transcript without sliding the newest message off.
+//     textarea shrinks the transcript without sliding the newest message off;
+//   - an approval ask streamed mid-turn (the gate's pending_ask line) shows
+//     the panel and its buttons while the reply is still streaming, with no
+//     reload and no tap, and the turn's closing meta re-read keeps it.
 //
 // Node is a development check and not a dependency, exactly as in
 // sw_push_test.go and push_smoke_test.go: without it this skips.
@@ -2618,6 +2669,8 @@ func TestViewportScrollBehaviourUnderNode(t *testing.T) {
 		"keyboardResizesContentHonoured", "keyboardFallbackEngaged",
 		"composerBottomAboveKeyboard", "pinningReleasedWithKeyboard",
 		"growthShrinksTranscript", "newestStillInViewAfterGrowth",
+		"noAskBeforeTheTurn", "askShownMidStream", "askButtonsMidStream",
+		"askStillShownDuringTurn", "askSurvivesTheTurnEnd",
 		"done",
 	} {
 		if got[step] != true {
@@ -2648,6 +2701,8 @@ func TestClientShowsAndDecidesPendingAsks(t *testing.T) {
 	for _, want := range []string{
 		`document.getElementById("pending")`, // the page and the script agree on the name
 		`doc.meta.pending_actions`,           // the asks come from the conversation's meta
+		`line.pending_ask`,                   // and they arrive mid-turn on the reply stream itself
+		`addPendingAsk(line.pending_ask)`,    // merged into the panel the moment the line lands
 		`doc.meta.grants`,                    // and so do the standing allows
 		`"/decision"`,                        // one route per ask, decided by its id
 		`{decision}`,                         // the body says which button

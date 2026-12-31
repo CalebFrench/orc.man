@@ -1,8 +1,8 @@
 // Package push is Web Push: the browser subscriptions a person's PWA leaves
 // with this server, the VAPID key pair that signs requests to push services,
-// and the fan-out of one notification per offer — and one per fired timer,
-// whose body says so (see KindTimer and KindReminder) so a phone can tell
-// the three apart.
+// and the fan-out of one notification per offer — one per fired timer, and
+// one per approval ask the gate records, whose bodies say so (see KindTimer,
+// KindReminder and KindAsk) so a phone can tell the three apart.
 //
 // The shape follows what the browser half can actually do. A service worker
 // subscribes with the VAPID public key, the browser hands back an endpoint at
@@ -103,6 +103,33 @@ const KindTimer = "timer"
 // the tag already keeps them from stacking on each other.
 const KindReminder = "reminder"
 
+// KindAsk is what a pending approval ask's kind field holds — a gated tool
+// call stopped before it ran, waiting on the person's decision, naming the
+// conversation it waits in and the tool it waits on. It is the third and last
+// kind: an absent kind is an offer's question, "timer" and "reminder" are
+// bells that rang, "ask" is a decision owed. An ask is not an offer — it
+// answers no source, has no option list and no delivery ladder — which is
+// why it carries ask_id and tool where an offer carries offer_id and a
+// prompt of its own.
+const KindAsk = "ask"
+
+// AskPayload is what one pending-ask notification carries. The title is the
+// conversation's, read at delivery time the way an offer's is; the prompt is
+// the one sentence the record supports — the tool waits on this person's
+// decision — and tool repeats the name as a field so a phone can say what it
+// waits on without reading prose. ask_id is the tag: one ask is one
+// notification however many views or retries mention it, and ask ids are
+// minted apart from offer and timer ids, so the three never replace each
+// other.
+type AskPayload struct {
+	Kind           string `json:"kind"`
+	Title          string `json:"title"`
+	Prompt         string `json:"prompt"`
+	ConversationID string `json:"conversation_id"`
+	AskID          string `json:"ask_id"`
+	Tool           string `json:"tool"`
+}
+
 // TimerPayload is what one fired-row notification carries — timer or
 // reminder, the kind field saying which. Its prompt is the fired entry's own
 // line — `timer-up: "<label>"`, or the reminder-up line naming the zone and
@@ -141,6 +168,18 @@ const queueSize = 32
 type offer struct {
 	conversationID string
 	offerID        string
+}
+
+// pendingAsk names one ask the gate just recorded, by its conversation, its
+// id and the tool it waits on. The tool travels with the note the way a fired
+// row's text does — the gate is what knows which call stopped — so the
+// payload states the tool rather than re-deriving it. Whether the ask is
+// still waiting when the note is worked is re-read from meta, not assumed;
+// see deliverAsk.
+type pendingAsk struct {
+	conversationID string
+	askID          string
+	tool           string
 }
 
 // timerNote names one fired row by its conversation, its id, its kind, and
@@ -209,8 +248,10 @@ type Notifier struct {
 	// timerQueue is the same bargain as queue for fired timers: NotifyTimer
 	// hands a note over and returns, and one worker delivers. The two queues
 	// are separate so an offer's path is untouched by a timer's — and the
-	// other way round.
+	// other way round. The ask queue joins them on the same terms: a bell for
+	// a waiting decision never rides on, or delays, an offer's or a timer's.
 	timerQueue chan timerNote
+	askQueue   chan pendingAsk
 }
 
 // NewNotifier returns the notifier for one store and subscription set. The
@@ -224,6 +265,7 @@ func NewNotifier(st *store.Store, subs *Registry, p Pusher) *Notifier {
 		Pusher:     p,
 		queue:      make(chan offer, queueSize),
 		timerQueue: make(chan timerNote, queueSize),
+		askQueue:   make(chan pendingAsk, queueSize),
 	}
 }
 
@@ -272,6 +314,26 @@ func (n *Notifier) NotifyTimer(conversationID, timerID, kind, text string) {
 	}
 }
 
+// NotifyAsk hands one recorded ask to the queue and returns without waiting
+// for any network, exactly as NotifyOffer does its offers. It belongs at the
+// one moment an ask begins: the gate records it and calls this once. Not a
+// poll, not the same call attempted again while it waits (the ask that
+// already stands is the answer to that, and it already had its bell), and not
+// a decline, an expiry or a decision — those are ends of an ask rather than
+// askings.
+//
+// A full queue drops the notification with a warning. The ask itself is safe
+// in the conversation either way — it survives a restart and answers to its
+// id — and the line in the log says which one.
+func (n *Notifier) NotifyAsk(conversationID, askID, tool string) {
+	select {
+	case n.askQueue <- pendingAsk{conversationID: conversationID, askID: askID, tool: tool}:
+	default:
+		n.warnf("push of ask %s in conversation %s dropped: the push queue is full",
+			askID, conversationID)
+	}
+}
+
 // Run delivers until ctx ends: the one goroutine per server that turns
 // queued offers into pushes. A delivery that blocks for a minute delays the
 // offers queued behind it and nothing else.
@@ -284,8 +346,93 @@ func (n *Notifier) Run(ctx context.Context) {
 			n.deliver(ctx, o)
 		case t := <-n.timerQueue:
 			n.deliverTimer(ctx, t)
+		case a := <-n.askQueue:
+			n.deliverAsk(ctx, a)
 		}
 	}
+}
+
+// deliverAsk sends ask a to every stored subscription: one push per
+// subscription per ask, no retry, the same receipt-and-pruning bargain the
+// offer and timer paths strike.
+//
+// The note is checked against the conversation before anything goes out: the
+// ask must still be on the books and still waiting. A decision made between
+// the recording and this delivery — clicked in another tab, on another
+// screen, while this note sat in the queue — means the bell would ring for a
+// question that no longer exists, and bells like that train a person to
+// ignore the phone that is trying to reach them; an ask whose deadline passed
+// in the meantime is the same case on a clock. A conversation that has gone
+// missing between the gate and this delivery ends quietly, the way a deleted
+// timer's does: the delete was the person's decision.
+func (n *Notifier) deliverAsk(ctx context.Context, a pendingAsk) {
+	body, waiting, err := n.askBody(a)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return
+		}
+		n.warnf("push of ask %s: %v", a.askID, err)
+		return
+	}
+	if !waiting {
+		return
+	}
+	subs := n.Subs.List()
+	accepted := 0
+	for _, sub := range subs {
+		status, err := n.Pusher.Send(ctx, sub, body)
+		switch {
+		case err != nil:
+			n.warnf("push of ask %s to %s: %v", a.askID, hostOf(sub.Endpoint), err)
+		case status == http.StatusNotFound || status == http.StatusGone:
+			if n.Subs.Remove(sub.Endpoint) {
+				n.warnf("push of ask %s to %s: status %d — subscription removed",
+					a.askID, hostOf(sub.Endpoint), status)
+			}
+		case status >= 200 && status < 300:
+			accepted++
+		default:
+			n.warnf("push of ask %s to %s: status %d (not retried)",
+				a.askID, hostOf(sub.Endpoint), status)
+		}
+	}
+	if accepted > 0 {
+		n.warnf("push of ask %s: %d of %d subscription(s) accepted", a.askID, accepted, len(subs))
+	}
+}
+
+// askBody renders the payload for one ask and says whether the ask is still
+// waiting in the conversation. The state string is the one approvals writes
+// (approvals.StateWaiting); push reads it rather than importing the gate, the
+// same way it reads the other meta fields this package already trusts.
+func (n *Notifier) askBody(a pendingAsk) ([]byte, bool, error) {
+	meta, err := n.Store.GetMeta(a.conversationID)
+	if err != nil {
+		return nil, false, fmt.Errorf("read conversation %s: %w", a.conversationID, err)
+	}
+	waiting := false
+	for i := range meta.PendingActions {
+		p := &meta.PendingActions[i]
+		if p.ID == a.askID && p.State == "waiting" {
+			waiting = true
+			break
+		}
+	}
+	if !waiting {
+		return nil, false, nil
+	}
+	body, err := json.Marshal(AskPayload{
+		Kind:           KindAsk,
+		Title:          meta.Title,
+		Prompt:         "`" + a.tool + "` is waiting for your decision.",
+		ConversationID: a.conversationID,
+		AskID:          a.askID,
+		Tool:           a.tool,
+	})
+	if err != nil {
+		return nil, false, fmt.Errorf("marshal the ask payload: %w", err)
+	}
+	return body, true, nil
 }
 
 // deliver sends offer o to every stored subscription. One push per
