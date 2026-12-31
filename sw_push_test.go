@@ -320,3 +320,75 @@ func TestServiceWorkerTagsATimerNotificationByItsTimer(t *testing.T) {
 			got.Clicks["none"])
 	}
 }
+
+// An approval ask's payload through the same shipped worker: the body names
+// the tool the decision is owed for, the tag is the ask's own id — two views
+// or retries of one waiting ask are one notification, and an ask never
+// replaces the offer or timer notification beside it, because the three ids
+// are minted apart — and the click opens the conversation that is waiting.
+// The offer's tag and the timer's, tested above, are untouched by the
+// `|| ask_id` this adds.
+func TestServiceWorkerTagsAnAskNotificationByItsAsk(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("no node on PATH: the worker's push half is run under Node, and only there")
+	}
+
+	dir := t.TempDir()
+	swPath := filepath.Join(dir, "sw.js")
+	if err := os.WriteFile(swPath, []byte(readSiteFile(t, "web/sw.js")), 0o600); err != nil {
+		t.Fatalf("stage the shipped worker: %v", err)
+	}
+	harnessPath := filepath.Join(dir, "harness.cjs")
+	if err := os.WriteFile(harnessPath, []byte(swHarness), 0o600); err != nil {
+		t.Fatalf("stage the worker harness: %v", err)
+	}
+
+	body, err := json.Marshal(push.AskPayload{
+		Kind:           push.KindAsk,
+		Title:          "warm cedar lamp",
+		Prompt:         "`task_new` is waiting for your decision.",
+		ConversationID: "q4Vn8sZ2mK",
+		AskID:          "d8Rc5jT3wP",
+		Tool:           "task_new",
+	})
+	if err != nil {
+		t.Fatalf("marshal the ask payload: %v", err)
+	}
+
+	out, err := exec.Command(node, harnessPath, swPath, string(body)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("the shipped worker failed on an ask payload: %v\n%s", err, out)
+	}
+
+	var got struct {
+		Notifications []struct {
+			Title string `json:"title"`
+			Body  string `json:"body"`
+			Tag   string `json:"tag"`
+		} `json:"notifications"`
+		Clicks map[string]struct {
+			Opens []string `json:"opens"`
+		} `json:"clicks"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("the harness answered %s: %v", out, err)
+	}
+	if len(got.Notifications) != 1 {
+		t.Fatalf("one ask wake-up showed %d notifications: %s", len(got.Notifications), out)
+	}
+	n := got.Notifications[0]
+	if n.Title != "warm cedar lamp" {
+		t.Errorf("the ask notification's title is %q, want the conversation it waits in", n.Title)
+	}
+	if n.Body != "`task_new` is waiting for your decision." {
+		t.Errorf("the ask notification's body is %q, want the line naming the tool", n.Body)
+	}
+	if n.Tag != "d8Rc5jT3wP" {
+		t.Errorf("the tag is %q, want the ask id: one waiting ask is one notification", n.Tag)
+	}
+	if none, ok := got.Clicks["none"]; !ok || len(none.Opens) != 1 || none.Opens[0] != "/?c=q4Vn8sZ2mK" {
+		t.Errorf("a click on the ask notification did %+v, want a window on the conversation that waits",
+			got.Clicks["none"])
+	}
+}

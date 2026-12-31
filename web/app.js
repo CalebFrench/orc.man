@@ -727,6 +727,21 @@ function renderPending() {
   pendingEl.replaceChildren(...state.pending.map(pendingRow));
 }
 
+// addPendingAsk merges one ask streamed mid-turn (the pending_ask line the
+// gate writes the moment it records one) into the panel's list, by id: a page
+// that had already read the ask from meta gets its row corrected, not a second
+// copy. The line is not a second truth — it is the store's own record, and
+// the turn's closing refreshPending re-reads the same list and keeps or
+// corrects it — so an ask the person decided in another tab between the line
+// and that read disappears exactly when the read lands, as it always has.
+function addPendingAsk(ask) {
+  if (!ask || !ask.id) return;
+  const at = state.pending.findIndex((p) => p && p.id === ask.id);
+  if (at >= 0) state.pending[at] = ask;
+  else state.pending.push(ask);
+  render();
+}
+
 // pendingRow is one ask: a sentence and its buttons. An ask already allowed and
 // on its way (state running) has no buttons — its decision was made — and says
 // so; the result line arrives in the transcript as soon as it is.
@@ -1392,6 +1407,15 @@ async function send() {
         if (line.offer) state.liveOffer = stored.offer_id || "";
         state.streaming = null;
         state.status = statusNote(line.last_prompt_tokens);
+        return;
+      }
+      if (line.pending_ask) {
+        // The gate stopped a call mid-turn: the ask and its buttons appear
+        // the moment the line lands — while the reply is still streaming,
+        // without a refresh and without waiting for the turn to end. This is
+        // the arrival the panel used to hope for from the closing
+        // refreshPending and the beat alone.
+        addPendingAsk(line.pending_ask);
         return;
       }
       if (line.error) {

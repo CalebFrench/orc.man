@@ -10,8 +10,19 @@
 //	{"offer":  {...}}  the assistant asked instead — the persisted choice entry
 //	{"error":  "..."}  the router failed mid-stream
 //
-// There is no fourth kind and no trailing line after it; a client that reads a
-// terminal line knows the turn is over without waiting for the connection. The
+// There is no fourth terminal kind and no trailing line after it; a client
+// that reads a terminal line knows the turn is over without waiting for the
+// connection.
+//
+// Before the terminal line, beside the {"delta": ...} lines, the stream can
+// also carry {"pending_ask": {...}} lines: one for each ask the approval gate
+// records as the turn runs, so a person watching a reply learns of the
+// decision that just started waiting without a refresh. They are not terminal
+// and not entries — the same PendingAction a GET hands out in
+// meta.pending_actions, delivered the moment the gate writes it. The page
+// served alongside this binary knows the line and merges it into the pending
+// panel (web/app.js, addPendingAsk); the page and the server ship as one,
+// which is why adding a line kind here is not a compatibility event. The
 // framing lives in this file, in ndjson, and the tests read and write expected
 // lines through the same helper — a delta line the endpoint writes and a delta
 // line the test expects are produced by one encoder over one struct, which is
@@ -89,6 +100,15 @@ const contentTypeNDJSON = "application/x-ndjson"
 // line is exactly what the model said.
 type streamDelta struct {
 	Delta string `json:"delta"`
+}
+
+// streamPendingAsk is one {"pending_ask": {...}} line: the gate's freshly
+// recorded action, carried whole — id, tool, arguments, ref, deadline — the
+// same store.PendingAction the conversation's meta holds and the decision
+// route answers to, so the client that reads this line reads exactly what a
+// refresh would have handed it, only now rather than at the next poll.
+type streamPendingAsk struct {
+	PendingAsk store.PendingAction `json:"pending_ask"`
 }
 
 // ndjson is the framing of a streamed answer: one JSON value per line, flushed
@@ -245,7 +265,8 @@ func (st *turnStream) delta(text string) error {
 // authenticating handler decided appended the message.
 //
 // Every path out of here either wrote nothing (and answered plain JSON through
-// w) or wrote delta lines and one terminal line. The two appends a turn makes —
+// w) or wrote delta lines (and any pending-ask lines the gate produced) and
+// one terminal line. The two appends a turn makes —
 // the person's, at the first delta, and the model's, at the end — are the only
 // appends, and no path reaches either twice.
 func (s *Server) streamTurn(w http.ResponseWriter, r *http.Request, author, id string, meta *store.Meta, messages []transcript.Message, content string) {
@@ -279,6 +300,21 @@ func (s *Server) streamTurn(w http.ResponseWriter, r *http.Request, author, id s
 	// a shape the switch below already answers. The commit inside the
 	// continuation is not optional: it is what keeps "a connection that shows
 	// a delta has a turn behind it" true of the second round's deltas too.
+	// The gate's cue, mid-turn: a newly recorded ask goes out on this very
+	// connection as a pending_ask line, committed first for exactly the
+	// reason a delta commits — a line the person can see means a turn behind
+	// it, and a commit that fails leaves the response still able to say no in
+	// JSON. The ask is in the conversation's meta whatever this write does; a
+	// connection that never learns still leaves the meta read to tell it, and
+	// a dead write says so on the log rather than ending a working turn.
+	onAsk := func(a store.PendingAction) {
+		if err := st.commit(); err != nil {
+			return
+		}
+		if err := st.fr.write(streamPendingAsk{PendingAsk: a}); err != nil {
+			s.warnf("write the pending-ask line for conversation %s: %v", id, err)
+		}
+	}
 	if err == nil {
 		reply, err = s.resolveToolCalls(r.Context(), id, meta.DeviceZone, tl, messages, reply,
 			func(ctx context.Context, msgs []transcript.Message) (*model.Reply, error) {
@@ -286,7 +322,7 @@ func (s *Server) streamTurn(w http.ResponseWriter, r *http.Request, author, id s
 					return nil, cerr
 				}
 				return s.Model.Stream(ctx, model.Request{Model: meta.Model, Conversation: id, Messages: msgs}, st.delta)
-			})
+			}, onAsk)
 	}
 
 	switch {

@@ -768,3 +768,137 @@ func TestReceiptLineOnlyWhenSomethingWasAccepted(t *testing.T) {
 		})
 	}
 }
+
+// askConversation puts a conversation on the books with one ask recorded on
+// its meta — the shape internal/approvals writes when the gate stops a call —
+// and returns (store, conversation id, ask id), the pair NotifyAsk is handed.
+func askConversation(t *testing.T) (*store.Store, string, string) {
+	t.Helper()
+	st := store.New(t.TempDir())
+	meta, err := st.Create(store.NewConversation{Title: "warm cedar lamp"})
+	if err != nil {
+		t.Fatalf("create conversation: %v", err)
+	}
+	ask := store.PendingAction{
+		ID:           store.NewID(),
+		Tool:         "task_new",
+		Arguments:    `{"project":"orc.man","title":"refill"}`,
+		Ref:          "orc.man",
+		Conversation: meta.ID,
+		Created:      time.Now().UTC(),
+		Expires:      time.Now().UTC().Add(30 * time.Minute),
+		State:        "waiting",
+	}
+	if err := st.UpdateMeta(meta.ID, func(m *store.Meta) error {
+		m.PendingActions = append(m.PendingActions, ask)
+		return nil
+	}); err != nil {
+		t.Fatalf("record the ask: %v", err)
+	}
+	return st, meta.ID, ask.ID
+}
+
+// The ask payload, field for field: the conversation's title and id, the
+// ask's id, and the tool it waits on named twice over — once as a field a
+// phone can act on, once in the sentence — and nothing else. Delivering one
+// ask to two subscriptions is two POSTs and no more, on the same terms as
+// the offer and timer paths.
+func TestDeliverAskPayloadNamesTheConversationAndTheTool(t *testing.T) {
+	st, convID, askID := askConversation(t)
+	subs := NewRegistry(t.TempDir())
+	for _, e := range []string{"https://push.example/a", "https://push.example/b"} {
+		if err := subs.Put(Subscription{Endpoint: e, Keys: subKeys("pk", "auth")}); err != nil {
+			t.Fatalf("Put %s: %v", e, err)
+		}
+	}
+
+	p := &fakePusher{}
+	n := NewNotifier(st, subs, p)
+	n.deliverAsk(context.Background(), pendingAsk{conversationID: convID, askID: askID, tool: "task_new"})
+
+	sent := p.sends()
+	if len(sent) != 2 {
+		t.Fatalf("%d pushes for one ask and two subscriptions, want 2", len(sent))
+	}
+	var got map[string]any
+	if err := json.Unmarshal(sent[0].payload, &got); err != nil {
+		t.Fatalf("the payload is not JSON: %v", err)
+	}
+	want := map[string]string{
+		"kind":            "ask",
+		"title":           "warm cedar lamp",
+		"prompt":          "`task_new` is waiting for your decision.",
+		"conversation_id": convID,
+		"ask_id":          askID,
+		"tool":            "task_new",
+	}
+	if len(got) != len(want) {
+		t.Errorf("the payload has %d fields, want exactly the 6 an ask notification needs: %v", len(got), got)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("payload[%q] = %v, want %q", k, got[k], v)
+		}
+	}
+}
+
+// A bell is for an ask that waits. If the decision landed between the gate's
+// record and this delivery — a click in another tab, a sweep on its way —
+// the question no longer exists, and ringing for it would train a person to
+// ignore the phone that was trying to help. So: no row, a row already
+// running, and a conversation that has gone missing are all silence, and the
+// gone conversation is silence without a warning — the delete was a decision,
+// not a failure.
+func TestDeliverAskRingsNothingForAnEndedAsk(t *testing.T) {
+	cases := []struct {
+		name      string
+		setup     func(t *testing.T, st *store.Store, convID, askID string)
+		wantWarns bool
+	}{
+		{"decided elsewhere", func(t *testing.T, st *store.Store, convID, askID string) {
+			if err := st.UpdateMeta(convID, func(m *store.Meta) error {
+				m.PendingActions = nil
+				return nil
+			}); err != nil {
+				t.Fatalf("settle the ask: %v", err)
+			}
+		}, false},
+		{"already running", func(t *testing.T, st *store.Store, convID, askID string) {
+			if err := st.UpdateMeta(convID, func(m *store.Meta) error {
+				m.PendingActions[0].State = "running"
+				return nil
+			}); err != nil {
+				t.Fatalf("claim the ask: %v", err)
+			}
+		}, false},
+		{"conversation deleted", func(t *testing.T, st *store.Store, convID, askID string) {
+			if err := st.Delete(convID); err != nil {
+				t.Fatalf("delete the conversation: %v", err)
+			}
+		}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			st, convID, askID := askConversation(t)
+			c.setup(t, st, convID, askID)
+
+			subs := NewRegistry(t.TempDir())
+			if err := subs.Put(Subscription{Endpoint: "https://push.example/a", Keys: subKeys("pk", "auth")}); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			p := &fakePusher{}
+			warns := &warnRecorder{}
+			n := NewNotifier(st, subs, p)
+			n.Warn = warns.record
+
+			n.deliverAsk(context.Background(), pendingAsk{conversationID: convID, askID: askID, tool: "task_new"})
+
+			if got := len(p.sends()); got != 0 {
+				t.Errorf("%d pushes for an ask that %s, want none", got, c.name)
+			}
+			if lines := warns.drain(); c.wantWarns != (len(lines) > 0) {
+				t.Errorf("the warnings were %v, want any: %v", lines, c.wantWarns)
+			}
+		})
+	}
+}

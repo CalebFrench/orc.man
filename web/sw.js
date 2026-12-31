@@ -44,20 +44,22 @@ self.addEventListener("activate", (event) => {
 // rendered from while the server is away.
 self.addEventListener("fetch", () => {});
 
-// A wake-up from the push service. Two payload shapes reach this listener and
-// the worker tells them apart without being told: an offer's carries
+// A wake-up from the push service. Three payload shapes reach this listener
+// and the worker tells them apart without being told: an offer's carries
 // conversation_id and offer_id and no kind; a fired row's carries
 // conversation_id and timer_id and a kind that says which bell rang —
 // "timer" for a countdown, "reminder" for a dated one whose line names the
 // zone it was set in — and its prompt is the transcript's own fired line
 // (`timer-up: "<label>"` or the reminder-up line), so the body of a bell that
-// rang reads nothing like the question an offer asks. Both bodies are what
-// internal/push read off the store at delivery time, not a paraphrase, and
-// one wake-up is one notification either way: the server sends exactly one
-// push per offer and one per timer, and the tag is that offer's or timer's
-// own id, so the browser holds a re-push of either to one notification rather
-// than a stack — and a timer never replaces an offer's notification or the
-// other way round, because the two ids are minted apart.
+// rang reads nothing like the question an offer asks; an approval ask's
+// carries conversation_id and ask_id with kind "ask", and its prompt names
+// the tool that is waiting on the person's decision. All three bodies are
+// what internal/push read off the store at delivery time, not a paraphrase,
+// and one wake-up is one notification either way: the server sends exactly
+// one push per offer, one per timer and one per ask, and the tag is that
+// offer's, timer's or ask's own id, so the browser holds a re-push of any of
+// them to one notification rather than a stack — and none of the three ever
+// replaces another's notification, because the three ids are minted apart.
 //
 // A payload that is not the JSON the server promises shows a bare line
 // rather than nothing: the wake-up itself is news, and a notification that
@@ -73,7 +75,7 @@ self.addEventListener("push", (event) => {
   event.waitUntil(
     self.registration.showNotification(offer.title || "orc.man", {
       body: offer.prompt || "A new offer is waiting for you.",
-      tag: offer.offer_id || offer.timer_id || "orc.man",
+      tag: offer.offer_id || offer.timer_id || offer.ask_id || "orc.man",
       data: {conversationID: offer.conversation_id || ""},
     }),
   );

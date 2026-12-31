@@ -59,9 +59,18 @@ type grantRequest struct {
 // it in place of Tickets.Call; without a wired gate the loop is the
 // pre-gate server and the call runs (main wires the gate whenever it wires
 // anything that could change the world).
-func (s *Server) runTicketCommand(ctx context.Context, conversation string, call transcript.ToolCall) string {
+//
+// The second result is the ask this call newly created, and only then — nil
+// for a run call, for a call that stopped with no ask recorded, and for one
+// that found an identical ask already waiting. It is the loop's cue to tell
+// the live stream about the ask (see resolveToolCalls' onAsk), and this
+// function itself rings the phone exactly once here, because "a pending ask
+// was newly created" is a fact with exactly one moment and that moment is
+// this one — a reuse of an ask that already waits is not a new asking and
+// gets no second bell.
+func (s *Server) runTicketCommand(ctx context.Context, conversation string, call transcript.ToolCall) (string, *store.PendingAction) {
 	if s.Approvals == nil {
-		return s.Tickets.Call(ctx, call.Function.Name, call.Function.Arguments)
+		return s.Tickets.Call(ctx, call.Function.Name, call.Function.Arguments), nil
 	}
 
 	name := call.Function.Name
@@ -71,7 +80,7 @@ func (s *Server) runTicketCommand(ctx context.Context, conversation string, call
 	if !approvals.NeedsApproval(name, anns) {
 		// A read. Nothing here audits it: the audit is for calls that were
 		// gated, and a gated call's line says what became of it.
-		return s.Tickets.Call(ctx, name, args)
+		return s.Tickets.Call(ctx, name, args), nil
 	}
 
 	ref := approvals.Ref(args)
@@ -89,16 +98,17 @@ func (s *Server) runTicketCommand(ctx context.Context, conversation string, call
 		text := s.Tickets.Call(ctx, name, args)
 		s.warnf("approval: conversation %s tool %s ref %q decision granted-for-chat outcome ran",
 			conversation, name, ref)
-		return text
+		return text, nil
 	}
 
 	action, created, err := s.Approvals.Ask(conversation, name, args)
 	if err != nil {
 		// Failing to record the ask is not a licence to run: the call does not
-		// go out, and the model says so.
+		// go out, and the model says so. Nothing was created, so nothing is
+		// announced anywhere.
 		s.warnf("approval: conversation %s tool %s ref %q decision refused outcome the ask could not be recorded: %v",
 			conversation, name, ref, err)
-		return notExecutedProse(name, store.PendingAction{}, false)
+		return notExecutedProse(name, store.PendingAction{}, false), nil
 	}
 	outcome := "pending " + action.ID
 	if !created {
@@ -106,7 +116,14 @@ func (s *Server) runTicketCommand(ctx context.Context, conversation string, call
 	}
 	s.warnf("approval: conversation %s tool %s ref %q decision asked outcome %s",
 		conversation, name, ref, outcome)
-	return notExecutedProse(name, action, !created)
+	if created {
+		// The one bell for the one ask. A handoff, never a wait: a push
+		// service asleep does not slow this turn, and a server without a push
+		// notifier rings nothing at all (see notifyAsk).
+		s.notifyAsk(conversation, action)
+		return notExecutedProse(name, action, false), &action
+	}
+	return notExecutedProse(name, action, true), nil
 }
 
 // notExecutedProse is what the model reads when a gated call is stopped: the

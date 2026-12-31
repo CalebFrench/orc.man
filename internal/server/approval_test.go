@@ -11,10 +11,14 @@
 package server
 
 import (
+	"bufio"
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -574,4 +578,214 @@ func mustMeta(t *testing.T, st *store.Store, id string) store.Meta {
 		t.Fatalf("GetMeta(%s): %v", id, err)
 	}
 	return *meta
+}
+
+// An ask must arrive without a refresh. A person watching a streamed reply
+// while the gate stops a call has to be told about the ask on that very
+// connection — not left to a reload, a poll, or the post-turn meta read.
+// This is the test the ticket's failure mode is drawn against: if
+// meta.pending_actions can gain an entry without a pending_ask line
+// reaching the open stream, the ask line never arrives here and this fails.
+//
+// The mid-turn part is staged the way the flush test stages a delta: the
+// fake upstream stands in the gate before the continuation's first chunk, so
+// a pending_ask line that reaches the client while it stands there cannot
+// have been written at the end of the turn — the turn is still being
+// produced, upstream still has its answer unsaid.
+func TestStreamedTurnTellsTheOpenConnectionAboutTheAsk(t *testing.T) {
+	ts := newTestServer(t)
+	tk := ts.withTickets("task_comment")
+	ts.withGate(time.Minute)
+	conv := open(t, ts)
+
+	arguments := `{"project":"orc.man","ticket":"7c4eacc0","body":"nice work"}`
+	released := make(chan struct{})
+	var sawFirstStream atomic.Bool
+	ts.Upstream.StreamScript = &streamScript{
+		Deltas:   []string{"On it — "},
+		ToolName: "task_comment",
+		ToolArgs: arguments,
+		Gate: func(chunk int, ctx context.Context) {
+			// Chunk 0 of each streamed request. The first request is the
+			// turn's opening: nothing to wait for. Every continuation came
+			// into being after the gate ran, so its first chunk waits until
+			// the test says the client has read the ask line.
+			if chunk != 0 {
+				return
+			}
+			if sawFirstStream.CompareAndSwap(false, true) {
+				return
+			}
+			select {
+			case <-released:
+			case <-ctx.Done():
+			}
+		},
+	}
+
+	live := ts.live()
+	resp, br, cancel := streamPost(t, ts, live, conv.ID, "add the comment")
+	defer cancel()
+	defer resp.Body.Close()
+
+	// Delta, then the ask — before any continuation chunk exists: the fake
+	// is holding the continuation's first chunk until the client has read
+	// the line, so an ask line that only went out at the turn's end (or
+	// never went out, only ever landing in meta) deadlocks this read and
+	// the timeout says which.
+	if line := readLine(t, br); !strings.Contains(line, `"delta"`) {
+		t.Fatalf("first line = %q, want the delta the model said before it called", line)
+	}
+	askLine := readLineWithTimeout(t, br, 5*time.Second,
+		"no pending_ask line reached the client while the turn was still running")
+
+	var got struct {
+		PendingAsk *store.PendingAction `json:"pending_ask"`
+	}
+	if err := json.Unmarshal([]byte(askLine), &got); err != nil || got.PendingAsk == nil {
+		t.Fatalf("the line after the delta is %q, want a pending_ask line: %v", askLine, err)
+	}
+	ask := *got.PendingAsk
+
+	// The client has the line; the continuation may go on.
+	close(released)
+
+	// Drain the rest of the turn to its terminal line. The same gated call
+	// is attempted again by every continuation round (the fake replays its
+	// script), and every reuse answers the ask that already waits — so the
+	// whole turn must carry exactly one ask line: one ask, one telling.
+	var askLines int
+	if ask.ID != "" {
+		askLines++
+	}
+	var terminal map[string]json.RawMessage
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("the stream ended before its terminal line: %v", err)
+		}
+		var out map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(line), &out); err != nil {
+			t.Fatalf("line %q is not the framing", line)
+		}
+		if _, ok := out["pending_ask"]; ok {
+			askLines++
+			continue
+		}
+		_, isEntry := out["entry"]
+		_, isOffer := out["offer"]
+		_, isError := out["error"]
+		if !isEntry && !isOffer && !isError {
+			continue // another delta of the continuing turn
+		}
+		terminal = out
+		break
+	}
+	if askLines != 1 {
+		t.Errorf("%d pending_ask lines in one streamed turn, want exactly 1 for the one ask", askLines)
+	}
+	if _, ok := terminal["error"]; ok {
+		t.Fatalf("the turn ended in an error line: %v", terminal)
+	}
+	if _, ok := terminal["entry"]; !ok {
+		t.Fatalf("the terminal line is %v, want the entry line that closes the turn", terminal)
+	}
+
+	// What the line carried is the store's own record: the same ask the
+	// conversation's meta now holds, id for id, tool for tool — so the
+	// client's buttons and the decision route speak the same id.
+	meta := ts.meta(conv.ID)
+	if len(meta.PendingActions) != 1 {
+		t.Fatalf("pending actions = %+v, want the one ask", meta.PendingActions)
+	}
+	stored := meta.PendingActions[0]
+	if ask.ID == "" || ask.ID != stored.ID {
+		t.Fatalf("the streamed ask is %+v, want the stored ask %s", ask, stored.ID)
+	}
+	if ask.Tool != "task_comment" || ask.Arguments != arguments || ask.Ref != "orc.man/7c4eacc0" ||
+		ask.State != "waiting" || ask.Conversation != conv.ID {
+		t.Errorf("the streamed ask = %+v, want the stopped call: its tool, its exact arguments, its ref, waiting", ask)
+	}
+	if !ask.Expires.After(ask.Created) {
+		t.Errorf("the streamed ask = %+v, want the deadline the decision is made before", ask)
+	}
+	if got := tk.called(); len(got) != 0 {
+		t.Errorf("the gated call reached the runner: %+v", got)
+	}
+}
+
+// readLineWithTimeout reads one newline-terminated line off br or fails
+// naming itself: the ask's arrival is the event under test, and "it did not
+// come while the turn ran" must be the failure the reader sees, not a hung
+// test.
+func readLineWithTimeout(t *testing.T, br *bufio.Reader, wait time.Duration, why string) string {
+	t.Helper()
+	type result struct {
+		line string
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		line, err := br.ReadString('\n')
+		ch <- result{line, err}
+	}()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatalf("%s (read: %v)", why, r.err)
+		}
+		return r.line
+	case <-time.After(wait):
+		t.Fatal(why)
+		return ""
+	}
+}
+
+// What the model may be told, and what it may never be told: the refusal
+// states the ask, its id, and that only the person can allow it. It claims
+// nothing about anyone's screen — no prompt that appeared, no notification
+// that rang, nothing the model can report to the person as having been
+// shown. Those claims would be lies whenever the person happens not to be
+// looking, and a model that believes a prompt is up will wait for an answer
+// that was never asked for.
+func TestNotExecutedProseStatesTheAskAndClaimsNoScreen(t *testing.T) {
+	action := store.PendingAction{ID: "k7Xd2mB4qR", Tool: "task_comment", Ref: "orc.man/7c4eacc0"}
+	prose := notExecutedProse("task_comment", action, false)
+
+	// The facts it must give: not executed, the tool, the ask, the id, and
+	// who alone can allow it.
+	for _, want := range []string{
+		"not executed", "`task_comment`", "waiting", "id k7Xd2mB4qR", "Only they can allow it",
+	} {
+		if !strings.Contains(prose, want) {
+			t.Errorf("the refusal omits %q: %q", want, prose)
+		}
+	}
+
+	// And nothing that says a person's device said anything. Each forbidden
+	// phrase is one a compliant sentence could plausibly grow; none is in
+	// the prose, and none may ever be.
+	for _, forbidden := range []string{
+		"appeared", "appears", "shown to", "shown on", "shown in the", "displayed",
+		"notified", "notification", "pushed", "received", "arrived", "prompt",
+		"popup", "pop-up", "screen", "you can see", "they can see", "is up",
+	} {
+		if strings.Contains(strings.ToLower(prose), forbidden) {
+			t.Errorf("the refusal claims something about the person's side (%q): %q", forbidden, prose)
+		}
+	}
+
+	// The reuse says the same facts about the ask that already waits, and
+	// still claims no screen.
+	reused := notExecutedProse("task_comment", action, true)
+	for _, want := range []string{"not executed", "waiting", "id k7Xd2mB4qR", "Only they can allow it"} {
+		if !strings.Contains(reused, want) {
+			t.Errorf("the reuse refusal omits %q: %q", want, reused)
+		}
+	}
+	for _, forbidden := range []string{"appeared", "shown to", "notified", "prompt", "screen"} {
+		if strings.Contains(strings.ToLower(reused), forbidden) {
+			t.Errorf("the reuse refusal claims something about the person's side (%q): %q", forbidden, reused)
+		}
+	}
 }

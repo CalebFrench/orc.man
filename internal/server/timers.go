@@ -141,9 +141,20 @@ func (t *timerRounds) flush(st *store.Store, id string) error {
 // The entries then land in a private buffer that outlives nothing — quiet
 // data loss — so the line below says so at the moment it becomes true, and
 // the turn goes on working rather than dying over a missing slice.
+//
+// onAsk, when not nil, is handed every ask a gated call newly creates, at the
+// moment the gate records it — the streamed turn's way of telling the live
+// connection about the decision that just started, so a person watching the
+// reply sees the ask without a refresh (stream.go writes the line; the
+// waited and source-turn paths pass nil, having no live connection to tell,
+// and their persons learn of asks from the meta the page reads). A nil onAsk
+// changes nothing else about the turn: the ask is recorded, the refusal is
+// said, and the bell (rung inside runTicketCommand) sounds whichever way this
+// loop goes.
 func (s *Server) resolveToolCalls(ctx context.Context, conversation, deviceZone string,
 	tl *timerRounds, messages []transcript.Message, reply *model.Reply,
 	again func(context.Context, []transcript.Message) (*model.Reply, error),
+	onAsk func(store.PendingAction),
 ) (*model.Reply, error) {
 	if tl == nil {
 		s.warnf("conversation %s: a timer round ran with no log buffer; its timer events will not reach the log",
@@ -234,7 +245,14 @@ func (s *Server) resolveToolCalls(ctx context.Context, conversation, deviceZone 
 			// is a tool result here and a stored readable line there; an
 			// unreachable orc.ai is a result the model tells the person about,
 			// never a 502.
-			text := s.runTicketCommand(ctx, conversation, call)
+			//
+			// When the gate records a NEW ask, onAsk is told before the next
+			// model call is made: the streamed person learns of the decision mid-
+			// turn rather than when the turn happens to end.
+			text, asked := s.runTicketCommand(ctx, conversation, call)
+			if asked != nil && onAsk != nil {
+				onAsk(*asked)
+			}
 			roundMsgs = append(roundMsgs, transcript.Message{
 				Role:       "tool",
 				Content:    text,
