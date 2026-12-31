@@ -1,24 +1,40 @@
 // Package push is Web Push: the browser subscriptions a person's PWA leaves
 // with this server, the VAPID key pair that signs requests to push services,
-// and the fan-out of one notification per offer — one per fired timer, and
-// one per approval ask the gate records, whose bodies say so (see KindTimer,
-// KindReminder and KindAsk) so a phone can tell the three apart.
+// and the fan-out of two categories of notification: the question bell (see
+// KindQuestion) and events (see KindTimer, KindReminder).
+//
+// What tells the two categories apart is what happens when a second one
+// arrives. An offer and an approval ask are the same thing to the person — a
+// question waiting on them — so they are one category here, and a
+// conversation gets one row for all of its questions: the row's label is the
+// count of questions waiting in that conversation, not one row per question.
+// A fired timer and a fired reminder are events: each keeps its own id as its
+// own row, and they stack.
 //
 // The shape follows what the browser half can actually do. A service worker
 // subscribes with the VAPID public key, the browser hands back an endpoint at
 // the platform's push service and the key material to encrypt to; the server
-// stores that pair and, when an offer is committed, posts one encrypted
-// payload to every stored endpoint. The payload is small on purpose — a
-// title, a prompt, a conversation id, an offer id — because a notification
+// stores that pair and, when a conversation's questions change, posts one
+// encrypted payload to every stored endpoint. The payload is small on purpose
+// — a count, a title, one prompt, a conversation id — because a notification
 // body is where it lands and a push service may drop anything bigger and
 // anything older than a day. The conversation itself stays behind the API.
 //
-// Delivery never runs on the request's thread. NotifyOffer hands the offer's
-// identity to a channel and returns; a single worker goroutine reads the
-// committed entry, encrypts, and pushes. A push service that sleeps for half
-// a minute is a notification that arrives late, not a POST /v1/messages that
-// does: the request that created the offer is answered before the first byte
-// of the first push leaves.
+// Delivery never runs on the request's thread. NotifyQuestions hands the
+// conversation whose questions may have changed to a channel and returns; a
+// single worker goroutine reads that conversation back from the store, then
+// encrypts and pushes. A push service that sleeps for half a minute is a
+// notification that arrives late, not a POST /v1/messages that does: the request
+// that changed the count is answered before the first byte of the first push
+// leaves.
+//
+// Reading the conversation at delivery time, rather than being told what to say
+// at the moment something happened, is what makes a note allowed to be late,
+// duplicated or lost: the row is wrong about the count only between a write and
+// the next note, and a note that never arrives costs a row saying last time and
+// not a row saying something false. A counter kept in here would have no such
+// margin — one dropped notification would be a phone permanently one question
+// out, with nothing to correct it but a restart.
 //
 // The one platform missing is Apple. Safari and iOS can only reach push
 // services Apple has registered them with, and that registration needs an
@@ -53,6 +69,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"time"
 
 	"orc.man/internal/store"
 )
@@ -77,23 +94,45 @@ type SubKeys struct {
 	Auth   string `json:"auth"`
 }
 
-// Payload is what one notification carries. The notification's title is the
-// conversation's, its body the offer's prompt; the two ids are what the
-// service worker turns into a click target — conversation_id opens the
-// conversation, offer_id is the notification's tag, so push delivery of the
-// same offer replaces its earlier notification rather than stacking copies.
-type Payload struct {
+// QuestionPayload is one conversation's question bell: the whole of that
+// conversation's row, read from the store at the moment the bell is rung. It
+// is a state and not an event, which is what makes a duplicated push, a lost
+// push and a decision taken in another tab all land on one row — each push
+// carries the count, and the count came from the store rather than from a
+// tally of pushes.
+//
+// Title is the label ("2 waiting in <conversation>") and Prompt names the
+// oldest question waiting there. Count is the number of outstanding questions
+// of both kinds, and 0 is never incidental: 0 is the retraction, the payload
+// that says this conversation has nothing left waiting and its row should
+// close.
+//
+// OfferID, AskID and Tool name the oldest outstanding question and say which
+// kind it is. They are fields, not tags: the row is tagged by the
+// conversation (see KindQuestion), so naming a question here cannot fragment
+// it into one row per question.
+type QuestionPayload struct {
+	Kind           string `json:"kind"`
 	Title          string `json:"title"`
 	Prompt         string `json:"prompt"`
 	ConversationID string `json:"conversation_id"`
-	OfferID        string `json:"offer_id"`
+	Count          int    `json:"count"`
+	OfferID        string `json:"offer_id,omitempty"`
+	AskID          string `json:"ask_id,omitempty"`
+	Tool           string `json:"tool,omitempty"`
 }
 
-// KindTimer is what a timer notification's kind field always holds. The
-// offer's Payload has no kind field at all and never will — an offer is what
-// a payload without one has always meant — so the field's presence is the
-// discriminant: "timer" is a bell that rang, its absence is a question
-// waiting.
+// KindQuestion is what a question bell's kind field always holds: this
+// payload describes a conversation's outstanding questions, offers and
+// approval asks counted together. It is the payload's own claim, and the only
+// thing the worker treats as a question — a payload that does not say so is
+// not one, whatever else it may be, and is shown under its own tag rather
+// than folded into a conversation's row (see web/sw.js).
+const KindQuestion = "question"
+
+// KindTimer is what a timer notification's kind field always holds: a bell
+// that rang, an event rather than a question, and tagged by the timer's own
+// id so two fired rows are two notifications.
 const KindTimer = "timer"
 
 // KindReminder is what a fired reminder's kind field holds. It is the one
@@ -102,33 +141,6 @@ const KindTimer = "timer"
 // it rang) from a plain countdown; the ids are minted apart either way, so
 // the tag already keeps them from stacking on each other.
 const KindReminder = "reminder"
-
-// KindAsk is what a pending approval ask's kind field holds — a gated tool
-// call stopped before it ran, waiting on the person's decision, naming the
-// conversation it waits in and the tool it waits on. It is the third and last
-// kind: an absent kind is an offer's question, "timer" and "reminder" are
-// bells that rang, "ask" is a decision owed. An ask is not an offer — it
-// answers no source, has no option list and no delivery ladder — which is
-// why it carries ask_id and tool where an offer carries offer_id and a
-// prompt of its own.
-const KindAsk = "ask"
-
-// AskPayload is what one pending-ask notification carries. The title is the
-// conversation's, read at delivery time the way an offer's is; the prompt is
-// the one sentence the record supports — the tool waits on this person's
-// decision — and tool repeats the name as a field so a phone can say what it
-// waits on without reading prose. ask_id is the tag: one ask is one
-// notification however many views or retries mention it, and ask ids are
-// minted apart from offer and timer ids, so the three never replace each
-// other.
-type AskPayload struct {
-	Kind           string `json:"kind"`
-	Title          string `json:"title"`
-	Prompt         string `json:"prompt"`
-	ConversationID string `json:"conversation_id"`
-	AskID          string `json:"ask_id"`
-	Tool           string `json:"tool"`
-}
 
 // TimerPayload is what one fired-row notification carries — timer or
 // reminder, the kind field saying which. Its prompt is the fired entry's own
@@ -155,31 +167,22 @@ type Pusher interface {
 	Send(ctx context.Context, sub Subscription, payload []byte) (int, error)
 }
 
-// queueSize is how many offer deliveries wait in the channel. An offer costs
-// a few hundred milliseconds per subscription end to end, so this is minutes
-// of cushion against a slow push service; beyond it offers are dropped with
-// a log line rather than backing up into the request path the channel exists
-// to keep free.
+// queueSize is how many deliveries wait in each of the two channels. A
+// delivery costs a few hundred milliseconds per subscription end to end, so
+// this is minutes of cushion against a slow push service; beyond it the
+// handoff is dropped with a log line rather than backing up into the request
+// path the channel exists to keep free.
 const queueSize = 32
 
-// offer names one committed offer by its conversation and its id — the whole
-// of what the worker needs, because everything else it re-reads from the
-// log, which is where the committed prompt and title actually live.
-type offer struct {
+// questionNote names the conversation whose question bell may need saying.
+// That is the whole of the note on purpose: a note naming one question would
+// say "this question is new", and the bell does not work that way — what it
+// says is the conversation's count, read from the store when the note is
+// worked (see QuestionsFor). So a caller's job is to point at the conversation
+// it changed, and a note that arrives twice, or late, or after something else
+// moved the count, still says the true thing.
+type questionNote struct {
 	conversationID string
-	offerID        string
-}
-
-// pendingAsk names one ask the gate just recorded, by its conversation, its
-// id and the tool it waits on. The tool travels with the note the way a fired
-// row's text does — the gate is what knows which call stopped — so the
-// payload states the tool rather than re-deriving it. Whether the ask is
-// still waiting when the note is worked is re-read from meta, not assumed;
-// see deliverAsk.
-type pendingAsk struct {
-	conversationID string
-	askID          string
-	tool           string
 }
 
 // timerNote names one fired row by its conversation, its id, its kind, and
@@ -197,11 +200,12 @@ type timerNote struct {
 	text           string
 }
 
-// Notifier fans offers out to the stored subscriptions, one worker behind a
-// channel so no request ever waits on a push service.
+// Notifier fans notifications out to the stored subscriptions, one worker
+// behind a channel so no request ever waits on a push service.
 //
-// A Notifier is safe for concurrent use. Run is the goroutine; NotifyOffer
-// is the handoff. The zero value is not usable — call NewNotifier.
+// A Notifier is safe for concurrent use. Run is the goroutine; NotifyQuestions
+// and NotifyTimer are the handoffs. The zero value is not usable — call
+// NewNotifier.
 type Notifier struct {
 	// Store reads the committed conversation when a delivery runs, so the
 	// pushed prompt and title are the ones that were stored rather than a
@@ -216,7 +220,7 @@ type Notifier struct {
 	Pusher Pusher
 
 	// Warn is this package's log: one line per failed delivery, per dropped
-	// offer, and per offer the push services accepted. It names the
+	// notification, and per notification the push services accepted. It names the
 	// endpoint's host and the status, never the endpoint itself — the path
 	// of an endpoint is a bearer token, and a log is not where it belongs.
 	// That covers an error's own text as much as its arguments: net/http
@@ -227,12 +231,12 @@ type Notifier struct {
 	// The contract for an injected hook. Warn is called synchronously, on
 	// whichever goroutine has the log line: Run's delivery worker calls it
 	// for every delivery, pruning and receipt line, and a goroutine calling
-	// NotifyOffer calls it itself for a dropped-full-queue line — so the
+	// NotifyQuestions calls it itself for a dropped-full-queue line — so the
 	// hook can be entered from two goroutines at the same moment, though
 	// the worker itself never calls it from more than one. It must not
 	// block: it sits on the delivery path, where a Warn that waits is a
 	// worker that delivers nothing, and on the request path through
-	// NotifyOffer, whose whole promise is never to wait for anything.
+	// NotifyQuestions, whose whole promise is never to wait for anything.
 	//
 	// A caller that wants the messages must record them under its own
 	// synchronisation — a mutex, or a send to a buffered channel that drops
@@ -243,30 +247,47 @@ type Notifier struct {
 	// that appends to a slice" is not a usable hook despite looking like one.
 	Warn func(format string, v ...any)
 
-	queue chan offer
+	// questionQueue is the conversations whose bell may need saying, in the
+	// order they were handed over. Each entry is worked by re-reading the
+	// conversation, so two entries for one conversation are two views of it
+	// rather than two notifications about one thing — which is also why the
+	// note carries no question id.
+	questionQueue chan questionNote
 
-	// timerQueue is the same bargain as queue for fired timers: NotifyTimer
-	// hands a note over and returns, and one worker delivers. The two queues
-	// are separate so an offer's path is untouched by a timer's — and the
-	// other way round. The ask queue joins them on the same terms: a bell for
-	// a waiting decision never rides on, or delays, an offer's or a timer's.
+	// timerQueue is the same bargain as questionQueue for fired timers:
+	// NotifyTimer hands a note over and returns, and one worker delivers. The
+	// two queues are separate so a question's path is untouched by an event's
+	// — and the other way round: a bell for a countdown never delays the
+	// recomputation of a conversation's row.
 	timerQueue chan timerNote
-	askQueue   chan pendingAsk
+
+	// Now is the clock the recompute reads the approval asks' deadlines
+	// against, so a test can stand at an ask's expiry without sleeping. It is
+	// read per delivery, never captured. Defaults to time.Now.
+	Now func() time.Time
 }
 
 // NewNotifier returns the notifier for one store and subscription set. The
-// queue is made here, so NotifyOffer on a Notifier nobody has Run yet never
-// blocks; the deliveries wait in the channel until Run starts, which is how
-// a test can hand in an offer and then decide when the worker wakes up.
+// queues are made here, so NotifyQuestions on a Notifier nobody has Run yet
+// never blocks; the deliveries wait in the channel until Run starts, which is
+// how a test can hand in a conversation and then decide when the worker wakes
+// up.
 func NewNotifier(st *store.Store, subs *Registry, p Pusher) *Notifier {
 	return &Notifier{
-		Store:      st,
-		Subs:       subs,
-		Pusher:     p,
-		queue:      make(chan offer, queueSize),
-		timerQueue: make(chan timerNote, queueSize),
-		askQueue:   make(chan pendingAsk, queueSize),
+		Store:         st,
+		Subs:          subs,
+		Pusher:        p,
+		questionQueue: make(chan questionNote, queueSize),
+		timerQueue:    make(chan timerNote, queueSize),
 	}
+}
+
+// now is the clock one delivery reads the asks' deadlines against.
+func (n *Notifier) now() time.Time {
+	if n.Now != nil {
+		return n.Now()
+	}
+	return time.Now()
 }
 
 func (n *Notifier) warnf(format string, v ...any) {
@@ -277,25 +298,41 @@ func (n *Notifier) warnf(format string, v ...any) {
 	log.Printf(format, v...)
 }
 
-// NotifyOffer hands one committed offer to the queue and returns without
-// waiting for any network. That is its whole contract: an offer is a file
-// write, and a person watching their phone is allowed to be one second late.
+// NotifyQuestions hands the conversation whose questions may have changed to
+// the queue and returns without waiting for any network. That is its whole
+// contract: a question is a file write, and a person watching their phone is
+// allowed to be one second late.
 //
-// A full queue drops the offer with a warning. The offer itself is safe in
-// the conversation either way; what is lost is the notification, and the
-// line in the log says which one.
-func (n *Notifier) NotifyOffer(conversationID, offerID string) {
+// Every path that changes a conversation's outstanding questions calls this —
+// an offer arriving, an ask recorded, an answer, an approval, a decline, an
+// expiry, a conversation deleted, a decision taken in another tab — and each
+// calls it the same way, with the conversation id and nothing else. What the
+// notification will say is not decided here: it is read back from the store
+// when the note is worked, so a duplicated handoff repeats one payload, an
+// out-of-order one corrects the row, and a handoff from a second tab says the
+// same thing as one from the first. See QuestionsFor for the reading, and
+// web/sw.js for what a phone does with the count.
+//
+// A full queue drops the handoff with a warning. The questions themselves are
+// safe in the conversation either way; what is lost is the notification, and
+// the line in the log says which one. The next handoff for that conversation
+// restates the whole row, so a dropped one is a row that says last time
+// rather than a row that says something false — which is what lets this
+// channel stay best effort.
+func (n *Notifier) NotifyQuestions(conversationID string) {
+	if n == nil || conversationID == "" {
+		return
+	}
 	select {
-	case n.queue <- offer{conversationID: conversationID, offerID: offerID}:
+	case n.questionQueue <- questionNote{conversationID: conversationID}:
 	default:
-		n.warnf("push of offer %s in conversation %s dropped: the push queue is full",
-			offerID, conversationID)
+		n.warnf("push of the questions in conversation %s dropped: the push queue is full", conversationID)
 	}
 }
 
 // NotifyTimer hands one fired row — timer or reminder — to the queue and
-// returns without waiting for any network, exactly as NotifyOffer does its
-// offers. The text is the line the scheduler appended to the conversation
+// returns without waiting for any network, exactly as NotifyQuestions does
+// its conversations. The text is the line the scheduler appended to the conversation
 // (`timer-up: "<label>"`, or the reminder-up line naming the zone), which
 // the payload passes through as the notification body so the phone and the
 // log say the same sentence. The kind is the scheduler row's own, handed
@@ -314,152 +351,63 @@ func (n *Notifier) NotifyTimer(conversationID, timerID, kind, text string) {
 	}
 }
 
-// NotifyAsk hands one recorded ask to the queue and returns without waiting
-// for any network, exactly as NotifyOffer does its offers. It belongs at the
-// one moment an ask begins: the gate records it and calls this once. Not a
-// poll, not the same call attempted again while it waits (the ask that
-// already stands is the answer to that, and it already had its bell), and not
-// a decline, an expiry or a decision — those are ends of an ask rather than
-// askings.
-//
-// A full queue drops the notification with a warning. The ask itself is safe
-// in the conversation either way — it survives a restart and answers to its
-// id — and the line in the log says which one.
-func (n *Notifier) NotifyAsk(conversationID, askID, tool string) {
-	select {
-	case n.askQueue <- pendingAsk{conversationID: conversationID, askID: askID, tool: tool}:
-	default:
-		n.warnf("push of ask %s in conversation %s dropped: the push queue is full",
-			askID, conversationID)
-	}
-}
-
-// Run delivers until ctx ends: the one goroutine per server that turns
-// queued offers into pushes. A delivery that blocks for a minute delays the
-// offers queued behind it and nothing else.
+// Run delivers until ctx ends: the one goroutine per server that turns queued
+// handoffs into pushes. A delivery that blocks for a minute delays what is
+// queued behind it in the same channel and nothing in the other one.
 func (n *Notifier) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case o := <-n.queue:
-			n.deliver(ctx, o)
+		case q := <-n.questionQueue:
+			n.deliverQuestions(ctx, q)
 		case t := <-n.timerQueue:
 			n.deliverTimer(ctx, t)
-		case a := <-n.askQueue:
-			n.deliverAsk(ctx, a)
 		}
 	}
 }
 
-// deliverAsk sends ask a to every stored subscription: one push per
-// subscription per ask, no retry, the same receipt-and-pruning bargain the
-// offer and timer paths strike.
+// deliverQuestions sends one conversation's question bell to every stored
+// subscription: one push per subscription per handoff, no retry, the same
+// receipt-and-pruning bargain the timer path strikes.
 //
-// The note is checked against the conversation before anything goes out: the
-// ask must still be on the books and still waiting. A decision made between
-// the recording and this delivery — clicked in another tab, on another
-// screen, while this note sat in the queue — means the bell would ring for a
-// question that no longer exists, and bells like that train a person to
-// ignore the phone that is trying to reach them; an ask whose deadline passed
-// in the meantime is the same case on a clock. A conversation that has gone
-// missing between the gate and this delivery ends quietly, the way a deleted
-// timer's does: the delete was the person's decision.
-func (n *Notifier) deliverAsk(ctx context.Context, a pendingAsk) {
-	body, waiting, err := n.askBody(a)
+// What goes out is the conversation read now (see QuestionsFor), which is the
+// whole of how this path copes with a channel that drops, duplicates and
+// reorders: the note says only which conversation to look at, so a second
+// handoff for one conversation restates its row instead of adding to it, and a
+// question that stopped waiting between the handoff and this delivery is
+// simply not in the count — a bell for a question nobody can answer any more
+// trains a person to ignore the phone that is trying to reach them.
+func (n *Notifier) deliverQuestions(ctx context.Context, note questionNote) {
+	payload, err := QuestionsFor(n.Store, note.conversationID, n.now())
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return
-		}
-		n.warnf("push of ask %s: %v", a.askID, err)
+		n.warnf("push of the questions in conversation %s: %v", note.conversationID, err)
 		return
 	}
-	if !waiting {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		n.warnf("push of the questions in conversation %s: %v", note.conversationID, err)
 		return
 	}
+	// The subject of every line below carries the count, because the count is
+	// what was sent and a retraction — 0 waiting, the row closing — is the one
+	// delivery that looks like nothing from the outside.
+	subject := fmt.Sprintf("%s (%d waiting)", questionsSubject(note.conversationID), payload.Count)
+
 	subs := n.Subs.List()
 	accepted := 0
 	for _, sub := range subs {
 		status, err := n.Pusher.Send(ctx, sub, body)
 		switch {
 		case err != nil:
-			n.warnf("push of ask %s to %s: %v", a.askID, hostOf(sub.Endpoint), err)
-		case status == http.StatusNotFound || status == http.StatusGone:
-			if n.Subs.Remove(sub.Endpoint) {
-				n.warnf("push of ask %s to %s: status %d — subscription removed",
-					a.askID, hostOf(sub.Endpoint), status)
-			}
-		case status >= 200 && status < 300:
-			accepted++
-		default:
-			n.warnf("push of ask %s to %s: status %d (not retried)",
-				a.askID, hostOf(sub.Endpoint), status)
-		}
-	}
-	if accepted > 0 {
-		n.warnf("push of ask %s: %d of %d subscription(s) accepted", a.askID, accepted, len(subs))
-	}
-}
-
-// askBody renders the payload for one ask and says whether the ask is still
-// waiting in the conversation. The state string is the one approvals writes
-// (approvals.StateWaiting); push reads it rather than importing the gate, the
-// same way it reads the other meta fields this package already trusts.
-func (n *Notifier) askBody(a pendingAsk) ([]byte, bool, error) {
-	meta, err := n.Store.GetMeta(a.conversationID)
-	if err != nil {
-		return nil, false, fmt.Errorf("read conversation %s: %w", a.conversationID, err)
-	}
-	waiting := false
-	for i := range meta.PendingActions {
-		p := &meta.PendingActions[i]
-		if p.ID == a.askID && p.State == "waiting" {
-			waiting = true
-			break
-		}
-	}
-	if !waiting {
-		return nil, false, nil
-	}
-	body, err := json.Marshal(AskPayload{
-		Kind:           KindAsk,
-		Title:          meta.Title,
-		Prompt:         "`" + a.tool + "` is waiting for your decision.",
-		ConversationID: a.conversationID,
-		AskID:          a.askID,
-		Tool:           a.tool,
-	})
-	if err != nil {
-		return nil, false, fmt.Errorf("marshal the ask payload: %w", err)
-	}
-	return body, true, nil
-}
-
-// deliver sends offer o to every stored subscription. One push per
-// subscription per offer: the loop has no retry, because a push service that
-// said no to an offer about a decision that may already be made does not
-// deserve a second question — the failure is logged, the offer goes on
-// living in the conversation, and the person sees it there.
-func (n *Notifier) deliver(ctx context.Context, o offer) {
-	body, err := n.offerBody(o)
-	if err != nil {
-		n.warnf("push offer %s: %v", o.offerID, err)
-		return
-	}
-	subs := n.Subs.List()
-	accepted := 0
-	for _, sub := range subs {
-		status, err := n.Pusher.Send(ctx, sub, body)
-		switch {
-		case err != nil:
-			n.warnf("push of offer %s to %s: %v", o.offerID, hostOf(sub.Endpoint), err)
+			n.warnf("push of %s to %s: %v", subject, hostOf(sub.Endpoint), err)
 		case status == http.StatusNotFound || status == http.StatusGone:
 			// The push service says this subscription is gone — the browser
 			// unsubscribed, or its endpoint aged out. The row is now a lie
 			// about a browser that cannot be reached, and it goes.
 			if n.Subs.Remove(sub.Endpoint) {
-				n.warnf("push of offer %s to %s: status %d — subscription removed",
-					o.offerID, hostOf(sub.Endpoint), status)
+				n.warnf("push of %s to %s: status %d — subscription removed",
+					subject, hostOf(sub.Endpoint), status)
 			}
 		case status >= 200 && status < 300:
 			accepted++
@@ -468,64 +416,36 @@ func (n *Notifier) deliver(ctx context.Context, o offer) {
 			// from something that is not a push service at all — is one line and
 			// no second attempt. Every status has to land somewhere, or an answer
 			// outside the expected set is a push that silently did nothing.
-			n.warnf("push of offer %s to %s: status %d (not retried)",
-				o.offerID, hostOf(sub.Endpoint), status)
+			n.warnf("push of %s to %s: status %d (not retried)",
+				subject, hostOf(sub.Endpoint), status)
 		}
 	}
 	// The receipt. A push the services accepted has no other trace, and the
 	// one piece of evidence a notification that did not arrive needs is the
 	// line saying the far end said yes — that is what separates "the server
-	// never sent it" from "the browser was told and showed nothing". It is
-	// one line per offer, offers are a person being asked something, and the
+	// never sent it" from "the browser was told and showed nothing". It is one
+	// line per handoff, a handoff is a person being asked something, and the
 	// count is per subscription so a deployment watching two browsers can see
 	// one of them refuse. Nothing with no subscription to notify logs a
-	// receipt: an offer with nobody listening is the ordinary state of a
+	// receipt: a conversation with nobody listening is the ordinary state of a
 	// server that has never been subscribed to, not news.
 	if accepted > 0 {
-		n.warnf("push of offer %s: %d of %d subscription(s) accepted", o.offerID, accepted, len(subs))
+		n.warnf("push of %s: %d of %d subscription(s) accepted", subject, accepted, len(subs))
 	}
 }
 
-// offerBody renders the payload for one offer from the committed log: the
-// conversation's title, the offer entry's prompt, and the two ids. The read
-// is deliberately at delivery time — by then the write that triggered this
-// is long since on disk, and re-reading is what keeps the pushed prompt the
-// stored one.
-func (n *Notifier) offerBody(o offer) ([]byte, error) {
-	meta, err := n.Store.GetMeta(o.conversationID)
-	if err != nil {
-		return nil, fmt.Errorf("read conversation %s: %w", o.conversationID, err)
-	}
-	entries, err := n.Store.Read(o.conversationID)
-	if err != nil {
-		return nil, fmt.Errorf("read conversation %s: %w", o.conversationID, err)
-	}
-	prompt := ""
-	found := false
-	for i := range entries {
-		e := &entries[i]
-		if e.Role == store.RoleChoice && e.OfferID == o.offerID {
-			prompt = e.Prompt
-			found = true
-			break
-		}
-	}
-	if !found {
-		return nil, fmt.Errorf("conversation %s has no offer entry %s", o.conversationID, o.offerID)
-	}
-	return json.Marshal(Payload{
-		Title:          meta.Title,
-		Prompt:         prompt,
-		ConversationID: o.conversationID,
-		OfferID:        o.offerID,
-	})
+// questionsSubject is how the log names one conversation's bell.
+func questionsSubject(conversationID string) string {
+	return "the questions in conversation " + conversationID
 }
 
 // deliverTimer sends timer t to every stored subscription: one push per
 // subscription per fired timer, no retry, the same receipt-and-pruning
-// bargain deliver strikes for offers. It is a separate path rather than a
-// flag inside deliver so an offer's behaviour — payload, log lines, the
-// whole of it — cannot be changed by anything a timer does.
+// bargain deliverQuestions strikes for questions. It is a separate path rather
+// than a
+// flag inside deliverQuestions so an event's behaviour — payload, log lines,
+// the whole of it — cannot be changed by anything a question does, or the
+// other way round.
 //
 // A conversation that has gone missing between the fire and this delivery
 // (deleted while the note waited in the queue) ends quietly: the delete was
@@ -569,7 +489,7 @@ func (n *Notifier) deliverTimer(ctx context.Context, t timerNote) {
 }
 
 // timerBody renders the payload for one fired timer. The title is the live
-// conversation's, read at delivery time the way an offer's is; the prompt is
+// conversation's, read at delivery time the way a question bell's is; the prompt is
 // the fired entry's own line, which no re-read needs to reconstruct because
 // the code that wrote the entry handed it over.
 func (n *Notifier) timerBody(t timerNote) ([]byte, error) {

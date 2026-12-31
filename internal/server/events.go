@@ -83,16 +83,18 @@ func (s *Server) handleSourceEvent(w http.ResponseWriter, r *http.Request) {
 
 	// A quiet choice offer — one that waits on a person — goes to the push
 	// notifier as soon as it is committed; a handoff to a channel, so this
-	// response is not measured in push-service round trips. The exclusions
-	// each have a face: a replay (Reused) is the same offer arriving twice
-	// and notifies once; an outcome closes an offer rather than asking
-	// anything, and an answer (which never passes through here) is a
-	// question already answered; and a `reply: true` event is traffic inside
-	// a live model conversation — its ping, if the turn ends in a real
-	// ask_user offer, comes from that offer (appendTurn), not from the
-	// event that started the exchange.
+	// response is not measured in push-service round trips. What goes over is
+	// the conversation: the bell says how many questions wait there, and it
+	// reads that off the log rather than being told. The exclusions each have
+	// a face: a replay (Reused) is the same offer arriving twice, and it added
+	// nothing to the count so it says nothing; an outcome closes an offer rather
+	// than asking anything, and an answer (which never passes through here) is a
+	// question already answered; and a `reply: true` event is traffic inside a
+	// live model conversation — its ping, if the turn ends in a real ask_user
+	// offer, comes from that offer, not from the event that started the
+	// exchange.
 	if !res.Reused && !res.Reply && res.Kind == sources.KindChoice {
-		s.notifyOffer(res.ConversationID, res.OfferID)
+		s.notifyQuestions(res.ConversationID)
 	}
 
 	if !res.Reused && sources.DeliverToLocalHost(ev.DeliverTo) {

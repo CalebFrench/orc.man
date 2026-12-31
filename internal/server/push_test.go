@@ -1,10 +1,12 @@
-// Tests for the push surface: the three endpoints, and the two moments an
-// offer becomes a notification.
+// Tests for the push surface: the three endpoints, and every server route that
+// changes how many questions a conversation has waiting — which is what becomes
+// a notification now, so the routes under test are the offer's, the answer's, the
+// gate's, both decision routes, both expiry routes and the delete.
 //
 // The recording Pusher here plays the part of the push services: it records
 // what the Notifier hands it, sleeps when a test wants to watch a request
 // not wait for it, and answers 404, 410 or 500 when a test wants to see who
-// gets pruned. Everything above it — the queue, the offer re-read, the
+// gets pruned. Everything above it — the queue, the conversation re-read, the
 // pruning — is the real wiring; main.go assembles the same objects, this
 // file just swaps the internet for a recorder.
 
@@ -300,14 +302,35 @@ func TestPushWritesRequireTheFetchHeader(t *testing.T) {
 	}
 }
 
-// The model's ask_user offer notifies exactly once — and answering it
-// notifies nothing: the answer closes a question, it does not ask one.
-func TestModelOfferNotifiesOnceAndAnswerStaysQuiet(t *testing.T) {
+// questionBell reads one recorded send as the conversation's question bell and
+// refuses anything that is not one: a transition that rang with the wrong kind
+// would land on the phone as a row that never closes, because the worker closes
+// rows by tag and the tag is built from the conversation this payload names.
+func questionBell(t *testing.T, s recordedSend) push.QuestionPayload {
+	t.Helper()
+	var payload push.QuestionPayload
+	if err := json.Unmarshal([]byte(s.payload), &payload); err != nil {
+		t.Fatalf("the pushed payload is not JSON: %v (body %q)", err, s.payload)
+	}
+	if payload.Kind != push.KindQuestion {
+		t.Fatalf("the pushed payload is kind %q, want %q: the body was %q",
+			payload.Kind, push.KindQuestion, s.payload)
+	}
+	return payload
+}
+
+// The model's ask_user offer rings its conversation's bell once, and answering
+// it rings again — at zero. Under one row per question the answer was silent,
+// which worked because nothing was left to say; under one row per conversation
+// the answer is the moment the standing row learns to go away, so silence is
+// the bug and the zero is the fix.
+func TestModelOfferRingsOnceAndAnsweringItRingsZero(t *testing.T) {
 	ts := newTestServer(t)
 	rec := ts.withPush()
 	ts.subscribePush("https://push.example/fm/one")
 
 	convID, offerID, options := ts.offeredConversation()
+	title := ts.meta(convID).Title
 
 	waitPushes(t, rec, 1)
 	time.Sleep(50 * time.Millisecond)
@@ -315,36 +338,48 @@ func TestModelOfferNotifiesOnceAndAnswerStaysQuiet(t *testing.T) {
 		t.Fatalf("%d pushes for one ask_user offer, want exactly 1", got)
 	}
 
-	var payload map[string]string
-	if err := json.Unmarshal([]byte(rec.last().payload), &payload); err != nil {
-		t.Fatalf("the pushed payload is not JSON: %v", err)
+	bell := questionBell(t, rec.last())
+	if bell.ConversationID != convID || bell.OfferID != offerID {
+		t.Errorf("payload ids = %q/%q, want conversation %q and offer %q",
+			bell.ConversationID, bell.OfferID, convID, offerID)
 	}
-	if payload["offer_id"] != offerID || payload["conversation_id"] != convID {
-		t.Errorf("payload ids = %q/%q, want %q/%q",
-			payload["conversation_id"], payload["offer_id"], convID, offerID)
+	if bell.Count != 1 {
+		t.Errorf("payload count = %d, want the one question the conversation holds", bell.Count)
 	}
-	if payload["prompt"] != "Which one should I delete?" {
-		t.Errorf("payload prompt = %q, want the offer's committed prompt", payload["prompt"])
+	if bell.Prompt != "Which one should I delete?" {
+		t.Errorf("payload prompt = %q, want the offer's committed prompt", bell.Prompt)
 	}
-	if payload["title"] == "" {
-		t.Error("payload carries no title for the notification")
+	if bell.Title != "1 waiting in "+title {
+		t.Errorf("payload title = %q, want %q", bell.Title, "1 waiting in "+title)
 	}
 
-	// Answer: the conversation keeps moving, no notification.
+	// Answering is the other half of the bell's job. The row on the phone says
+	// "1 waiting in …" until something says otherwise; only this second send,
+	// read back at zero, takes it down.
 	ans := ts.answer(convID, map[string]string{"offer_id": offerID, "option_id": options[0].ID})
 	if ans.Code != http.StatusCreated {
 		t.Fatalf("answer = %d %s, want 201", ans.Code, ans.Body)
 	}
+	waitPushes(t, rec, 2)
 	time.Sleep(100 * time.Millisecond)
-	if got := rec.count(); got != 1 {
-		t.Errorf("%d pushes after answering an offer, want the offer's single one", got)
+	if got := rec.count(); got != 2 {
+		t.Errorf("%d pushes after answering an offer, want the offer's one and its retraction", got)
+	}
+
+	after := questionBell(t, rec.last())
+	if after.ConversationID != convID || after.Count != 0 {
+		t.Errorf("the retraction = conversation %q count %d, want conversation %q at 0",
+			after.ConversationID, after.Count, convID)
+	}
+	if after.OfferID != "" {
+		t.Errorf("the zero still names offer %q: nothing waits, so there is nothing to answer", after.OfferID)
 	}
 }
 
-// A streamed offer notifies once too: the offer lands in appendTurn whether
-// it arrived whole or event by event, and both paths are the same line of
+// A streamed offer rings once too: the offer lands in appendTurn whether it
+// arrived whole or event by event, and both paths are the same line of
 // notification code — the test says the stream actually takes it.
-func TestStreamedOfferNotifiesOnce(t *testing.T) {
+func TestStreamedOfferRingsOnce(t *testing.T) {
 	ts := newTestServer(t)
 	rec := ts.withPush()
 	ts.subscribePush("https://push.example/fm/one")
@@ -360,9 +395,9 @@ func TestStreamedOfferNotifiesOnce(t *testing.T) {
 	defer cancel()
 	defer resp.Body.Close()
 
-	// Read to the terminal line — the one carrying the stored offer.
-	// The notification fires before that line is written, so its absence
-	// by the end of the stream is a missing push, not a slow one.
+	// Read to the terminal line — the one carrying the stored offer. The
+	// notification fires before that line is written, so its absence by the end
+	// of the stream is a missing ring, not a slow one.
 	for {
 		line, err := br.ReadString('\n')
 		if err != nil {
@@ -377,27 +412,30 @@ func TestStreamedOfferNotifiesOnce(t *testing.T) {
 		}
 	}
 
-	// The streamed turn's offer is in the log; one push follows it.
+	// The streamed turn's offer is in the log; one bell follows it.
 	waitPushes(t, rec, 1)
 	time.Sleep(100 * time.Millisecond)
 	if got := rec.count(); got != 1 {
 		t.Fatalf("%d pushes for one streamed offer, want exactly 1", got)
 	}
-	var payload map[string]string
-	if err := json.Unmarshal([]byte(rec.last().payload), &payload); err != nil {
-		t.Fatalf("payload: %v", err)
+	bell := questionBell(t, rec.last())
+	if bell.ConversationID != conv.ID || bell.Count != 1 {
+		t.Errorf("the bell = conversation %q count %d, want this conversation at 1",
+			bell.ConversationID, bell.Count)
 	}
-	if payload["prompt"] != "Restart the worker now?" {
-		t.Errorf("payload prompt = %q, want the streamed offer's prompt", payload["prompt"])
+	if bell.Prompt != "Restart the worker now?" {
+		t.Errorf("payload prompt = %q, want the streamed offer's prompt", bell.Prompt)
 	}
 }
 
-// The source's choice event notifies once per offer: the first post does,
-// the retry of it does not (the offer is the same offer), an outcome closes
-// something rather than asking anything, and a reply: true event is traffic
-// inside a live model conversation whose notification — if any — belongs to
-// the ask_user offer the turn ends in, not to the event.
-func TestSourceChoiceEventNotifiesOncePerOffer(t *testing.T) {
+// The source's choice event rings once per offer. The exclusions each say why
+// they are quiet rather than merely being quiet: a replay is the same offer
+// arriving twice and changed no count, an outcome reports on a question rather
+// than asking one, and a `reply: true` event is traffic inside a live model
+// conversation whose ring — if any — belongs to the ask_user offer the turn
+// ends in. The answer that follows is not on this list: it restates the
+// conversation at zero like any other decision.
+func TestSourceChoiceEventRingsOncePerOffer(t *testing.T) {
 	ts := newTestServer(t)
 	rec := ts.withPush()
 	ts.subscribePush("https://push.example/fm/one")
@@ -405,12 +443,15 @@ func TestSourceChoiceEventNotifiesOncePerOffer(t *testing.T) {
 
 	first := ts.mustSourceEvent(token, choiceBody("ev-1"))
 	waitPushes(t, rec, 1)
-	if got := rec.last(); !strings.Contains(got.payload, first.OfferID) {
-		t.Errorf("the push names %q, want offer %q", got.payload, first.OfferID)
+	bell := questionBell(t, rec.last())
+	if bell.ConversationID != first.ConversationID || bell.OfferID != first.OfferID {
+		t.Errorf("the bell names conversation %q offer %q, want %q and %q",
+			bell.ConversationID, bell.OfferID, first.ConversationID, first.OfferID)
 	}
 
-	// The same event_id again: the response is the same, no second offer,
-	// no second notification.
+	// The same event_id again: the response is the same, no second offer, and
+	// no second bell — the count did not move, and a row already saying
+	// "1 waiting" said it correctly the whole time.
 	again := ts.mustSourceEvent(token, choiceBody("ev-1"))
 	if again.OfferID != first.OfferID {
 		t.Fatalf("the replay produced a different offer %q vs %q", again.OfferID, first.OfferID)
@@ -420,34 +461,33 @@ func TestSourceChoiceEventNotifiesOncePerOffer(t *testing.T) {
 		t.Fatalf("%d pushes for one choice event posted twice, want 1", got)
 	}
 
-	// A person answers the offer: an answer closes a question and must
-	// not ping; then the source reports the outcome, which closes it
-	// again in the log — also silent.
+	// The person answers: the conversation drops to zero, and that is a thing
+	// worth a send. Then the source reports the outcome, which reports on an
+	// answered question rather than asking anything — nothing moved, so nothing
+	// is said.
 	ts.mustAnswer(first.ConversationID, first.OfferID, "merge")
-	time.Sleep(50 * time.Millisecond)
-	if got := rec.count(); got != 1 {
-		t.Errorf("%d pushes after answering a source offer, want the one it arrived with", got)
+	waitPushes(t, rec, 2)
+	if after := questionBell(t, rec.last()); after.Count != 0 {
+		t.Errorf("after the answer the conversation rings at %d, want 0", after.Count)
 	}
 	ts.mustSourceEvent(token, outcomeBody("ev-2", first.OfferID))
 	time.Sleep(100 * time.Millisecond)
-	if got := rec.count(); got != 1 {
-		t.Errorf("%d pushes after an outcome, want the choice event's single one", got)
+	if got := rec.count(); got != 2 {
+		t.Errorf("%d pushes after an outcome, want the answer's zero to be the last word", got)
 	}
 
-	// A reply: true event — a source handing the model something to chew
-	// on. The model's answer here is plain text (no ask_user), so nothing
-	// should notify.
+	// A reply: true event — a source handing the model something to chew on.
+	// The model's answer here is plain text (no ask_user), so nothing notifies:
+	// the ticket's exclusion holds even though the event did write a choice
+	// entry, because that entry is traffic inside a live exchange.
 	ts.Upstream.Reply = func(fakeUpstreamRequest) (int, string) {
 		return http.StatusOK, completionBody("Noted.", "stop", testPromptTokens)
 	}
-	// The choice half of a reply: true event is an offer, but it is traffic
-	// inside a live model conversation — the ticket's exclusion, so no ping
-	// here whatever the turn does next.
 	body := choiceBody("ev-3")
 	body["reply"] = true
 	ts.mustSourceEvent(token, body)
 	time.Sleep(150 * time.Millisecond)
-	if got := rec.count(); got != 1 {
+	if got := rec.count(); got != 2 {
 		t.Errorf("%d pushes after a reply: true event, want none new", got)
 	}
 }
@@ -472,11 +512,14 @@ func TestOfferRequestDoesNotWaitForPushDelivery(t *testing.T) {
 	waitPushes(t, rec, 1)
 }
 
-// A phone whose app is closed learns of a new ask exactly one bell later:
-// one notification for the one ask it is, naming the conversation it waits
-// in and the tool it waits on. A bell means "a decision is now owed" — so
-// the moment the gate records a new ask is its one and only ringing.
-func TestPendingAskRingsOneBellNamingConversationAndTool(t *testing.T) {
+// A phone whose app is closed learns of a new ask exactly one bell later: the
+// conversation's row, restated to say one question waits there and naming the
+// tool it waits on. A bell means "this conversation now waits on you", so the
+// moment the gate records a new ask is its one and only ringing — and the same
+// call attempted again while its ask waits reuses that ask, changes no count,
+// and says nothing. A phone does not buzz afresh every time the model nudges
+// the same stopped call.
+func TestPendingAskRingsTheConversationsBellNamingTheTool(t *testing.T) {
 	ts := newTestServer(t)
 	ts.withTickets("task_comment")
 	ts.withGate(time.Minute)
@@ -492,61 +535,56 @@ func TestPendingAskRingsOneBellNamingConversationAndTool(t *testing.T) {
 	if got := rec.count(); got != 1 {
 		t.Fatalf("%d bells for one recorded ask, want exactly 1", got)
 	}
-	var payload map[string]string
-	if err := json.Unmarshal([]byte(rec.last().payload), &payload); err != nil {
-		t.Fatalf("the ask's payload is not JSON: %v", err)
-	}
-	as := ts.meta(conv.ID).PendingActions
-	if len(as) != 1 {
-		t.Fatalf("pending actions = %+v, want the one ask", as)
-	}
-	askID := as[0].ID
-	if payload["kind"] != "ask" {
-		t.Errorf("payload kind = %q, want ask: a phone tells the three bells apart on this field", payload["kind"])
-	}
-	if payload["conversation_id"] != conv.ID || payload["ask_id"] != askID {
-		t.Errorf("payload ids = %q/%q, want conversation %s and ask %s",
-			payload["conversation_id"], payload["ask_id"], conv.ID, askID)
-	}
-	if payload["tool"] != "task_comment" {
-		t.Errorf("payload tool = %q, want the tool the ask waits on", payload["tool"])
-	}
-	if payload["title"] != conv.Title {
-		t.Errorf("payload title = %q, want the conversation's %q", payload["title"], conv.Title)
-	}
-	if !strings.Contains(payload["prompt"], "task_comment") || !strings.Contains(payload["prompt"], "waiting") {
-		t.Errorf("payload prompt = %q, want a line naming the tool and the waiting", payload["prompt"])
+	asks := ts.meta(conv.ID).PendingActions
+	if len(asks) != 1 {
+		t.Fatalf("pending actions = %+v, want the one ask", asks)
 	}
 
-	// The same call attempted again while its ask waits reuses that ask —
-	// which already had its bell. A phone does not buzz afresh every time
-	// the model nudges the same stopped call.
+	bell := questionBell(t, rec.last())
+	if bell.ConversationID != conv.ID || bell.AskID != asks[0].ID {
+		t.Errorf("payload ids = %q/%q, want conversation %s and ask %s",
+			bell.ConversationID, bell.AskID, conv.ID, asks[0].ID)
+	}
+	if bell.Count != 1 {
+		t.Errorf("payload count = %d, want the one question the conversation holds", bell.Count)
+	}
+	if bell.Tool != "task_comment" {
+		t.Errorf("payload tool = %q, want the tool the ask waits on", bell.Tool)
+	}
+	if bell.Title != "1 waiting in "+conv.Title {
+		t.Errorf("payload title = %q, want %q", bell.Title, "1 waiting in "+conv.Title)
+	}
+	if !strings.Contains(bell.Prompt, "task_comment") || !strings.Contains(bell.Prompt, "waiting") {
+		t.Errorf("payload prompt = %q, want a line naming the tool and the waiting", bell.Prompt)
+	}
+
 	ts.gateTurn(t, conv.ID, "task_comment", arguments)
 	time.Sleep(150 * time.Millisecond)
 	if got := rec.count(); got != 1 {
 		t.Errorf("%d bells after the waiting ask was reused, want the one it began with", got)
 	}
 
-	// Allowing it runs the stored call and closes the ask: an ending asks
-	// nothing, and the phone says nothing.
-	dec := ts.request(http.MethodPost, "/v1/conversations/"+conv.ID+"/pending/"+askID+"/decision",
+	// Allowing it runs the stored call and closes the ask. The row that said
+	// "1 waiting in …" said its last truth: this send, at zero, retires it.
+	dec := ts.request(http.MethodPost, "/v1/conversations/"+conv.ID+"/pending/"+asks[0].ID+"/decision",
 		map[string]string{"decision": "approve"})
 	if dec.Code != http.StatusOK {
 		t.Fatalf("approve = %d %s, want 200", dec.Code, dec.Body)
 	}
-	time.Sleep(150 * time.Millisecond)
-	if got := rec.count(); got != 1 {
-		t.Errorf("%d bells after an approval, want the ask's single one", got)
+	waitPushes(t, rec, 2)
+	if after := questionBell(t, rec.last()); after.Count != 0 {
+		t.Errorf("after the approval the conversation rings at %d, want 0", after.Count)
 	}
 }
 
-// The other endings stay quiet too — decline, a decision found expired, the
-// sweep's stale line — and a genuinely new ask does ring again: the bell is
-// per ask, not per tool, and not per conversation. This is the "no bell on
-// decline, expiry, or a decision made in another tab" of the ticket; every
-// decision route lands in this server whichever tab clicked it, and none of
-// them asks anything of a phone.
-func TestEndingAnAskRingsNothingAndANewAskRings(t *testing.T) {
+// Every ending a decision can take — approve, decline, a decision that finds
+// the ask stale, the sweep's stale line — restates the conversation instead of
+// ringing a fresh bell or staying silent. Restating is how the zero travels: a
+// tab that clicked Approve cannot leave the phone's row saying a decision is
+// owed, and the route that tab used is the same route whichever tab used it.
+// A genuinely new ask restates the row at one again, because the row belongs to
+// the conversation and comes back the moment anything waits in it.
+func TestAskDecisionsRestateTheRowAndANewAskRingsItAgain(t *testing.T) {
 	ts := newTestServer(t)
 	ts.withTickets("task_comment")
 	gate := ts.withGate(time.Minute)
@@ -564,23 +602,24 @@ func TestEndingAnAskRingsNothingAndANewAskRings(t *testing.T) {
 	if decl.Code != http.StatusOK {
 		t.Fatalf("decline = %d %s, want 200", decl.Code, decl.Body)
 	}
-	time.Sleep(150 * time.Millisecond)
-	if got := rec.count(); got != 1 {
-		t.Errorf("%d bells after a decline, want the declined ask's single one", got)
-	}
-
-	// A fresh call after the decline is a fresh ask — a new decision owed is
-	// a new bell, and a bell that only rang once per conversation's lifetime
-	// would leave the person never hearing about the second decision.
-	ts.gateTurn(t, conv.ID, "task_comment", arguments)
 	waitPushes(t, rec, 2)
-	if got := rec.last(); !strings.Contains(got.payload, `"ask"`) {
-		t.Errorf("the second bell is %q, want another ask payload", got.payload)
+	if after := questionBell(t, rec.last()); after.Count != 0 {
+		t.Errorf("after a decline the conversation rings at %d, want 0: the declined ask must not leave a row standing", after.Count)
 	}
 
-	// Past the deadline, the decision path finds the ask stale: 410, the
-	// stale line in the conversation — and silence on the phone. A bell for
-	// a question that can no longer be answered rings for nobody.
+	// A fresh call after the decline is a fresh ask, and the row reappears — a
+	// bell held silent for the conversation's whole life would leave the second
+	// decision unheard.
+	ts.gateTurn(t, conv.ID, "task_comment", `{"project":"orc.man","ticket":"7c4eacc0","body":"ship it"}`)
+	waitPushes(t, rec, 3)
+	again := questionBell(t, rec.last())
+	if again.Count != 1 || again.Tool != "task_comment" || again.AskID == "" {
+		t.Errorf("the second ask rang as %+v, want one question naming the tool and the new ask", again)
+	}
+
+	// Past the deadline the decision path finds the ask stale: 410, the stale
+	// line in the conversation — and a zero on the phone, because a question
+	// that can no longer be answered must not keep its row up.
 	askID = ts.meta(conv.ID).PendingActions[0].ID
 	gate.Now = func() time.Time { return time.Now().Add(time.Hour) }
 	exp := ts.request(http.MethodPost, "/v1/conversations/"+conv.ID+"/pending/"+askID+"/decision",
@@ -588,13 +627,111 @@ func TestEndingAnAskRingsNothingAndANewAskRings(t *testing.T) {
 	if exp.Code != http.StatusGone {
 		t.Fatalf("approving an expired ask = %d %s, want 410", exp.Code, exp.Body)
 	}
+	waitPushes(t, rec, 4)
+	if after := questionBell(t, rec.last()); after.Count != 0 {
+		t.Errorf("after a decision that found the ask expired the conversation rings at %d, want 0", after.Count)
+	}
+
 	// And the sweep, which is the expiry nobody clicked for, speaks the same
-	// way: a transcript line, no bell.
+	// way. It repeats the zero rather than inventing a new message: the row is
+	// gone by now and a duplicate retraction closes nothing twice.
 	ts.Server.AnnounceExpired(conv.ID, store.PendingAction{
 		ID: askID, Tool: "task_comment", Conversation: conv.ID,
 	})
-	time.Sleep(150 * time.Millisecond)
+	waitPushes(t, rec, 5)
+	if after := questionBell(t, rec.last()); after.Count != 0 {
+		t.Errorf("the sweep's line rang the conversation at %d, want 0", after.Count)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := rec.count(); got != 5 {
+		t.Errorf("%d bells in all, want five: one per change of state and nothing beside them", got)
+	}
+}
+
+// One offer and one ask in the same conversation are two questions and one
+// notification: the second arrival restates the row as "2 waiting" and names the
+// older of the two. This is the ticket's arithmetic, and it is done by reading
+// the log at the moment of the send — nothing between the two questions ever
+// held a number.
+func TestOfferAndAskInOneConversationAreOneBellSayingTwo(t *testing.T) {
+	ts := newTestServer(t)
+	ts.withTickets("task_comment")
+	ts.withGate(time.Minute)
+	rec := ts.withPush()
+	ts.subscribePush("https://push.example/fm/two")
+
+	convID, offerID, options := ts.offeredConversation()
+	waitPushes(t, rec, 1)
+	first := questionBell(t, rec.last())
+	if first.Count != 1 || first.OfferID != offerID {
+		t.Fatalf("the offer rang as %+v, want one question naming the offer", first)
+	}
+
+	ts.gateTurn(t, convID, "task_comment", `{"project":"orc.man","ticket":"7c4eacc0","body":"nice work"}`)
+	waitPushes(t, rec, 2)
+	time.Sleep(100 * time.Millisecond)
 	if got := rec.count(); got != 2 {
-		t.Errorf("%d bells after an expiry, want the two asks' and nothing for their endings", got)
+		t.Fatalf("%d sends for two questions, want one per question and no more", got)
+	}
+
+	both := questionBell(t, rec.last())
+	if both.ConversationID != convID {
+		t.Errorf("the second bell names conversation %q, want %q", both.ConversationID, convID)
+	}
+	if both.Count != 2 {
+		t.Errorf("payload count = %d, want both the offer and the ask", both.Count)
+	}
+	if both.Title != "2 waiting in "+ts.meta(convID).Title {
+		t.Errorf("payload title = %q, want %q", both.Title, "2 waiting in "+ts.meta(convID).Title)
+	}
+	// The offer came first, so the row names the offer and points at it: the
+	// one question a person can act on from a lock screen is the oldest.
+	if both.OfferID != offerID || both.Prompt != "Which one should I delete?" {
+		t.Errorf("the row of two names offer %q with prompt %q, want the older offer and its words",
+			both.OfferID, both.Prompt)
+	}
+	if both.AskID != "" {
+		t.Errorf("the row points at ask %q while the older question is the offer", both.AskID)
+	}
+
+	// Answering the offer leaves one question, and the row says so and switches
+	// to naming the ask — the count and the named question both come back from
+	// the log, so a tab that answered the offer cannot leave the phone holding
+	// a button to a question already answered.
+	ts.mustAnswer(convID, offerID, options[0].ID)
+	waitPushes(t, rec, 3)
+	rest := questionBell(t, rec.last())
+	if rest.Count != 1 || rest.OfferID != "" || rest.AskID == "" || rest.Tool != "task_comment" {
+		t.Errorf("after the answer the row is %+v, want one question naming the ask and its tool", rest)
+	}
+}
+
+// Deleting the conversation is a count-changing transition like any other: what
+// was waiting stops waiting, and the row has to hear about it. A deleted
+// conversation's bell is a zero, not silence and not a payload naming a
+// conversation that no longer exists.
+func TestDeletingAConversationRestatesItsBellToZero(t *testing.T) {
+	ts := newTestServer(t)
+	rec := ts.withPush()
+	ts.subscribePush("https://push.example/fm/del")
+
+	convID, _, _ := ts.offeredConversation()
+	waitPushes(t, rec, 1)
+
+	if del := ts.request(http.MethodDelete, "/v1/conversations/"+convID, nil); del.Code != http.StatusNoContent {
+		t.Fatalf("delete = %d %s, want 204", del.Code, del.Body)
+	}
+	waitPushes(t, rec, 2)
+	time.Sleep(100 * time.Millisecond)
+	if got := rec.count(); got != 2 {
+		t.Errorf("%d sends around a delete, want the offer's bell and its retraction", got)
+	}
+
+	after := questionBell(t, rec.last())
+	if after.ConversationID != convID || after.Count != 0 {
+		t.Errorf("the delete rang %+v, want conversation %q at 0", after, convID)
+	}
+	if after.OfferID != "" || after.AskID != "" {
+		t.Errorf("the delete's retraction still names %q/%q: the conversation is gone", after.OfferID, after.AskID)
 	}
 }

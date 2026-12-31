@@ -181,15 +181,17 @@ func TestReminderNotificationSaysReminderAndCarriesItsZone(t *testing.T) {
 	}
 }
 
-// The distinguishability is a two-way street: the offer payload has no kind,
-// and adding timers must not have quietly retagged it. A phone written for
-// offers still reads offers unchanged; a phone written for either reads kind
-// where it exists.
-func TestOfferPayloadStaysKindlessAndUnchanged(t *testing.T) {
+// The two categories stay tellable apart, which is the whole of a worker being
+// able to treat them differently. A question declares itself with kind
+// "question" and a count; a fired row declares itself with its own kind and a
+// timer_id and no count. Nothing about one is inferred from the absence of the
+// other, and the ids each carry are the ones the worker must not use as a tag
+// for the other's row.
+func TestQuestionAndEventPayloadsDeclareThemselves(t *testing.T) {
 	st, convID, offerID := offerConversation(t)
 	h := timerNotifier(t, st, nil, nil)
 
-	h.notifier.NotifyOffer(convID, offerID)
+	h.notifier.NotifyQuestions(convID)
 
 	deadline := time.Now().Add(3 * time.Second)
 	for h.pusher.count() < 2 && time.Now().Before(deadline) {
@@ -203,26 +205,37 @@ func TestOfferPayloadStaysKindlessAndUnchanged(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
 			t.Fatalf("payload: %v", err)
 		}
-		if _, ok := payload["kind"]; ok {
-			t.Errorf("the offer payload grew a kind: %v", payload["kind"])
+		if payload["kind"] != KindQuestion {
+			t.Errorf("the question payload's kind = %v, want %q: a worker that cannot see it is a bell that cannot be told from an event",
+				payload["kind"], KindQuestion)
 		}
 		if payload["offer_id"] != offerID || payload["conversation_id"] != convID {
-			t.Errorf("offer payload ids = %v/%v, want %q/%q",
+			t.Errorf("question payload ids = %v/%v, want %q/%q",
 				payload["offer_id"], payload["conversation_id"], offerID, convID)
+		}
+		if payload["count"] != float64(1) {
+			t.Errorf("question payload count = %v, want 1", payload["count"])
+		}
+		// A fired row's field, absent here: a question that grew a timer_id
+		// would be tagged as an event and stack instead of replacing.
+		if _, ok := payload["timer_id"]; ok {
+			t.Errorf("the question payload grew a timer_id: %v", payload)
 		}
 	}
 }
 
 // The handoff returns before the push service answers, and the two queues
-// are genuinely separate: an offer may sit in the first while a timer goes
-// out of the second, and one queue's wait is never the other's delay.
-func TestNotifyTimerDoesNotWaitAndDoesNotShareTheOfferQueue(t *testing.T) {
-	st, convID, offerID := offerConversation(t)
+// are genuinely separate: a conversation's bell may sit in the first while a
+// fired row goes out of the second, and one queue's wait is never the other's
+// delay.
+func TestNotifyTimerDoesNotWaitAndDoesNotShareTheQuestionQueue(t *testing.T) {
+	st, convID, _ := offerConversation(t)
 	h := timerNotifier(t, st, []string{"https://push.example/only"}, nil)
 	h.pusher.delay = 250 * time.Millisecond
 
-	// The pusher is now holding the offer; the timer must not queue behind it.
-	h.notifier.NotifyOffer(convID, offerID)
+	// The pusher is now holding the conversation's bell; the timer must not
+	// queue behind it.
+	h.notifier.NotifyQuestions(convID)
 	start := time.Now()
 	h.notifier.NotifyTimer(convID, "tim_now12345", KindTimer, `timer-up: "kettle"`)
 	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
@@ -239,14 +252,14 @@ func TestNotifyTimerDoesNotWaitAndDoesNotShareTheOfferQueue(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
 			t.Fatalf("payload: %v", err)
 		}
-		if k, ok := payload["kind"].(string); ok {
-			kinds[k]++
-		} else {
-			kinds["(offer)"]++
+		k, _ := payload["kind"].(string)
+		if k == "" {
+			k = "(kindless)"
 		}
+		kinds[k]++
 	}
-	if kinds["(offer)"] != 1 || kinds[KindTimer] != 1 {
-		t.Errorf("queue kinds = %v, want the offer's one push and the timer's one", kinds)
+	if kinds[KindQuestion] != 1 || kinds[KindTimer] != 1 {
+		t.Errorf("queue kinds = %v, want the conversation's one push and the timer's one", kinds)
 	}
 }
 

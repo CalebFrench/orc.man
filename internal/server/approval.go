@@ -117,10 +117,14 @@ func (s *Server) runTicketCommand(ctx context.Context, conversation string, call
 	s.warnf("approval: conversation %s tool %s ref %q decision asked outcome %s",
 		conversation, name, ref, outcome)
 	if created {
-		// The one bell for the one ask. A handoff, never a wait: a push
-		// service asleep does not slow this turn, and a server without a push
-		// notifier rings nothing at all (see notifyAsk).
-		s.notifyAsk(conversation, action)
+		// The one handoff for the one ask — and it names the conversation, not
+		// the ask: a phone shows a conversation's questions as one row that
+		// counts them all, so what a new ask changes is the count, and what the
+		// row says is read back from the store (see NotifyQuestions). A
+		// handoff, never a wait: a push service asleep does not slow this turn,
+		// and a server without a push notifier rings nothing at all. A reused
+		// ask gets nothing at all: it changed no count, and it had its bell.
+		s.notifyQuestions(conversation)
 		return notExecutedProse(name, action, false), &action
 	}
 	return notExecutedProse(name, action, true), nil
@@ -217,6 +221,14 @@ func (s *Server) decideApprove(w http.ResponseWriter, ctx context.Context, conve
 		return
 	}
 
+	// The claim took the ask out of the waiting column, so this conversation
+	// now has one fewer question outstanding — and it has, whether or not the
+	// call below comes off, which is why the row is told before the slow part
+	// rather than after it. A second handoff follows the settle: a row restated
+	// twice is one row, and the restatement is how a tab that is not the one
+	// that clicked finds out.
+	s.notifyQuestions(conversation)
+
 	// The stored bytes, unchanged — this is what was shown and what was
 	// allowed, and nothing between the two edits them. The call goes through
 	// the same client the turn would have used, once, with the same no-retry
@@ -228,6 +240,10 @@ func (s *Server) decideApprove(w http.ResponseWriter, ctx context.Context, conve
 	s.appendApprovalLine(conversation, fmt.Sprintf("%s: %s", action.Tool, strings.TrimSpace(text)))
 	s.warnf("approval: conversation %s tool %s ref %q decision approved outcome ran",
 		conversation, action.Tool, action.Ref)
+	// And the row again now the ask is off the books altogether, so a
+	// conversation whose approved call was its last question says so even when
+	// the first handoff's push is the one the push service dropped.
+	s.notifyQuestions(conversation)
 
 	s.replyJSON(w, http.StatusOK, map[string]any{
 		"decision": "approved",
@@ -261,6 +277,11 @@ func (s *Server) decideDecline(w http.ResponseWriter, conversation, pendingID st
 		"declined by the person; the call was not run"))
 	s.warnf("approval: conversation %s tool %s ref %q decision declined outcome not-run",
 		conversation, action.Tool, action.Ref)
+	// A decline answers a question, so the count drops and the row follows:
+	// nothing new rings, and a conversation whose last question this was has
+	// its row taken away. It is the same recompute whichever tab the click came
+	// from, because it is the same route and the same store.
+	s.notifyQuestions(conversation)
 
 	s.replyJSON(w, http.StatusOK, map[string]any{
 		"decision": "declined",
@@ -278,6 +299,10 @@ func (s *Server) recordExpired(conversation string, action store.PendingAction) 
 		"expired unanswered; the call was not run and cannot be run now"))
 	s.warnf("approval: conversation %s tool %s ref %q decision expired outcome not-run",
 		conversation, action.Tool, action.Ref)
+	// The ask is a question nobody can answer any more, which for the count is
+	// the same as its not being there: nobody has to announce the expiry, the
+	// recompute reads the deadline itself.
+	s.notifyQuestions(conversation)
 }
 
 // AnnounceExpired is the sweep's voice: the background expiry loop hands each
@@ -289,6 +314,10 @@ func (s *Server) AnnounceExpired(conversation string, action store.PendingAction
 		"expired unanswered; the call was not run"))
 	s.warnf("approval: conversation %s tool %s ref %q decision expired outcome not-run",
 		conversation, action.Tool, action.Ref)
+	// The sweep is the expiry nobody clicked for, and a phone hears of it the
+	// same way: a recompute, which for the ask that was the last question
+	// standing is the retraction that closes the row.
+	s.notifyQuestions(conversation)
 }
 
 // AnnounceInterrupted is the startup recovery's voice: a call that was allowed

@@ -53,7 +53,7 @@ func TestReadmeRecordsTheHandPass(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read README.md: %v", err)
 	}
-	const head = "## Receiving offers (Web Push)"
+	const head = "## Receiving notifications (Web Push)"
 	at := strings.Index(string(body), head)
 	if at < 0 {
 		t.Fatalf("README.md has no %q section", head)
@@ -233,5 +233,190 @@ func TestSubscriptionSmokeThroughThePageScript(t *testing.T) {
 	}
 	if !strings.Contains(string(stored), got.Endpoint) || !strings.Contains(string(stored), got.P256dh) {
 		t.Errorf("push_subscriptions.json does not hold the endpoint and p256dh the page sent:\n%s", stored)
+	}
+}
+
+// clearBellHarness runs the shipped clearQuestionBell — extracted from
+// web/app.js, not retyped — against four browsers, and reports what each one
+// saw. The browser stands in for one thing only: a service-worker registration
+// with an active worker whose postMessage a test can read.
+//
+// There is deliberately no fetch in this sandbox. Opening a conversation clears
+// the row in the browser that is showing it, and a function that reached the
+// network to do it would raise a ReferenceError here rather than pass quietly —
+// which is the difference between "the phone stops saying 1 waiting" happening
+// now and happening after a round trip that may not be on the way.
+const clearBellHarness = `
+const fs = require("node:fs");
+const app = fs.readFileSync(process.argv[2], "utf8");
+
+function extract(name) {
+  let at = app.indexOf("function " + name + "(");
+  if (at < 0) throw new Error("app.js has no function " + name);
+  if (app.slice(Math.max(0, at - 6), at) === "async ") at -= 6;
+  let depth = 0, quote = null;
+  for (let i = app.indexOf("{", at); i < app.length; i++) {
+    const c = app[i];
+    if (quote) { if (c === "\\") i++; else if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'" || String.fromCharCode(96) === c) { quote = c; continue; }
+    if (c === "/" && app[i + 1] === "/") { while (i < app.length && app[i] !== "\n") i++; continue; }
+    if (c === "/" && app[i + 1] === "*") { i = app.indexOf("*/", i) + 1; continue; }
+    if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return app.slice(at, i + 1);
+  }
+  throw new Error("unbalanced function " + name);
+}
+const code = extract("clearQuestionBell");
+
+const warns = [];
+const console_ = {warn: (m) => warns.push(String(m))};
+
+// browser runs the page's clear against one engine's service-worker situation
+// and reports what that engine's active worker was told and whether anything was
+// thrown. registration builds the ready promise — and the posts array its
+// active worker writes into — so each case gets a worker to itself.
+async function browser(id, registration) {
+  const posts = [];
+  const network = [];
+  const nav = registration === null ? {} : {serviceWorker: {ready: registration(posts)}};
+  let threw = null;
+  try {
+    // fetch is a parameter, so the page cannot reach Node's real one: a clear
+    // that asked the server first would land here, be counted, and fail — which
+    // is the ticket's "no push round trip when opening a conversation" read as a
+    // fact about the network rather than as an opinion about latency.
+    // It resolves rather than throwing, so a page that asked the server gets to
+    // finish and the test says the sharp thing — "you asked the server to take a
+    // row down" — instead of reporting a crash this browser would never have had.
+    const fetch_ = (url) => {
+      network.push(String(url));
+      return Promise.resolve({ok: true, status: 200, json: async () => ({})});
+    };
+    await new Function("navigator", "console", "fetch",
+      code + "\nreturn clearQuestionBell(" + JSON.stringify(id) + ");")(nav, console_, fetch_);
+    // A rejected ready promise is answered a microtask later; give the page's
+    // own catch a turn before reading what it had to say.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  } catch (err) {
+    threw = String(err && err.message || err);
+  }
+  return {posts, threw, network};
+}
+
+const withWorker = (posts) =>
+  Promise.resolve({active: {postMessage: (m) => posts.push(m)}});
+const withoutActiveWorker = () => Promise.resolve({});
+const neverReady = () => Promise.reject(new Error("registration failed"));
+
+(async () => {
+  process.stdout.write(JSON.stringify({
+    withWorker: await browser("m3Kp9xR2wQ", withWorker),
+    emptyId: await browser("", withWorker),
+    noActiveWorker: await browser("m3Kp9xR2wQ", withoutActiveWorker),
+    noWorkerSupport: await browser("m3Kp9xR2wQ", null),
+    readyRejects: await browser("m3Kp9xR2wQ", neverReady),
+    warns,
+  }));
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack || err) + "\n");
+  process.exit(1);
+});
+`
+
+// TestOpeningAConversationClearsTheBellInTheBrowser is the page's half of the
+// ticket's local clear: the shipped function tells the worker which
+// conversation the person opened, by message and not by network, and a browser
+// that cannot hear it — no worker, no registration, a registration that never
+// settled — loses a bell and nothing else. The worker's half, including that it
+// closes one tag and leaves events standing, is in sw_push_test.go.
+func TestOpeningAConversationClearsTheBellInTheBrowser(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("no node on PATH: this runs the shipped page function under Node")
+	}
+	app, err := fs.ReadFile(webFS, "web/app.js")
+	if err != nil {
+		t.Fatalf("read the embedded app.js: %v", err)
+	}
+	dir := t.TempDir()
+	appPath := filepath.Join(dir, "app.js")
+	harnessPath := filepath.Join(dir, "clear.cjs")
+	if err := os.WriteFile(appPath, app, 0o600); err != nil {
+		t.Fatalf("stage app.js: %v", err)
+	}
+	if err := os.WriteFile(harnessPath, []byte(clearBellHarness), 0o600); err != nil {
+		t.Fatalf("stage the harness: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, node, harnessPath, appPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("the page's clear failed under Node: %v\n%s", err, out)
+	}
+
+	// oneCase is one browser's answer: what its active worker was told, and
+	// whether the page threw while telling it.
+	type oneCase struct {
+		Posts   []map[string]any `json:"posts"`
+		Threw   string           `json:"threw"`
+		Network []string         `json:"network"`
+	}
+	var got struct {
+		WithWorker      oneCase  `json:"withWorker"`
+		EmptyId         oneCase  `json:"emptyId"`
+		NoActiveWorker  oneCase  `json:"noActiveWorker"`
+		NoWorkerSupport oneCase  `json:"noWorkerSupport"`
+		ReadyRejects    oneCase  `json:"readyRejects"`
+		Warns           []string `json:"warns"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("harness output is not the JSON it promises: %v\n%s", err, out)
+	}
+
+	if got.WithWorker.Threw != "" {
+		t.Errorf("clearing a bell threw in a browser that has a worker: %s", got.WithWorker.Threw)
+	}
+	if len(got.WithWorker.Network) != 0 {
+		t.Errorf("clearing a bell asked the server to do it: %v — the row is the browser's to take down, now, with no round trip",
+			got.WithWorker.Network)
+	}
+	for name, c := range map[string]oneCase{
+		"empty id": got.EmptyId, "no active worker": got.NoActiveWorker,
+		"no worker support": got.NoWorkerSupport, "ready rejected": got.ReadyRejects,
+	} {
+		if len(c.Network) != 0 {
+			t.Errorf("clearing in the %s case reached the network: %v", name, c.Network)
+		}
+	}
+	if len(got.WithWorker.Posts) != 1 {
+		t.Fatalf("the active worker received %d messages, want the one naming this conversation: %v",
+			len(got.WithWorker.Posts), got.WithWorker.Posts)
+	}
+	if id, _ := got.WithWorker.Posts[0]["openedConversation"].(string); id != "m3Kp9xR2wQ" {
+		t.Errorf("the worker was told %v, want {openedConversation: \"m3Kp9xR2wQ\"}: the tag it closes is built from this id",
+			got.WithWorker.Posts[0])
+	}
+
+	if len(got.EmptyId.Posts) != 0 {
+		t.Errorf("an empty conversation id cleared something: %v", got.EmptyId.Posts)
+	}
+	if len(got.NoActiveWorker.Posts) != 0 || got.NoActiveWorker.Threw != "" {
+		t.Errorf("a registration with no active worker gave %v / %q, want nothing posted and nothing thrown",
+			got.NoActiveWorker.Posts, got.NoActiveWorker.Threw)
+	}
+	if len(got.NoWorkerSupport.Posts) != 0 || got.NoWorkerSupport.Threw != "" {
+		t.Errorf("a browser with no service worker gave %v / %q, want it ignored",
+			got.NoWorkerSupport.Posts, got.NoWorkerSupport.Threw)
+	}
+	if got.ReadyRejects.Threw != "" {
+		t.Errorf("a service worker that never became ready threw %q: a page that cannot clear a bell is still a page",
+			got.ReadyRejects.Threw)
+	}
+	if len(got.ReadyRejects.Posts) != 0 {
+		t.Errorf("a rejected registration still posted %v", got.ReadyRejects.Posts)
+	}
+	if len(got.Warns) == 0 {
+		t.Error("the failure to clear a bell left no line: a silent question bell is the bug this page is meant to make visible")
 	}
 }

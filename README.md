@@ -154,12 +154,18 @@ notification needs; the model gets an ordinary transcript.
   since a retry after a lost response can reach the source twice. For an offer a source made, that
   id is the `event_id` the source chose; for one the application asked for, it is minted here.
 
-## Receiving offers (Web Push)
+## Receiving notifications (Web Push)
 
-A person can be told about an offer by the phone itself, with the page shut. The channel is the
+A person can be told about a question by the phone itself, with the page shut. The channel is the
 browser's own Web Push: the server encrypts a payload to the browser's subscription key, hands it
 to the browser's push service, and the push service wakes the site's service worker, which shows
 a notification. Tap it and the window lands on the conversation that asked.
+
+**Offers and asks are one category: a question waiting on the person.** A timer and a reminder are
+events, which is a different thing — something that happened, not something owed. A phone's shelf is
+short, and the distinction anybody reading it makes is not "which record is this" but "does this need
+an answer from me", so questions get one row per conversation and events get their own rows, and the
+two never replace each other.
 
 **The endpoints.** `GET /v1/push/public_key` hands out the VAPID public key — base64url, an
 uncompressed P-256 point — which is the `applicationServerKey` a `PushManager.subscribe()` call
@@ -185,17 +191,43 @@ token carries as `sub`, which is how a push service reaches whoever owns this de
 traffic from it; the built-in default is a placeholder worth replacing in any config that faces
 the internet.
 
-**The sending.** One offer is one push. The model's `ask_user` offer and a source's `choice` event
-each notify once, when the offer is committed — and nothing else does: not an answer (an answer
-closes a question rather than asking one), not a repeated event (a retry of the same `event_id`
-makes no new offer and gets no second push), and not a `reply: true` event, whose traffic belongs
-to a live model conversation; if that turn ends in its own `ask_user`, that offer notifies on its
-own account. Delivery runs on its own goroutine — the API request that created the offer answers
-exactly as fast as it did before push existed, whatever the push services do afterwards. The
-payload is four fields, `{"title", "prompt", "conversation_id", "offer_id"}`, read off the store at
-delivery time; the browser shows the title and prompt and tags the notification with the
-`offer_id`, so a re-push of the same question replaces its notification instead of stacking a
-second copy. A push endpoint answering 404 or 410 is the push service saying the subscription is
+**The sending.** One conversation holds one question row. What goes out is not "this offer" or
+"this ask" but the conversation restated: `NotifyQuestions(conversationID)` notes the handoff, and
+the count is read off the store when the note is delivered — so a queue that gathered four notes for
+one conversation sends four restatements of one number rather than four counts of four things. The
+payload is `{"kind": "question", "title", "prompt", "conversation_id", "count", "offer_id", "ask_id",
+"tool"}`: the title is `"3 waiting in <conversation title>"`, the prompt is the oldest question still
+standing, and the last three fields name what a tap has to answer — an offer's id, or an ask's id and
+the tool it waits on — only while something does wait, so a zero names nothing. `count` is recomputed
+and never kept: no counter sits between the two ends of this channel that could drift out of step
+with the log, so a lost push, a resent push, a second tab and a page refresh all converge on the same
+row. An offer counts while its `choice` entry stands unanswered — the newest one, plus the one the
+live pointer names, which is how a delivery racing that pointer's write counts it once and not twice;
+a superseded offer does not count. An ask counts while it is recorded and neither running nor expired.
+A conversation that is gone waits on nothing, so deleting one restates its bell at zero rather than
+letting the row linger.
+
+Every transition sends: a new offer, an answer, a new ask, an approval, a decline, an expiry, a
+decision reached in another tab, a conversation deleted. A transition that changed nothing costs at
+most one payload identical to the one before it, which is the price of the rule that makes the
+convergence total — read the store, send what it says — and it is why no route here has to work out
+which of its exits moved a count. What still does not send is a `reply: true` event, whose traffic is
+inside a live model conversation; if that turn ends in its own `ask_user`, that offer sends on its own
+account. A replay of a `choice` event sends nothing either, because the replay made no new offer and
+the count did not move.
+
+**Opening a conversation clears its bell in the browser, not through the server.** `web/app.js` posts
+`{openedConversation: <id>}` to the worker the moment a conversation is on screen — resumed from a
+link or chosen from the drawer — and the worker answers with `getNotifications({tag})` and `close()`
+on that one tag. No push is asked for and no request is made, so the row goes with the transcript and
+not with a round trip, and it goes whether or not the notification standing there was ever delivered.
+It answers nothing either: the questions stay outstanding until the person answers them, which means
+the next question in a conversation already on screen is a fresh 0 → 1 and rings.
+
+Delivery runs on its own goroutine: the API request that changed the count answers exactly as fast as
+it did before push existed, whatever the push services do afterwards. The worker tags the row
+`question:<conversation_id>`, which is what keeps it one row however many questions arrive, and a
+zero closes it. A push endpoint answering 404 or 410 is the push service saying the subscription is
 gone, and the server forgets that row. Any other failure — a 400, a 429, a 500 — is logged once
 with the endpoint's host and the status and not retried: hammering a service that just said no is
 how a deployment earns throttling it did not need, and the next offer gets an attempt anyway. A
@@ -208,21 +240,25 @@ every transport error, and it is the ordinary production failure rather than the
 endpoint's path is a bearer secret in its own right and never reaches the log; only its host does —
 and a stored value whose host cannot be read is named there by a digest of itself, because "it did
 not parse" is no reason to print a credential. What a push service *accepted* leaves one line of
-its own, `push of offer <id>: 1 of 2 subscription(s) accepted`, because "the server never sent it"
-and "the browser was told and showed nothing" are otherwise indistinguishable from this side, and
-that distinction is the first thing anybody chasing a silent notification needs. An offer with no
+its own, `push of the questions in conversation <id> (2 waiting): 1 of 2 subscription(s) accepted`,
+because "the server never sent it" and "the browser was told and showed nothing" are otherwise
+indistinguishable from this side, and that distinction is the first thing anybody chasing a silent
+notification needs. The count is in the line on purpose: a retraction is a delivery too, and the
+row closing is the one thing here that looks like nothing from the outside. A conversation with no
 subscription stored logs nothing: nobody listening is the ordinary state of a server nobody has
-subscribed from yet.
+subscribed from yet. A log that cannot be read is not a conversation with no questions: the send is
+dropped with a line naming the conversation, because a guessed zero would take down a row that still
+has a question behind it, and a bell that failed to ring is a smaller failure than a bell that stole
+an answer.
 
-**An ask is one bell.** The gate's newly recorded ask notifies once, at the moment the gate records
-it: `{"kind": "ask", "title", "prompt", "conversation_id", "ask_id", "tool"}` — the conversation's
-title and a line naming the tool that waits on this person's decision, tagged with the `ask_id` so
-retries of one ask hold to one notification and no ask replaces the offer's or the timer's bell
-beside it. Endings ring nothing: decline, expiry, approval, the startup's interrupted line, and a
-re-attempt that reuses the waiting ask are all silent, and an ask found already decided, or
-deleted, between the recording and the delivery is dropped before its first byte — a bell for a
-question nobody any longer owes is the kind of noise that trains a person to ignore the phone that
-was trying to reach them.
+**Events keep their own rows.** A fired timer or reminder sends
+`{"kind": "timer" | "reminder", "title", "prompt", "conversation_id", "timer_id"}` and is tagged with
+its own id, so events stack freely beside the question row and none of them replaces it: a kettle, a
+stand-up and a question are three things one shelf shows at once. A payload this worker has never
+heard of still shows something, under a tag of its own — an unknown `kind` is never folded into a
+conversation's question row, because a row that swallowed it would report a count that excludes the
+thing it swallowed and would be closed by a zero that never mentioned it. A future kind that *is* a
+question says so by carrying `"kind": "question"` and a conversation id, and joins the row then.
 
 **The implementation is this project's own, on purpose.** The plan for this ticket named
 `golang.org/x/webpush` as the binary's third non-stdlib module. That module does not exist — the
@@ -235,11 +271,19 @@ specification's own worked example, run through the shipped functions — and it
 loud what that implies for anyone tempted to swap a library in later: the interop tests here assert
 things about the bytes `internal/push` seals, and the day a library seals them they prove nothing.
 
-**The page.** `web/sw.js` carries the `push` listener — one notification per wake-up, tagged by the
-offer's, timer's or ask's own id — and the `notificationclick` listener, which focuses a window already on that
+**The page.** `web/sw.js` carries three listeners. The `push` one sorts the payload into the two
+categories: a `"question"` shows under `question:<conversation_id>` — one row per conversation, so
+every question after the first replaces it — with sound only where no row stood, and a zero closes
+the row instead of showing anything; everything else shows under a tag of its own, which is what
+lets events stack. The `message` one is the page saying *this conversation is on a screen now*: it
+closes that conversation's `question:` row and nothing else, so the events keep ringing while a
+person reads the transcript. And the `notificationclick` one focuses a window already on that
 conversation, moves one that is on another, and opens `/?c=<id>` when there is no window at all;
 the boot honours that `?c=` ahead of `localStorage`, because the tap is the most recent thing this
-person did to this app. `web/app.js` asks in one of two ways: a permission this browser has
+person did to this app. The sound rule lives in the worker rather than the server because the server
+cannot know whether a phone is looking at the conversation, whether the row was swiped away, or which
+of two devices already has it up; the row is the thing with a 0 or a 1 to it, and the worker is where
+the rows are. `web/app.js` asks in one of two ways: a permission this browser has
 already granted is silently re-subscribed at every start (same endpoint, the server replaces the
 row — which also re-news rotated keys), and an undecided one sees a *Turn on notifications for new
 offers* button, because a permission prompt without a user gesture is a prompt browsers suppress.
@@ -279,13 +323,21 @@ JWT with the crypto family the browser itself uses
 `api`, `urlBase64ToUint8Array` and `subscribeToPush`, extracted verbatim from the embedded
 `web/app.js` — runs against the real mux on localhost through a mock PushManager that mints its
 subscription keys with real WebCrypto P-256 (`TestSubscriptionSmokeThroughThePageScript`). And the
-worker's two listeners run against the payload type the server actually marshals: the shipped
-`web/sw.js`, unmodified, under a mock worker global, has to show one notification whose title, body
-and `tag` are the offer's title, prompt and offer id, and has to land a click on the conversation
-that asked — focus the window already there, navigate one that is elsewhere, open `/?c=` when there
-is none (`TestServiceWorkerShowsTheOfferAndOpensIt`). That one is worth its weight, because a worker
-reading `offer.offerId` while the server writes `offer_id` is invisible on both sides separately and
-leaves the notification untagged, which is a stack of the same question instead of a replacement.
+worker's listeners run against the payload types the server actually marshals — not a copy of them:
+the shipped `web/sw.js`, unmodified, driven under a mock that models the notification shelf as a
+browser holds it, one row per tag, a show under a standing tag replacing it and `getNotifications`
+looking a row up by tag. The mock is the point: a test that only watched `showNotification` being
+called could not tell a replacement from a stack, and "one row per conversation" is a statement
+about the shelf. It drives whole sequences rather than one push — a question ringing, a second
+arriving and replacing it quietly, five leaving one row, a zero taking it down, opening the
+conversation clearing that row and nothing else, a question after that ringing again, events
+stacking through all of it and surviving the clear
+(`TestServiceWorkerRingsAConversationOnceAndTagsItByTheConversation` and its neighbours in
+`sw_push_test.go`).
+Clicks are driven the same way: focus the window already there, navigate one that is elsewhere, open
+`/?c=` when there is none. These are worth their weight because a worker reading `payload.offerId`
+while the server writes `offer_id` is invisible on both sides separately, and a question row with an
+empty tag is a stack of every question in every conversation instead of one row each.
 The failure paths get the same treatment across the seam a fake cannot cross: the programmable
 fake writes its own error strings, so `TestRealSenderTransportFailuresKeepTheEndpointOutOfTheLog`
 drives the shipped `Sender` into a port that refuses, a host that will not do TLS, and a stored
@@ -735,8 +787,8 @@ handoff, and the cut-over that writes what comes after it. `internal/server` dec
 - `data_dir` holds a JSONL log per conversation plus `meta.json`. Inside the image it is `/data`,
   which is a volume: what is written there outlives the container, and nothing else in the image
   is writable by the user the server runs as.
-- Web Push delivers offers — keys, subscriptions, sending and the Apple caveat are under
-  "Receiving offers". It needs VAPID keys and a secure context: HTTPS, or localhost during
+- Web Push delivers the questions and the events — keys, subscriptions, sending and the Apple
+  caveat are under "Receiving notifications". It needs VAPID keys and a secure context: HTTPS, or localhost during
   development.
 - One user. The app has its own login; sources use bearer tokens.
 - **The login.** `orc.man passwd` reads a password and prints its bcrypt hash, and the config
@@ -817,7 +869,7 @@ delivery:
                                   # 0 means one try and then held, see "Choices"
 push:
   vapid_key_file: ""              # the VAPID keypair; empty means <data_dir>/vapid.json, minted
-                                  # on first start and never rotated silently, see "Receiving offers"
+                                  # on first start and never rotated silently, see "Receiving notifications"
   subject: mailto:you@example.com # the contact VAPID tokens carry as `sub`; replace it in production
 orcai:
   base_url: ""                    # the orc.ai operator endpoint whose commands become the ticket
@@ -935,8 +987,8 @@ tombstone and no undo: a later source event behind the same session key opens a 
 because nothing survives that could tell it an older one existed. The id's shape is checked before
 any path is built, so no id can aim the removal outside the store root.
 `GET /v1/push/public_key` hands out the VAPID key a browser subscribes with, and `POST
-/v1/push/subscribe` and `DELETE /v1/push/subscribe` keep the list of subscriptions the offers get
-pushed to (see "Receiving offers").
+/v1/push/subscribe` and `DELETE /v1/push/subscribe` keep the list of subscriptions the questions and
+events get pushed to (see "Receiving notifications").
 `POST /v1/sources/events` is a source's, and carries the event protocol of `choice` and `outcome`.
 `POST /v1/sources/sessions/repoint` is a source renaming its own key for one of its conversations
 (see "Sources"). `POST /v1/sources/conversations` and
@@ -1059,7 +1111,7 @@ covers" for push.
 The manifest is a real one — name, `start_url: /`, `display: standalone`, an icon — and the
 service worker registers on every load and passes every `fetch` through: **this version caches
 nothing**, deliberately, because the store is the only truth the page has and offline use is out
-of scope; what the worker does hold is the push listeners behind "Receiving offers" — the events
+of scope; what the worker does hold is the push listeners behind "Receiving notifications" — the events
 that arrive while the page is shut are exactly the ones a worker must hear. Installing wants a
 non-localhost secure origin, which is `deploy-on-vps-e7121242`; localhost is already a secure
 context, so the manifest, the worker and the install prompt are all checkable today at
@@ -1125,7 +1177,7 @@ the zip the Go distribution carries — with `ZONEINFO` pointing at it, because 
 `/usr/share/zoneinfo` of its own and a reminder for `Europe/Berlin` resolves through
 `time.LoadLocation` — `/etc/orc.man/config.yaml` and an empty `/data`. Nothing else: no shell, no
 package manager, no toolchain. Measured on linux/amd64 with the Go version `go.mod` pins: the
-stripped static binary is 8,978,592 bytes — a test rebuilds it with the Dockerfile's own build
+stripped static binary is 9,072,800 bytes — a test rebuilds it with the Dockerfile's own build
 line and holds this sentence near the result — and the builder's CA bundle, the 408,467-byte
 zoneinfo zip and the shipped config add around 0.6 MiB between them; the final stage is about 9.1 MiB uncompressed
 and nearer 3.9 MiB once gzipped — a zip inside a layer does not compress again. docker is not installed

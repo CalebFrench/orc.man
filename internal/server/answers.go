@@ -177,5 +177,13 @@ func (s *Server) handleAnswer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// The answer is an answer, so this conversation has one question fewer and
+	// its row says so — which is the only way a phone learns: an answer closes
+	// a bell rather than ringing one, and a conversation whose last question
+	// this was gets its row taken away. A handoff, so the click is not measured
+	// in push-service round trips, and a recompute, so an answer that arrives
+	// twice answers once.
+	s.notifyQuestions(id)
+
 	s.replyJSON(w, http.StatusCreated, answerReply{Entry: entry})
 }

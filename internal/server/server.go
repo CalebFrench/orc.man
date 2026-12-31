@@ -150,7 +150,7 @@ type Server struct {
 	// its channel — a handoff, never a wait, so no request here is slower
 	// because a push service is.
 	//
-	// nil leaves the three /v1/push/* endpoints answering 503 and notifyOffer
+	// nil leaves the three /v1/push/* endpoints answering 503 and notifyQuestions
 	// doing nothing: a server assembled without one (a test of something
 	// else) behaves exactly as it did before push existed.
 	Push *push.Notifier
@@ -696,6 +696,10 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	if s.Timers != nil {
 		s.Timers.RemoveConversation(id)
 	}
+	// And its pending questions go with them, including on the phone that was
+	// told about one: the conversation is gone, so its count is 0, and the
+	// recompute that says so is the retraction that closes the row.
+	s.notifyQuestions(id)
 	// 204, and no body to go with it — the one /v1 answer that declares nothing,
 	// because a Content-Type would speak of a body this response does not have.
 	w.WriteHeader(http.StatusNoContent)
@@ -1138,8 +1142,10 @@ func (s *Server) appendTurn(id string, reply *model.Reply) (store.Entry, bool, e
 		// on its own goroutine — this call answers as fast with a notifier as
 		// without one. It fires here rather than at each caller so the
 		// waited turn, the streamed turn and the event-triggered turn all
-		// announce an offer the same way and exactly once per offer.
-		s.notifyOffer(id, e.OfferID)
+		// announce a new question the same way and exactly once, and it names
+		// the conversation rather than this offer because what the phone gets
+		// is the conversation's count, read back from the log on the way out.
+		s.notifyQuestions(id)
 	}
 	return e, true, err
 }

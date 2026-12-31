@@ -1,6 +1,13 @@
-// The fan-out: what the worker does with an offer, who it tells, who it
-// forgets, and what it never does — block a request, retry a refusal, or
-// stack two notifications for one offer.
+// The fan-out: what the worker does with a conversation whose questions
+// changed, who it tells, who it forgets, and what it never does — block a
+// request, retry a refusal, or keep a question count of its own.
+//
+// The counting lives in questions.go and has its own tests. What this file is
+// about is the delivery of what it worked out: one payload per handoff to every
+// subscription, carrying the conversation's state rather than a transition's.
+// That is why no test here can hand the notifier a count: NotifyQuestions names
+// a conversation, and the payload says what the store said when the note was
+// delivered. A bell that can drift is a bell that counts somewhere else.
 //
 // The fake Pusher here is the "fake push endpoint" the whole design is
 // written against: it records calls, sleeps on request, and answers whatever
@@ -17,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -77,8 +85,8 @@ func (f *fakePusher) sends() []sentPush {
 }
 
 // offerConversation puts one committed choice offer into a fresh store and
-// returns (conversation id, offer id) — the pair NotifyOffer is handed, and
-// the pair the worker must find again by reading the log.
+// returns (conversation id, offer id) — the conversation NotifyQuestions is
+// handed, and the question the worker must find again by reading the log.
 func offerConversation(t *testing.T) (*store.Store, string, string) {
 	t.Helper()
 	st := store.New(t.TempDir())
@@ -127,7 +135,7 @@ func startNotifier(t *testing.T, n *Notifier) (stop func()) {
 
 // warnRecorder is the Warn hook for tests that want the lines. Notifier calls
 // the hook synchronously on the goroutine that logs — Run's delivery worker,
-// or a test calling NotifyOffer — so a bare slice behind it is a data race
+// or a test calling NotifyQuestions — so a bare slice behind it is a data race
 // with that goroutine, not a warning list. Every append here is under the
 // mutex; drain() hands over what has been recorded, and a test that has
 // stopped the notifier first (see startNotifier) sees exactly the lines the
@@ -163,11 +171,16 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// The payload, field for field: the conversation's title, the offer's
-// committed prompt, and the two ids the service worker turns into a click
-// target and a tag. Nothing else belongs in a notification body, and the
+// The payload, field for field: the kind that tells the worker this is the
+// conversation's question row, a label built on the count, the oldest
+// question's own line, the conversation to open, the count itself, and the id
+// of the question named. Nothing else belongs in a notification body, and the
 // test says so by refusing a payload that grew.
-func TestNotifierPayloadCarriesTitlePromptAndIDs(t *testing.T) {
+//
+// What is deliberately not here: any id the worker would use as a tag. The row
+// is tagged by conversation, so a second question replaces it instead of
+// stacking, and the ids ride along as fields to open and name with.
+func TestNotifierPayloadNamesTheConversationAndItsCount(t *testing.T) {
 	st, convID, offerID := offerConversation(t)
 	subs := NewRegistry(t.TempDir())
 	endpoint := "https://push.example/fm/abc"
@@ -178,7 +191,7 @@ func TestNotifierPayloadCarriesTitlePromptAndIDs(t *testing.T) {
 	p := &fakePusher{}
 	n := NewNotifier(st, subs, p)
 	startNotifier(t, n)
-	n.NotifyOffer(convID, offerID)
+	n.NotifyQuestions(convID)
 
 	waitFor(t, "the push to arrive", func() bool { return len(p.sends()) > 0 })
 
@@ -186,26 +199,33 @@ func TestNotifierPayloadCarriesTitlePromptAndIDs(t *testing.T) {
 	if err := json.Unmarshal(p.sends()[0].payload, &got); err != nil {
 		t.Fatalf("the payload is not JSON: %v", err)
 	}
-	want := map[string]string{
-		"title":           "deploy 7c4e",
+	want := map[string]any{
+		"kind":            KindQuestion,
+		"title":           "1 waiting in deploy 7c4e",
 		"prompt":          "Deploy the release now?",
 		"conversation_id": convID,
+		"count":           float64(1),
 		"offer_id":        offerID,
 	}
 	if len(got) != len(want) {
-		t.Errorf("the payload has %d fields, want exactly the 4 the service worker reads: %v", len(got), got)
+		t.Errorf("the payload has %d fields, want exactly the 6 the service worker reads: %v", len(got), got)
 	}
 	for k, v := range want {
 		if got[k] != v {
-			t.Errorf("payload[%q] = %v, want %q", k, got[k], v)
+			t.Errorf("payload[%q] = %v, want %v", k, got[k], v)
 		}
+	}
+	// ask_id stays absent while the oldest question is an offer: an empty
+	// field the worker has to test for is a field that will be used wrong.
+	if _, ok := got["ask_id"]; ok {
+		t.Errorf("an offer's payload carries an ask_id: %v", got)
 	}
 }
 
 // One push per subscription per offer: two browsers subscribed, one offer
 // committed, two POSTs and no more — and a second offer doubles it exactly.
 func TestNotifierSendsOncePerSubscriptionPerOffer(t *testing.T) {
-	st, convID, offerID := offerConversation(t)
+	st, convID, _ := offerConversation(t)
 	subs := NewRegistry(t.TempDir())
 	for _, e := range []string{"https://push.example/a", "https://push.example/b"} {
 		if err := subs.Put(Subscription{Endpoint: e, Keys: subKeys("pk", "auth")}); err != nil {
@@ -216,7 +236,7 @@ func TestNotifierSendsOncePerSubscriptionPerOffer(t *testing.T) {
 	p := &fakePusher{}
 	n := NewNotifier(st, subs, p)
 	startNotifier(t, n)
-	n.NotifyOffer(convID, offerID)
+	n.NotifyQuestions(convID)
 
 	waitFor(t, "both subscriptions to be pushed", func() bool { return len(p.sends()) >= 2 })
 	// The queue is empty and the worker idle by now; give the fake a moment
@@ -237,7 +257,7 @@ func TestNotifierSendsOncePerSubscriptionPerOffer(t *testing.T) {
 	// decides when an offer is news); a second offer for the same pair is
 	// another 2. Two offers are what "exactly one push per offer" is about:
 	// 4 POSTs, one per offer-subscription pair.
-	n.NotifyOffer(convID, offerID)
+	n.NotifyQuestions(convID)
 	waitFor(t, "the second round", func() bool { return len(p.sends()) >= 4 })
 	time.Sleep(50 * time.Millisecond)
 	if got := len(p.sends()); got != 4 {
@@ -248,7 +268,7 @@ func TestNotifierSendsOncePerSubscriptionPerOffer(t *testing.T) {
 // 404 and 410 are the push service saying "nobody lives here any more": the
 // subscription goes from the store and the log, not just from memory.
 func TestNotifierDeletesGoneSubscriptions(t *testing.T) {
-	st, convID, offerID := offerConversation(t)
+	st, convID, _ := offerConversation(t)
 	subs := NewRegistry(t.TempDir())
 	gone := "https://push.example/gone"
 	live := "https://push.example/live"
@@ -263,7 +283,7 @@ func TestNotifierDeletesGoneSubscriptions(t *testing.T) {
 	n := NewNotifier(st, subs, p)
 	n.Warn = rec.record
 	stop := startNotifier(t, n)
-	n.NotifyOffer(convID, offerID)
+	n.NotifyQuestions(convID)
 
 	waitFor(t, "the gone subscription to be pruned", func() bool { return subs.Count() == 1 })
 	// Stop the worker and wait for Run to return before reading anything it
@@ -291,7 +311,7 @@ func TestNotifierDeletesGoneSubscriptions(t *testing.T) {
 // endpoint's host and the status, and exactly one attempt. A notification
 // service having a bad day must not turn the notifier into a retry storm.
 func TestNotifierLogsFailuresAndDoesNotRetry(t *testing.T) {
-	st, convID, offerID := offerConversation(t)
+	st, convID, _ := offerConversation(t)
 	subs := NewRegistry(t.TempDir())
 	endpoint := "https://grumpy.push.example/x"
 	if err := subs.Put(Subscription{Endpoint: endpoint, Keys: subKeys("pk", "auth")}); err != nil {
@@ -308,7 +328,7 @@ func TestNotifierLogsFailuresAndDoesNotRetry(t *testing.T) {
 		warnings = append(warnings, fmt.Sprintf(format, v...))
 	}
 	startNotifier(t, n)
-	n.NotifyOffer(convID, offerID)
+	n.NotifyQuestions(convID)
 
 	waitFor(t, "the failed attempt to be logged", func() bool {
 		mu.Lock()
@@ -383,7 +403,7 @@ func TestHostOfNeverRevealsThePath(t *testing.T) {
 // seen in a log line: a stored endpoint with no readable host fails, the
 // failure is logged, and the credential in it stays in the file.
 func TestGoneSubscriptionLogLineHoldsNoEndpointPath(t *testing.T) {
-	st, convID, offerID := offerConversation(t)
+	st, convID, _ := offerConversation(t)
 	subs := NewRegistry(t.TempDir())
 	const stored = "/push/v1/message/1OfxqS7cKt3dVgqLZ0mY"
 	if err := subs.Put(Subscription{Endpoint: stored, Keys: subKeys("pk", "auth")}); err != nil {
@@ -399,7 +419,7 @@ func TestGoneSubscriptionLogLineHoldsNoEndpointPath(t *testing.T) {
 		warnings = append(warnings, fmt.Sprintf(format, v...))
 	}
 	startNotifier(t, n)
-	n.NotifyOffer(convID, offerID)
+	n.NotifyQuestions(convID)
 
 	waitFor(t, "the failed attempt to be logged", func() bool {
 		mu.Lock()
@@ -428,7 +448,7 @@ func TestGoneSubscriptionLogLineHoldsNoEndpointPath(t *testing.T) {
 // does not speak TLS, a stored value that is not a URL — and what it hands back
 // goes into the package log the way production would put it there.
 func TestRealSenderTransportFailuresKeepTheEndpointOutOfTheLog(t *testing.T) {
-	st, convID, offerID := offerConversation(t)
+	st, convID, _ := offerConversation(t)
 	keys, err := LoadOrCreateKeys("", t.TempDir())
 	if err != nil {
 		t.Fatalf("vapid keys: %v", err)
@@ -477,7 +497,7 @@ func TestRealSenderTransportFailuresKeepTheEndpointOutOfTheLog(t *testing.T) {
 				lines = append(lines, fmt.Sprintf(format, v...))
 			}
 			startNotifier(t, n)
-			n.NotifyOffer(convID, offerID)
+			n.NotifyQuestions(convID)
 
 			waitFor(t, "the real failure to be logged", func() bool {
 				mu.Lock()
@@ -491,8 +511,8 @@ func TestRealSenderTransportFailuresKeepTheEndpointOutOfTheLog(t *testing.T) {
 			if strings.Contains(joined, secret) {
 				t.Errorf("the log holds the endpoint's bearer path:\n%s", joined)
 			}
-			if !strings.Contains(joined, offerID) {
-				t.Errorf("the log does not say which offer failed:\n%s", joined)
+			if !strings.Contains(joined, convID) {
+				t.Errorf("the log does not say which conversation failed:\n%s", joined)
 			}
 			if !strings.Contains(joined, tc.want) {
 				t.Errorf("the log does not name the failure by %s:\n%s", tc.want, joined)
@@ -508,7 +528,7 @@ func TestRealSenderTransportFailuresKeepTheEndpointOutOfTheLog(t *testing.T) {
 // cases, which is how a misconfigured endpoint could otherwise deliver nothing
 // and say nothing.
 func TestNotifierLogsAStatusItDidNotExpect(t *testing.T) {
-	st, convID, offerID := offerConversation(t)
+	st, convID, _ := offerConversation(t)
 	subs := NewRegistry(t.TempDir())
 	const endpoint = "https://misconfigured.push.example/fm/PATHSECRET"
 	if err := subs.Put(Subscription{Endpoint: endpoint, Keys: subKeys("pk", "auth")}); err != nil {
@@ -525,7 +545,7 @@ func TestNotifierLogsAStatusItDidNotExpect(t *testing.T) {
 		lines = append(lines, fmt.Sprintf(format, v...))
 	}
 	startNotifier(t, n)
-	n.NotifyOffer(convID, offerID)
+	n.NotifyQuestions(convID)
 
 	waitFor(t, "the unexpected status to be logged", func() bool {
 		mu.Lock()
@@ -554,12 +574,12 @@ func TestNotifierLogsAStatusItDidNotExpect(t *testing.T) {
 	}
 }
 
-// The request-path promise, measured: NotifyOffer on a push service that
+// The request-path promise, measured: NotifyQuestions on a push service that
 // sleeps returns in microseconds, and even a full queue cannot make it
 // wait. This is the half the HTTP-level latency test leans on; this half
 // needs no HTTP to say it.
-func TestNotifyOfferNeverWaitsForThePusher(t *testing.T) {
-	st, convID, offerID := offerConversation(t)
+func TestNotifyQuestionsNeverWaitsForThePusher(t *testing.T) {
+	st, convID, _ := offerConversation(t)
 	subs := NewRegistry(t.TempDir())
 	if err := subs.Put(Subscription{Endpoint: "https://slow.push.example/x", Keys: subKeys("pk", "auth")}); err != nil {
 		t.Fatalf("Put: %v", err)
@@ -578,12 +598,12 @@ func TestNotifyOfferNeverWaitsForThePusher(t *testing.T) {
 	// drains, which is the worst case a slow push service can create.
 	start := time.Now()
 	for i := 0; i < queueSize+8; i++ {
-		n.NotifyOffer(convID, offerID)
+		n.NotifyQuestions(convID)
 	}
 	elapsed := time.Since(start)
 
 	if elapsed > 100*time.Millisecond {
-		t.Errorf("NotifyOffer took %s across %d calls with a full queue: it waits for something it must not",
+		t.Errorf("NotifyQuestions took %s across %d calls with a full queue: it waits for something it must not",
 			elapsed, queueSize+8)
 	}
 	mu.Lock()
@@ -599,11 +619,37 @@ func TestNotifyOfferNeverWaitsForThePusher(t *testing.T) {
 	}
 }
 
-// A store read that fails — the conversation is gone, the log is unreadable —
-// is a log line naming the conversation, not a worker that stops: the offer
-// behind a failed read cannot be pushed, and the next offer still goes out.
-func TestNotifierSurvivesAnUnreadableOffer(t *testing.T) {
-	st, _, offerID := offerConversation(t)
+// A conversation the store cannot answer is a log line naming it, not a worker
+// that stops: what an unreadable log was about cannot be counted, and counting
+// it wrong is not better than saying nothing. This is deliberately NOT the same
+// as a conversation that is gone — that one has an answer (nothing waits) and
+// sends the retraction — so the line here is the only thing the failure becomes,
+// and the next conversation still goes out.
+func TestNotifierSurvivesAConversationItCannotRead(t *testing.T) {
+	root := t.TempDir()
+	st := store.New(root)
+	meta, err := st.Create(store.NewConversation{Title: "unreadable"})
+	if err != nil {
+		t.Fatalf("create the conversation: %v", err)
+	}
+	if _, err := st.Append(meta.ID, store.Entry{
+		Role: store.RoleChoice, Author: store.AuthorApp,
+		OfferID: store.NewID(), Prompt: "Push still working?",
+		Options: []store.Option{{ID: store.NewID(), Name: "yes"}},
+	}); err != nil {
+		t.Fatalf("append the offer: %v", err)
+	}
+	// Turn the log into a directory. The meta still describes a conversation,
+	// and reading its entries now fails with something that is not "no such
+	// conversation" — which is the case that must not be answered with a count.
+	logPath := filepath.Join(root, "conversations", meta.ID, "log.jsonl")
+	if err := os.Remove(logPath); err != nil {
+		t.Fatalf("clear the log out of the way: %v", err)
+	}
+	if err := os.Mkdir(logPath, 0o700); err != nil {
+		t.Fatalf("put something unreadable where the log was: %v", err)
+	}
+
 	subs := NewRegistry(t.TempDir())
 	if err := subs.Put(Subscription{Endpoint: "https://push.example/a", Keys: subKeys("pk", "auth")}); err != nil {
 		t.Fatalf("Put: %v", err)
@@ -620,40 +666,41 @@ func TestNotifierSurvivesAnUnreadableOffer(t *testing.T) {
 	}
 	startNotifier(t, n)
 
-	// No conversation with this id: the read fails and the worker says so.
-	n.NotifyOffer("nosuchconv", offerID)
+	n.NotifyQuestions(meta.ID)
 	waitFor(t, "the failed read to be logged", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return len(warnings) > 0
 	})
+	if got := len(p.sends()); got != 0 {
+		t.Errorf("%d pushes for a conversation that could not be counted, want none", got)
+	}
 
-	// And now a real offer: the worker is still a worker.
-	meta, err := st.Create(store.NewConversation{Title: "second"})
+	// And now a conversation that can be read: the worker is still a worker.
+	second, err := st.Create(store.NewConversation{Title: "second"})
 	if err != nil {
 		t.Fatalf("create the second conversation: %v", err)
 	}
-	e, err := st.Append(meta.ID, store.Entry{
+	if _, err := st.Append(second.ID, store.Entry{
 		Role: store.RoleChoice, Author: store.AuthorApp,
 		OfferID: store.NewID(), Prompt: "Still pushing?",
 		Options: []store.Option{{ID: store.NewID(), Name: "yes"}},
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatalf("append the second offer: %v", err)
 	}
-	n.NotifyOffer(meta.ID, e.OfferID)
-	waitFor(t, "the second offer to arrive at the pusher", func() bool { return len(p.sends()) > 0 })
+	n.NotifyQuestions(second.ID)
+	waitFor(t, "the second conversation to arrive at the pusher", func() bool { return len(p.sends()) > 0 })
 }
 
-// The receipt: an offer the push services accepted leaves one line behind,
+// The receipt: questions the push services accepted leave one line behind,
 // because "the server sent it and the browser showed nothing" and "the
 // server never sent it" are otherwise indistinguishable from the outside —
 // and telling them apart is exactly what somebody running the notification
 // path by hand needs to know. The count is per subscription, the hosts are
 // already in their own failure lines, and no line of it holds an endpoint
 // path, which is a bearer credential like any other.
-func TestDeliveredOfferLeavesAReceiptLine(t *testing.T) {
-	st, convID, offerID := offerConversation(t)
+func TestDeliveredQuestionsLeaveAReceiptLine(t *testing.T) {
+	st, convID, _ := offerConversation(t)
 	const (
 		live   = "https://push-live.example/fm/LIVEPATHSECRET"
 		refuse = "https://push-refusing.example/fm/REFUSEPATHSECRET"
@@ -676,7 +723,7 @@ func TestDeliveredOfferLeavesAReceiptLine(t *testing.T) {
 	}
 	startNotifier(t, n)
 
-	n.NotifyOffer(convID, offerID)
+	n.NotifyQuestions(convID)
 	waitFor(t, "the receipt line", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -691,7 +738,7 @@ func TestDeliveredOfferLeavesAReceiptLine(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	joined := strings.Join(lines, "\n")
-	if want := fmt.Sprintf("push of offer %s: 1 of 2 subscription(s) accepted", offerID); !strings.Contains(joined, want) {
+	if want := fmt.Sprintf("push of the questions in conversation %s (1 waiting): 1 of 2 subscription(s) accepted", convID); !strings.Contains(joined, want) {
 		t.Errorf("no receipt counting one accepted of two; the log was:\n%s", joined)
 	}
 	for _, secret := range []string{"LIVEPATHSECRET", "REFUSEPATHSECRET"} {
@@ -705,7 +752,7 @@ func TestDeliveredOfferLeavesAReceiptLine(t *testing.T) {
 // server nobody has notified yet, and nobody accepting already has a line per
 // failure — a "0 of 2" on top of those is a second line saying the first.
 func TestReceiptLineOnlyWhenSomethingWasAccepted(t *testing.T) {
-	st, convID, offerID := offerConversation(t)
+	st, convID, _ := offerConversation(t)
 
 	for _, tc := range []struct {
 		name  string
@@ -740,7 +787,7 @@ func TestReceiptLineOnlyWhenSomethingWasAccepted(t *testing.T) {
 			}
 			startNotifier(t, n)
 
-			n.NotifyOffer(convID, offerID)
+			n.NotifyQuestions(convID)
 			// The worker's own signal, when it has one to give: a refused push
 			// logs. An empty subscription set gives nothing to wait on, so that
 			// case settles on a fixed grace — generous against a fake that
@@ -769,136 +816,112 @@ func TestReceiptLineOnlyWhenSomethingWasAccepted(t *testing.T) {
 	}
 }
 
-// askConversation puts a conversation on the books with one ask recorded on
-// its meta — the shape internal/approvals writes when the gate stops a call —
-// and returns (store, conversation id, ask id), the pair NotifyAsk is handed.
-func askConversation(t *testing.T) (*store.Store, string, string) {
-	t.Helper()
-	st := store.New(t.TempDir())
-	meta, err := st.Create(store.NewConversation{Title: "warm cedar lamp"})
-	if err != nil {
-		t.Fatalf("create conversation: %v", err)
+// The retraction is delivered, not skipped. A conversation whose questions all
+// ended — answered, approved, declined, expired, deleted — still gets its push,
+// with 0 in it, because the row on the phone is what has to go away and the
+// worker only learns that from a message. Deleting the conversation is the
+// clearest case of all: the questions died with it, and the bell goes with them.
+//
+// The old code had the opposite rule for an ended question and was right to have
+// it: per-question notifications would have rung for questions that stopped
+// existing between the record and the delivery. Once the row is the
+// conversation's, a question that ended is the reason to speak, not the reason
+// to keep quiet.
+func TestDeliveryOfADeletedConversationSendsTheRetraction(t *testing.T) {
+	st, convID := askStore(t)
+	if err := st.Delete(convID); err != nil {
+		t.Fatalf("delete the conversation: %v", err)
 	}
-	ask := store.PendingAction{
-		ID:           store.NewID(),
-		Tool:         "task_new",
-		Arguments:    `{"project":"orc.man","title":"refill"}`,
-		Ref:          "orc.man",
-		Conversation: meta.ID,
-		Created:      time.Now().UTC(),
-		Expires:      time.Now().UTC().Add(30 * time.Minute),
-		State:        "waiting",
+	subs := NewRegistry(t.TempDir())
+	if err := subs.Put(Subscription{Endpoint: "https://push.example/a", Keys: subKeys("pk", "auth")}); err != nil {
+		t.Fatalf("Put: %v", err)
 	}
-	if err := st.UpdateMeta(meta.ID, func(m *store.Meta) error {
-		m.PendingActions = append(m.PendingActions, ask)
-		return nil
-	}); err != nil {
-		t.Fatalf("record the ask: %v", err)
+
+	p := &fakePusher{}
+	warns := &warnRecorder{}
+	n := NewNotifier(st, subs, p)
+	n.Warn = warns.record
+	n.deliverQuestions(context.Background(), questionNote{conversationID: convID})
+
+	sent := p.sends()
+	if len(sent) != 1 {
+		t.Fatalf("%d pushes for a deleted conversation, want the one retraction", len(sent))
 	}
-	return st, meta.ID, ask.ID
+	var got struct {
+		Kind  string `json:"kind"`
+		Count int    `json:"count"`
+	}
+	if err := json.Unmarshal(sent[0].payload, &got); err != nil {
+		t.Fatalf("the payload is not JSON: %v", err)
+	}
+	if got.Kind != KindQuestion || got.Count != 0 {
+		t.Errorf("the payload is kind %q with count %d, want a question retraction at 0", got.Kind, got.Count)
+	}
+	// The receipt is welcome — that is the line saying the row was told — but
+	// nothing else is: the delete was a decision, not a failure, and a warning
+	// here would be the store complaining about a race it lost on purpose.
+	for _, l := range warns.drain() {
+		if strings.Contains(l, "accepted") {
+			continue
+		}
+		t.Errorf("a deleted conversation said something beyond the receipt: %q", l)
+	}
 }
 
-// The ask payload, field for field: the conversation's title and id, the
-// ask's id, and the tool it waits on named twice over — once as a field a
-// phone can act on, once in the sentence — and nothing else. Delivering one
-// ask to two subscriptions is two POSTs and no more, on the same terms as
-// the offer and timer paths.
-func TestDeliverAskPayloadNamesTheConversationAndTheTool(t *testing.T) {
-	st, convID, askID := askConversation(t)
+// Every handoff carries the whole conversation, which is what makes the
+// re-read at delivery time the payload's only source. A handoff queued while
+// the worker is not yet running, with a second question added to the
+// conversation in the meantime, delivers 2 — not the 1 that was true when the
+// note went in. And the same state handed over twice sends the same payload
+// twice: no counter anywhere, so no counter to drift.
+func TestDeliveryReadsTheConversationAtDeliveryTime(t *testing.T) {
+	st, convID := askStore(t)
+	meta, err := st.GetMeta(convID)
+	if err != nil || len(meta.PendingActions) != 1 {
+		t.Fatalf("the conversation should hold exactly the one ask: %v %+v", err, meta)
+	}
+	askID := meta.PendingActions[0].ID
 	subs := NewRegistry(t.TempDir())
-	for _, e := range []string{"https://push.example/a", "https://push.example/b"} {
-		if err := subs.Put(Subscription{Endpoint: e, Keys: subKeys("pk", "auth")}); err != nil {
-			t.Fatalf("Put %s: %v", e, err)
-		}
+	if err := subs.Put(Subscription{Endpoint: "https://push.example/a", Keys: subKeys("pk", "auth")}); err != nil {
+		t.Fatalf("Put: %v", err)
 	}
 
 	p := &fakePusher{}
 	n := NewNotifier(st, subs, p)
-	n.deliverAsk(context.Background(), pendingAsk{conversationID: convID, askID: askID, tool: "task_new"})
+	// Standing at the instant the ask was set for, so the ask is a question and
+	// not an expiry: the clock is a test's, exactly as the store is.
+	n.Now = func() time.Time { return questionTestNow }
+	// Queued, not delivered: Run has not started, so nothing reads the store
+	// yet. This is the whole of the test's staging.
+	n.NotifyQuestions(convID)
 
-	sent := p.sends()
-	if len(sent) != 2 {
-		t.Fatalf("%d pushes for one ask and two subscriptions, want 2", len(sent))
+	// The offer arrives after the handoff and before the delivery. A notifier
+	// that counted would say 1; this one cannot.
+	if _, err := st.Append(convID, store.Entry{
+		Role: store.RoleChoice, Author: store.AuthorApp,
+		OfferID: store.NewID(), Prompt: "Deploy the release now?",
+		Options: []store.Option{{ID: store.NewID(), Name: "yes"}},
+	}); err != nil {
+		t.Fatalf("append the offer: %v", err)
 	}
-	var got map[string]any
-	if err := json.Unmarshal(sent[0].payload, &got); err != nil {
+
+	startNotifier(t, n)
+	waitFor(t, "the handoff to be delivered", func() bool { return len(p.sends()) > 0 })
+
+	var first struct {
+		Count  int    `json:"count"`
+		Prompt string `json:"prompt"`
+		AskID  string `json:"ask_id"`
+	}
+	if err := json.Unmarshal(p.sends()[0].payload, &first); err != nil {
 		t.Fatalf("the payload is not JSON: %v", err)
 	}
-	want := map[string]string{
-		"kind":            "ask",
-		"title":           "warm cedar lamp",
-		"prompt":          "`task_new` is waiting for your decision.",
-		"conversation_id": convID,
-		"ask_id":          askID,
-		"tool":            "task_new",
+	if first.Count != 2 {
+		t.Errorf("the payload says %d questions, want the 2 the store holds at delivery: %v", first.Count, first)
 	}
-	if len(got) != len(want) {
-		t.Errorf("the payload has %d fields, want exactly the 6 an ask notification needs: %v", len(got), got)
-	}
-	for k, v := range want {
-		if got[k] != v {
-			t.Errorf("payload[%q] = %v, want %q", k, got[k], v)
-		}
-	}
-}
-
-// A bell is for an ask that waits. If the decision landed between the gate's
-// record and this delivery — a click in another tab, a sweep on its way —
-// the question no longer exists, and ringing for it would train a person to
-// ignore the phone that was trying to help. So: no row, a row already
-// running, and a conversation that has gone missing are all silence, and the
-// gone conversation is silence without a warning — the delete was a decision,
-// not a failure.
-func TestDeliverAskRingsNothingForAnEndedAsk(t *testing.T) {
-	cases := []struct {
-		name      string
-		setup     func(t *testing.T, st *store.Store, convID, askID string)
-		wantWarns bool
-	}{
-		{"decided elsewhere", func(t *testing.T, st *store.Store, convID, askID string) {
-			if err := st.UpdateMeta(convID, func(m *store.Meta) error {
-				m.PendingActions = nil
-				return nil
-			}); err != nil {
-				t.Fatalf("settle the ask: %v", err)
-			}
-		}, false},
-		{"already running", func(t *testing.T, st *store.Store, convID, askID string) {
-			if err := st.UpdateMeta(convID, func(m *store.Meta) error {
-				m.PendingActions[0].State = "running"
-				return nil
-			}); err != nil {
-				t.Fatalf("claim the ask: %v", err)
-			}
-		}, false},
-		{"conversation deleted", func(t *testing.T, st *store.Store, convID, askID string) {
-			if err := st.Delete(convID); err != nil {
-				t.Fatalf("delete the conversation: %v", err)
-			}
-		}, false},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			st, convID, askID := askConversation(t)
-			c.setup(t, st, convID, askID)
-
-			subs := NewRegistry(t.TempDir())
-			if err := subs.Put(Subscription{Endpoint: "https://push.example/a", Keys: subKeys("pk", "auth")}); err != nil {
-				t.Fatalf("Put: %v", err)
-			}
-			p := &fakePusher{}
-			warns := &warnRecorder{}
-			n := NewNotifier(st, subs, p)
-			n.Warn = warns.record
-
-			n.deliverAsk(context.Background(), pendingAsk{conversationID: convID, askID: askID, tool: "task_new"})
-
-			if got := len(p.sends()); got != 0 {
-				t.Errorf("%d pushes for an ask that %s, want none", got, c.name)
-			}
-			if lines := warns.drain(); c.wantWarns != (len(lines) > 0) {
-				t.Errorf("the warnings were %v, want any: %v", lines, c.wantWarns)
-			}
-		})
+	// The oldest is the ask, so the ask is what the body names and the ask's id
+	// is what rides along — the count does not buy a different question to name.
+	if first.AskID != askID || !strings.Contains(first.Prompt, "task_new") {
+		t.Errorf("the oldest question is not the one the payload names: %+v", first)
 	}
 }

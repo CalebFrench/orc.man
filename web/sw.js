@@ -1,6 +1,7 @@
-// The service worker of the installed shell: pass-through on fetch, the two
-// push listeners the offer notifications need, and the click that turns any
-// notification — push's or the page's own — back into an open conversation.
+// The service worker of the installed shell: pass-through on fetch, the push
+// listeners the question bell and the events need, the message that clears a
+// conversation's bell when the conversation is opened, and the click that turns
+// any notification — push's or the page's own — back into an open conversation.
 //
 // The fetch half is unchanged from the version that had nothing else to do:
 // respondWith is never called and no stored copy of the site is ever read,
@@ -9,11 +10,19 @@
 // store, and a store with no server behind it is a window onto nothing.
 //
 // What the worker is for is the events a page cannot hear while it is shut:
-// the push service waking it when an offer arrives, and the tap of the
-// notification that wake-up shows. The payload arrives already shaped by
-// internal/push — title, prompt, conversation_id, offer_id — and the worker
+// the push service waking it, and the tap of the notification that wake-up
+// shows. The payload arrives already shaped by internal/push, and the worker
 // turns it into exactly one notification and, on a click, one window showing
 // the conversation that asked.
+//
+// The notifications come in two categories, and they behave differently
+// because what they ask of the person differs. A question — an offer or an
+// approval ask, which are one thing to the person: something waiting on them —
+// arrives as the state of its conversation: a count, the oldest of them named,
+// and a tag naming the conversation, so however many questions a conversation
+// has it holds one row that says how many. An event — a fired timer, a fired
+// reminder — arrives as itself, tagged by its own id, stacking freely, because
+// two bells that rang are two things that happened.
 //
 // The same click handler answers the notification the page raises for itself
 // while it is open (see notifyConversation in app.js): the page shows it
@@ -44,41 +53,129 @@ self.addEventListener("activate", (event) => {
 // rendered from while the server is away.
 self.addEventListener("fetch", () => {});
 
-// A wake-up from the push service. Three payload shapes reach this listener
-// and the worker tells them apart without being told: an offer's carries
-// conversation_id and offer_id and no kind; a fired row's carries
-// conversation_id and timer_id and a kind that says which bell rang —
-// "timer" for a countdown, "reminder" for a dated one whose line names the
-// zone it was set in — and its prompt is the transcript's own fired line
-// (`timer-up: "<label>"` or the reminder-up line), so the body of a bell that
-// rang reads nothing like the question an offer asks; an approval ask's
-// carries conversation_id and ask_id with kind "ask", and its prompt names
-// the tool that is waiting on the person's decision. All three bodies are
-// what internal/push read off the store at delivery time, not a paraphrase,
-// and one wake-up is one notification either way: the server sends exactly
-// one push per offer, one per timer and one per ask, and the tag is that
-// offer's, timer's or ask's own id, so the browser holds a re-push of any of
-// them to one notification rather than a stack — and none of the three ever
-// replaces another's notification, because the three ids are minted apart.
+// questionTag is a conversation's one row for everything waiting on the
+// person inside it. The tag is the conversation and never the question: a
+// payload's offer_id and ask_id are fields to open or name with, and tagging
+// by either would be one notification per question, which is the shape this
+// replaced.
+function questionTag(conversationID) {
+  return "question:" + conversationID;
+}
+
+// closeTag takes down the row shown under one tag, whatever number of copies
+// of it a browser is holding. It closes what is there and nothing otherwise,
+// which is what lets the retraction and the opened-conversation clear be
+// ordinary calls: most of the time the row they name is already gone, taken
+// down by a tap, a swipe or the last retraction, and closing a row that is not
+// there is not an event.
+function closeTag(tag) {
+  return self.registration.getNotifications({tag}).then((shown) =>
+    Promise.all(shown.map((notification) => notification.close())));
+}
+
+// rowIsUp asks the one thing the sound depends on: is this conversation's row
+// standing right now? The bell rings on the 0 → 1 transition and on nothing
+// else, and the row is what has a 0 or a 1 to it — the server cannot know
+// whether a phone is looking at the conversation, whether the person swiped
+// the row away, or which of two devices already has it up. So the transition
+// is measured where the row is, and a replacement of a standing row arrives
+// without sound while anything after the row went down rings again.
+function rowIsUp(tag) {
+  return self.registration.getNotifications({tag}).then((shown) => shown.length > 0);
+}
+
+// A wake-up from the push service. Two categories reach this listener, and one
+// question decides between them: does the payload say it is a question?
 //
-// A payload that is not the JSON the server promises shows a bare line
-// rather than nothing: the wake-up itself is news, and a notification that
-// says only "orc.man" beats a silence the person blames on the server.
+// A question — kind "question", what internal/push sends for a conversation
+// whose outstanding offers and approval asks changed — carries the count of
+// them, the label built on that count, the oldest question's own line as the
+// body, and the conversation to open. It is a state and not an event, so it is
+// shown under question:<conversation_id>: a second question in the same
+// conversation replaces the row rather than joining it, and it does so quietly,
+// because the row was already making the noise. A count of 0 is the retraction:
+// the conversation has nothing left waiting, and the row goes away.
+//
+// Everything else — a fired timer, a fired reminder, and any payload whose kind
+// this worker has never heard of — is shown on its own tag, stacking, and it is
+// never cleared by opening a conversation. An unrecognised payload is shown
+// rather than swallowed: it came from a push service for a reason, and the
+// alternative is a silence somebody has to debug. It is treated as a question
+// only if it says it is.
+//
+// A payload that is not the JSON the server promises shows a bare line rather
+// than nothing, on the same reasoning.
 self.addEventListener("push", (event) => {
-  let offer = {};
+  let payload = {};
   try {
-    offer = JSON.parse(event.data ? event.data.text() : "") || {};
+    payload = JSON.parse(event.data ? event.data.text() : "") || {};
   } catch (_) {
     // Not JSON: the fallbacks below are the answer, and a rejected
     // showNotification is what waitUntil reports to the console.
   }
+  const kind = typeof payload.kind === "string" ? payload.kind : "";
+  const conversationID =
+    typeof payload.conversation_id === "string" ? payload.conversation_id : "";
+
+  if (kind === "question" && conversationID !== "") {
+    const tag = questionTag(conversationID);
+    const count = Number(payload.count) || 0;
+    if (count <= 0) {
+      // The retraction. Nothing is shown and no push is asked for: the row
+      // closes on the strength of what the store already said.
+      event.waitUntil(closeTag(tag));
+      return;
+    }
+    event.waitUntil(
+      rowIsUp(tag).then((replacing) =>
+        self.registration.showNotification(payload.title || count + " waiting", {
+          body: payload.prompt || "",
+          tag,
+          // Quiet when it replaces a row that stands, ringing when it is the
+          // row's first appearance — including the reappearance after the
+          // person opened the conversation and the row was cleared with it.
+          //
+          // Both axes, because browsers read different ones: renotify is the
+          // one that lets a replacement be heard at all, silent is the one some
+          // engines read first. Written as a pair they cannot disagree about —
+          // one of the two says yes and the other no on every row, so a first
+          // bell is never left to a default and a restatement never to luck.
+          renotify: !replacing,
+          silent: replacing,
+          data: {conversationID: conversationID},
+        })),
+    );
+    return;
+  }
+
   event.waitUntil(
-    self.registration.showNotification(offer.title || "orc.man", {
-      body: offer.prompt || "A new offer is waiting for you.",
-      tag: offer.offer_id || offer.timer_id || offer.ask_id || "orc.man",
-      data: {conversationID: offer.conversation_id || ""},
+    self.registration.showNotification(payload.title || "orc.man", {
+      body: payload.prompt || "Something happened.",
+      tag: payload.timer_id || payload.offer_id || payload.ask_id || payload.id ||
+        kind || "orc.man",
+      data: {conversationID: conversationID},
     }),
   );
+});
+
+// The page telling this worker that a conversation is now on a screen — which
+// is the moment its question bell has nothing left to say: the person is
+// looking at the questions the row was standing for. The page posts it, the
+// worker closes the tag, and that is the whole exchange: no push is asked
+// for, no round trip to the server, and no dependence on any notification
+// having been delivered — a row that never arrived is closed by the same call
+// that closes one that did, and one that arrives a second later is the next
+// first bell.
+//
+// Only the conversation's question row is named. Two fired reminders are two
+// rows with their own tags, and they outlive this message, an open
+// conversation, and every question decided in it.
+self.addEventListener("message", (event) => {
+  const opened = event.data && typeof event.data.openedConversation === "string"
+    ? event.data.openedConversation
+    : "";
+  if (opened === "") return;
+  event.waitUntil(closeTag(questionTag(opened)));
 });
 
 // The tap. Two kinds of notification reach it and they mean the same thing, so
