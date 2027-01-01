@@ -1,51 +1,103 @@
-/* The page's whole look, on purpose: one column of transcript and a composer,
-   nothing that needs a framework or a build step.
+/* The page's whole look, on purpose: one transcript column and a composer,
+   a drawer that is the whole conversation tree at phone widths and a rail
+   above 900px, nothing that needs a framework or a build step.
 
-   Three promises, each a rule below rather than a hope:
+   The design is the chosen mockup (mockups/c-ember-drawer.html): ember is
+   the default theme, monokai the alternative, and the theme is an attribute
+   — data-theme on <html>. The theme blocks below hold colour and nothing
+   else: shape, radius, type scale and every layout measure live outside
+   them, so switching themes paints the page and never re-lays it out.
 
-   - a long reply wraps inside its line instead of pushing the page sideways
-     (white-space: pre-wrap keeps the text's own newlines, overflow-wrap:
-     anywhere breaks a run of characters no word would fit in);
-   - prefers-color-scheme: dark is honoured, because a phone opened at night
-     is not this page's reader's mistake to undo;
-   - the layout holds at a 390px viewport — a phone browser pointed at this
-     machine's address is how the page gets tried before deploy-on-vps-e7121242. */
+   Four promises, each a rule below rather than a hope:
+
+   - a long path, hash or URL wraps inside its line instead of pushing the
+     page sideways (overflow-wrap: anywhere on every text-bearing box; the
+     only sideways scroll on the page is inside a markdown table, code block
+     or diagram, where scrolling IS the design);
+   - both themes are dark, because a phone opened at night is not this
+     page's reader's mistake to undo, and prefers-color-scheme no longer
+     switches anything — data-theme does;
+   - the composer is a flex row of its own at the column's end, never a
+     sticky element inside fixed maths, so it cannot slide under the fold at
+     any phone width;
+   - the layout holds at a 390px viewport, and the wide rail starts where
+     the one media query at the bottom of this file says — the same width
+     app.js matches through matchMedia. */
 
 :root {
-  color-scheme: light;
-  --bg: #ffffff;
-  --fg: #1b1c1e;
-  --muted: #63666a;
-  --line: #d6d8db;
-  --user-bg: #e7f0fb;
-  --app-bg: #f4f5f6;
-  --error: #a51f13;
+  color-scheme: dark;
 
-  /* The two measures of the drawer, each named once. --drawer-width is how far
-     the list reaches across the screen (and how wide the standing column is on
-     a wide viewport); --masthead-height is the top bar the drawer and its
-     backdrop stop below, so the hamburger stays visible and tappable while the
-     drawer is open. The width at which the drawer stands open permanently is
-     the one media query at the bottom of this file. */
-  --drawer-width: 17rem;
-  --masthead-height: 3rem;
+  /* ember — the default theme. Colour only: no measure lives in a theme. */
+  --bg: #0f0d0b;
+  --panel: #17140f;
+  --panel-2: #1f1b15;
+  --line: #2c2620;
+  --line-2: #3a322a;
+  --text: #efe7dc;
+  --muted: #a6988a;
+  --dim: #6f6459;
+  --accent: #f0a35e;
+  --on-accent: #291604;
+  --run: #9ad6a0;
+  --queue: #f0a35e;
+  --off: #d9776b;
+  --code-bg: #0a0806;
+  --code-text: #d8cec2;
+  --text-strong: #fff5ea;
+
+  /* shape and type: shared by every theme, and never repeated inside one —
+     the monokai block below replaces colours and nothing like these, so a
+     theme switch paints the page and never re-lays it out. The two measures
+     of the drawer: --drawer-width is how far the list reaches across the
+     screen (and how wide the standing rail is on a wide viewport);
+     --masthead-height is the top bar the drawer and its backdrop stop
+     below, so the hamburger stays visible and tappable while the drawer is
+     open. */
+  --r: 6px;
+  --tap: 42px;
+  --font-ui: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --drawer-width: 20rem;
+  --masthead-height: 52px;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --bg: #16181b;
-    --fg: #e3e5e8;
-    --muted: #9aa0a6;
-    --line: #33373c;
-    --user-bg: #1d3350;
-    --app-bg: #22252a;
-    --error: #f0b7ae;
-  }
+:root[data-theme="monokai"] {
+  --bg: #1e1f1a;
+  --panel: #272822;
+  --panel-2: #31322b;
+  --line: #3d3e36;
+  --line-2: #4e4f45;
+  --text: #f8f8f2;
+  --muted: #b6b0a0;
+  --dim: #7f7a6b;
+  --accent: #fd971f;
+  --on-accent: #2a1704;
+  --run: #a6e22e;
+  --queue: #e6db74;
+  --off: #f92672;
+  --code-bg: #1b1c17;
+  --code-text: #f8f8f2;
+  --text-strong: #ffffff;
 }
+
+/* monokai's token colours, so highlighted code follows the theme instead of
+   staying on Vditor's github style; ember keeps github's, which sits well
+   on its dark code wells. */
+:root[data-theme="monokai"] .md-body.vditor-reset .hljs-keyword,
+:root[data-theme="monokai"] .md-body.vditor-reset .hljs-selector-tag,
+:root[data-theme="monokai"] .md-body.vditor-reset .hljs-literal { color: #f92672; }
+:root[data-theme="monokai"] .md-body.vditor-reset .hljs-string,
+:root[data-theme="monokai"] .md-body.vditor-reset .hljs-attr { color: #e6db74; }
+:root[data-theme="monokai"] .md-body.vditor-reset .hljs-comment { color: #75715e; }
+:root[data-theme="monokai"] .md-body.vditor-reset .hljs-number { color: #ae81ff; }
+:root[data-theme="monokai"] .md-body.vditor-reset .hljs-title,
+:root[data-theme="monokai"] .md-body.vditor-reset .hljs-function .hljs-title { color: #a6e22e; }
+:root[data-theme="monokai"] .md-body.vditor-reset .hljs-built_in,
+:root[data-theme="monokai"] .md-body.vditor-reset .hljs-type { color: #66d9ef; }
 
 * {
   box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
 }
 
 html,
@@ -55,8 +107,13 @@ body {
 
 body {
   background: var(--bg);
-  color: var(--fg);
-  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--text);
+  font: 14.5px/1.45 var(--font-ui);
+  overscroll-behavior: none;
+}
+
+::selection {
+  background: color-mix(in oklab, var(--accent) 35%, transparent);
 }
 
 /* The page column, and the frame the whole viewport contract rests on:
@@ -75,78 +132,193 @@ main {
   height: 100dvh;
   max-width: 46rem;
   margin: 0 auto;
-  padding: 0 0.75rem;
+  padding: 0 0.8rem;
   overflow: hidden; /* nothing in this column but #transcript ever scrolls */
 }
 
-/* The top bar: the hamburger, the name, and New chat on one line of a height
-   fixed in the custom property above, so the drawer can start exactly below it
-   without either file guessing where the line ends. */
+/* ---------- the top bar: 52px, blurred, a hairline beneath ----------
+
+   The hamburger, the conversation's name stacked over the host it lives
+   on, the quiet live dot, and the model pill. Height is the custom
+   property above so the drawer and the scrim can start exactly below it;
+   the blur is why the bar paints over the transcript as it scrolls, and
+   the hairline is the only hard line the bar needs. */
 #masthead {
+  position: relative;
+  z-index: 20;
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 0.5rem;
   flex: 0 0 auto;
   height: var(--masthead-height);
+  margin: 0 -0.8rem;
+  padding: 0 0.6rem 0 0.35rem;
+  background: color-mix(in oklab, var(--bg) 84%, transparent);
+  backdrop-filter: blur(14px) saturate(1.3);
+  -webkit-backdrop-filter: blur(14px) saturate(1.3);
+  border-bottom: 1px solid var(--line);
 }
 
-h1 {
-  font-size: 1.05rem;
-  margin: 0;
-}
-
-/* The control that opens and closes the drawer. A real button in the top bar;
-   the wide-viewport query at the end of this file hides it where the list
-   stands open and there is nothing to toggle. */
+/* The control that opens and closes the drawer: an accent-tinted icon in a
+   thumb-sized square. The wide-viewport query at the end of this file hides
+   it where the rail stands open and there is nothing to toggle. */
 .hamburger {
   flex: 0 0 auto;
-  padding: 0.2rem 0.55rem;
-  font-size: 1rem;
-  line-height: 1.1;
+  width: var(--tap);
+  height: var(--tap);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r);
+  background: none;
+  color: var(--accent);
 }
 
-#new-chat {
-  font-size: 0.8rem;
-  padding: 0.2rem 0.6rem;
+.hamburger:active {
+  background: var(--panel);
 }
 
-/* The conversation drawer: off-canvas to the left by default, sliding in on
-   transform when the body carries drawer-open (setDrawer is the only thing
-   that puts that class there). It starts below the masthead, so the hamburger
-   that closes it is never under it; its rows are as wide as the drawer, one
-   under the next, newest first, and the whole drawer scrolls vertically when
-   the history outgrows the screen. Nothing here scrolls sideways — the top
-   strip this replaced did, and sideways is how the chat you were in stopped
-   being findable. */
+/* The stacked title: the conversation's own name — the generated three
+   words every row shows — over the host node's name, smaller and monospace
+   so the pair reads as one locator. Either line truncates with an ellipsis;
+   neither widens the bar. */
+.titlebar {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+}
+
+#chat-title {
+  font-size: 0.95rem;
+  font-weight: 600;
+  line-height: 1.2;
+  margin: 0;
+  min-height: 1em;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#host-name {
+  font: 10.5px/1.2 var(--font-mono);
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The live dot: quiet at rest, lit while a turn of this conversation
+   streams, dimmed to "paused" when the stream dropped and the page is
+   resuming from the store. A dot that pulses through a dead wire is a page
+   lying about itself, so the dim state is the one that must be visible. */
+.live {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font: 10px/1 var(--font-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+
+.live::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--line-2);
+}
+
+.live.on::before {
+  background: var(--run);
+  animation: live-pulse 1.1s ease-in-out infinite;
+}
+
+.live.off {
+  color: var(--off);
+}
+
+.live.off::before {
+  background: var(--off);
+  opacity: 0.55;
+}
+
+@keyframes live-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live.on::before {
+    animation: none;
+  }
+}
+
+/* The model pill: what is answering and how full its window is, read from
+   the conversation's meta and nothing else. Hidden by app.js when there is
+   no conversation yet. */
+.model-pill {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 38%;
+  font: 10px/1 var(--font-mono);
+  letter-spacing: 0.03em;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 5px 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- the drawer: the tree, off-canvas at phone widths ----------
+
+   One host node, its conversations beneath it. Off-canvas to the left by
+   default, sliding in on transform when the body carries drawer-open
+   (setDrawer is the only thing that puts that class there). It starts below
+   the masthead so the hamburger that closes it is never under it; its rows
+   are as wide as the drawer, one under the next, streaming first, and the
+   whole drawer scrolls vertically when the history outgrows the screen.
+   Nothing here scrolls sideways — the top strip this replaced did, and
+   sideways is how the chat you were in stopped being findable. */
 #drawer {
   position: fixed;
   top: var(--masthead-height);
   bottom: 0;
   left: 0;
-  z-index: 2;
+  z-index: 40;
   width: min(var(--drawer-width), 85vw);
-  padding: 0.75rem 0.6rem;
-  background: var(--bg);
-  border-right: 1px solid var(--line);
+  padding-bottom: env(safe-area-inset-bottom);
+  background: var(--panel);
+  border-right: 1px solid var(--line-2);
+  display: flex;
+  flex-direction: column;
   overflow-y: auto;
   overscroll-behavior: contain;
   transform: translateX(-100%);
-  transition: transform 0.18s ease-out;
+  transition: transform 0.3s ease-out;
 }
 
 body.drawer-open #drawer {
   transform: translateX(0);
 }
 
-/* The click-outside target: whatever the open drawer does not cover is this
-   layer, and a click on it closes the drawer. It exists only while the drawer
-   is open modally, which app.js decides by setting hidden. */
+/* The click-outside scrim: whatever the open drawer does not cover is this
+   layer, and a click on it closes the drawer. It exists only while the
+   drawer is open modally, which app.js decides by setting hidden. */
 .backdrop {
   position: fixed;
   inset: var(--masthead-height) 0 0 0;
-  z-index: 1;
-  background: rgb(0 0 0 / 0.35);
+  z-index: 30;
+  background: rgb(0 0 0 / 0.5);
 }
 
 /* display: fixed above outranks the hidden attribute's default, so the
@@ -155,24 +327,131 @@ body.drawer-open #drawer {
   display: none;
 }
 
+.drawer-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.8rem 0.85rem 0.6rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.dh-title {
+  flex: 1 1 auto;
+  font: 11px/1 var(--font-mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+
+.new-chat {
+  flex: 0 0 auto;
+  padding: 0.25rem 0.6rem;
+  font: 11px/1.2 var(--font-mono);
+  color: var(--accent);
+  border: 1px solid color-mix(in oklab, var(--accent) 45%, transparent);
+  border-radius: var(--r);
+  background: none;
+}
+
+.drawer-close {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--muted);
+  font: 14px/1 var(--font-mono);
+}
+
+.drawer-close:active {
+  background: var(--panel-2);
+}
+
+/* The tree itself: the host node, then its conversation rows. Stacked
+   vertically, newest first (the streaming row lifted to the top), the
+   drawer's own overflow-y scrolling them when a hundred chats outgrow the
+   screen. */
 #conversations {
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
-  gap: 0.4rem;
+  gap: 0.1rem;
   min-width: 0;
+  padding: 0.4rem 0 0.7rem;
 }
 
 /* The stated empty state: a drawer of nothing would read as a broken list. */
 .drawer-empty {
   color: var(--muted);
   font-size: 0.85rem;
-  margin: 0.25rem 0;
+  margin: 0.4rem 0.9rem;
+  overflow-wrap: anywhere;
 }
 
-/* The row's chip: the whole remainder of the row's width, its name truncated
-   with an ellipsis rather than widening anything. The active row reads
-   selected without leaning on colour alone — the border firms up as well as
-   the fill changing. */
+/* The host node: a caret that turns when the branch folds, the machine's
+   name, and how many conversations hang under it. One host per app — the
+   tree has exactly one branch — and it is the app's business, not the
+   sheet's, whether the branch is open. */
+.host {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-height: 38px;
+  padding: 0 0.75rem;
+  border: 0;
+  background: none;
+  text-align: left;
+  font: 12px/1 var(--font-mono);
+  color: var(--muted);
+}
+
+.host:active {
+  background: var(--panel-2);
+}
+
+.host .caret {
+  color: var(--dim);
+  width: 10px;
+  transition: transform 0.14s;
+}
+
+.host.closed .caret {
+  transform: rotate(-90deg);
+}
+
+.host .node-name {
+  color: var(--text);
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host .node-meta {
+  margin-left: auto;
+  color: var(--dim);
+}
+
+/* One conversation under the host, indented so the tree shape is the shape
+   you see: the chip is the conversation's name and nothing else from the
+   transcript; the state word rides beside it; the delete keeps its own
+   reach. The chip flexes into the row's width and truncates rather than
+   widening anything. */
+.conversation-row {
+  display: flex;
+  align-items: stretch;
+  gap: 0.25rem;
+  min-width: 0;
+  padding-left: 1.3rem;
+}
+
 .conversation {
   flex: 1 1 auto;
   min-width: 0;
@@ -180,87 +459,123 @@ body.drawer-open #drawer {
   text-overflow: ellipsis;
   white-space: nowrap;
   text-align: left;
-  font-size: 0.8rem;
-  padding: 0.4rem 0.65rem;
-  border-radius: 0.5rem;
+  font: 12.5px/1.3 var(--font-mono);
+  color: var(--muted);
+  padding: 0.5rem 0.35rem;
+  border: 0;
+  border-left: 2px solid transparent;
+  border-radius: 0;
+  background: none;
 }
 
+.conversation:active {
+  background: var(--panel-2);
+}
+
+/* The active row reads selected without leaning on colour alone: the rail
+   edge firms up as well as the fill changing. */
 .conversation.active {
-  border-color: var(--fg);
-  background: var(--user-bg);
+  color: var(--text);
+  border-left-color: var(--accent);
+  background: var(--panel-2);
 }
 
-/* The conversation's own name above the transcript: the same generated three
-   words the list row shows, said a second time where the chat is, and quiet
-   about it — the heading is a locator, not a banner. Empty until a name
-   lands, and the layout keeps its line either way. */
-.chat-title {
-  font-size: 0.85rem;
-  font-weight: 600;
-  margin: 0;
-  min-height: 1em;
-  overflow: hidden;
-  text-overflow: ellipsis;
+/* The state word: streaming, waiting on you, idle — the same three states
+   for every row, and only the conversation this screen is watching can
+   truthfully say anything but idle. */
+.conversation-row .g {
+  flex: 0 0 auto;
+  align-self: center;
+  font: 10px/1 var(--font-mono);
   white-space: nowrap;
+  color: var(--dim);
 }
 
-/* One list entry: the chip and its own delete button, kept close enough to read
-   as one row and separate enough that only the × deletes. The row fills the
-   drawer's width — the chip flexes into it, the delete keeps its own room — so
-   a hundred rows stack vertically and none of them widens the page. */
-.conversation-row {
-  display: flex;
-  align-items: stretch;
-  gap: 0.25rem;
-  min-width: 0;
+.conversation-row .g.run {
+  color: var(--run);
 }
 
-/* The delete control beside the chip, never inside it: clicking the chip opens,
-   clicking this one asks first. Muted until pointed at — it is a rare and
-   irreversible act and should not shout — and a real button, so the keyboard
-   reaches it the way it reaches the chip. */
+.conversation-row .g.q {
+  color: var(--queue);
+}
+
+/* The delete control beside the chip, never inside it: clicking the chip
+   opens, clicking this one asks first. Muted until pointed at — it is a
+   rare and irreversible act and should not shout — and a real button, so
+   the keyboard reaches it the way it reaches the chip. */
 .conversation-delete {
   flex: 0 0 auto;
   padding: 0 0.45rem;
-  border-radius: 0.5rem;
+  border-radius: var(--r);
   font-size: 0.8rem;
   line-height: 1;
-  color: var(--muted);
+  color: var(--dim);
 }
 
 .conversation-delete:hover {
-  color: var(--error);
-  border-color: var(--error);
+  color: var(--off);
+  border-color: var(--off);
 }
 
-/* The one scrolling region of the chat column, and the line that makes it
-   one: min-height: 0. A flex item's min-height defaults to auto — never less
-   than the content's height — so a growing conversation stretched this box to
-   the transcript's own height instead of the viewport's remainder, pushed the
-   composer below the fold and made this overflow scrollless: the page scrolled
-   somewhere, the composer sat off screen, and a sent message was nowhere. With
-   min-height: 0 the box is exactly the space the column has left after the
-   masthead, the title, the status line and the composer, and it is the only
-   thing on the page that scrolls. */
+.drawer-foot {
+  flex: 0 0 auto;
+  padding: 0.6rem 0.85rem 0.75rem;
+  border-top: 1px solid var(--line);
+}
+
+.theme-toggle {
+  padding: 0.3rem 0.6rem;
+  font: 11px/1 var(--font-mono);
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: none;
+}
+
+.theme-toggle::before {
+  content: "theme ";
+  color: var(--dim);
+}
+
+/* ---------- the transcript ----------
+
+   The one scrolling region of the chat column, and the line that makes it
+   one: min-height: 0. A flex item's min-height defaults to auto — never
+   less than the content's height — so a growing conversation stretched this
+   box to the transcript's own height instead of the viewport's remainder,
+   pushed the composer below the fold and made this overflow scrollless: the
+   page scrolled somewhere, the composer sat off screen, and a sent message
+   was nowhere. With min-height: 0 the box is exactly the space the column
+   has left after the masthead, the status line and the composer, and it is
+   the only thing on the page that scrolls. */
 #transcript {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
+  gap: 0.75rem;
   padding-bottom: 0.5rem;
 }
 
+/* Long paths, hashes and URLs have no spaces to break at: without
+   overflow-wrap: anywhere they push the bubble past the column and it
+   clips off the edge instead of wrapping. Every text-bearing box here
+   carries it. */
 .entry {
   border: 1px solid var(--line);
-  border-radius: 0.5rem;
-  padding: 0.45rem 0.65rem;
-  background: var(--app-bg);
+  border-radius: var(--r);
+  padding: 0.55rem 0.7rem;
+  background: var(--panel);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .entry.user {
-  background: var(--user-bg);
+  align-self: stretch;
+  background: var(--panel-2);
+  border-color: var(--line-2);
 }
 
 /* A reply still arriving keeps the dashed edge the waiting line had: the
@@ -275,18 +590,31 @@ body.drawer-open #drawer {
 }
 
 .entry.error {
-  border-color: var(--error);
+  border-color: var(--off);
 }
 
 .entry.error .who,
 .entry.error .body {
-  color: var(--error);
+  color: var(--off);
 }
 
 .who {
-  font-size: 0.75rem;
-  color: var(--muted);
-  margin-bottom: 0.15rem;
+  font: 10px/1 var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--dim);
+  margin-bottom: 0.35rem;
+}
+
+/* Prose the markdown renderer typeset lays itself out in blocks; prose the
+   fallback put through textContent still needs its newlines kept. */
+.body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.body.md-body {
+  white-space: normal;
 }
 
 /* A timer event is a moment that happened, not a turn anybody spoke: the card
@@ -295,12 +623,12 @@ body.drawer-open #drawer {
    bubbles like the offer does, quieter: an inset edge, no fill of its own, the
    fired one carrying a heavier left edge because "rang" is the news. */
 .entry.timer {
-  border-left: 3px solid var(--line);
+  border-left: 3px solid var(--line-2);
   background: var(--bg);
 }
 
 .entry.timer--rang {
-  border-left-color: var(--muted);
+  border-left-color: var(--accent);
 }
 
 .entry.timer .timer-label {
@@ -315,6 +643,44 @@ body.drawer-open #drawer {
   color: var(--muted);
 }
 
+/* A tool run is a line of a log, not a bubble the assistant typed: a left
+   rule, the tool's name, the command, the outcome. The rule turns green on
+   a clean exit because that is the one thing worth colour. The command
+   wraps rather than truncating — the path that is 120 characters long is
+   exactly the path somebody needs to read. */
+.tool {
+  margin: 0.3rem 0;
+  padding: 0.35rem 0 0.35rem 0.6rem;
+  border-left: 2px solid var(--line-2);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 0.5rem;
+  align-items: baseline;
+  font: 12px/1.4 var(--font-mono);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.tool.ok {
+  border-left-color: var(--run);
+}
+
+.tool .name {
+  color: var(--text);
+}
+
+.tool .cmd {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.tool .code {
+  color: var(--dim);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
 /* An offer is a question somebody asked, not a turn the person spoke, so it reads
    apart from both of the coloured bubbles: a squared, accent-edged block holding the
    prompt and its buttons. The source's name rides as a badge rather than being woven
@@ -322,7 +688,7 @@ body.drawer-open #drawer {
 .offer {
   border-style: solid;
   border-color: var(--line);
-  border-left: 3px solid var(--muted);
+  border-left: 3px solid var(--accent);
   background: var(--bg);
 }
 
@@ -332,7 +698,8 @@ body.drawer-open #drawer {
   padding: 0 0.35rem;
   border: 1px solid var(--line);
   border-radius: 0.75rem;
-  font-size: 0.7rem;
+  font: 10px/1.8 var(--font-mono);
+  letter-spacing: 0.04em;
   color: var(--muted);
 }
 
@@ -376,7 +743,7 @@ body.drawer-open #drawer {
    control here — the store takes one answer per offer — so nothing invites a second
    click. */
 .offer--answered {
-  border-left-color: var(--fg);
+  border-left-color: var(--text);
 }
 
 .offer .answer {
@@ -389,12 +756,12 @@ body.drawer-open #drawer {
    ignored but not dismissed, so a replaced question stays readable on the screen
    with its answer no longer reachable. */
 .offer--superseded {
-  opacity: 0.6;
+  opacity: 0.55;
 }
 
 .offer .superseded {
   margin: 0.4rem 0 0;
-  color: var(--muted);
+  color: var(--dim);
   font-size: 0.8rem;
   font-style: italic;
 }
@@ -406,7 +773,7 @@ body.drawer-open #drawer {
 }
 
 .offer .delivery--held {
-  color: var(--error);
+  color: var(--off);
 }
 
 .offer .redeliver {
@@ -436,29 +803,38 @@ button:disabled {
   border: 0;
 }
 
-.body {
-  white-space: pre-wrap;
+.status {
+  color: var(--muted);
+  font-size: 0.85rem;
+  margin: 0 0 0.3rem;
+  min-height: 1em;
   overflow-wrap: anywhere;
 }
 
-.status {
+/* The push invitation: a quiet bordered line above the composer that a tap
+   turns into the browser's own prompt, never a dialog of ours. */
+.push-card {
+  flex: 0 0 auto;
+  margin: 0 0 0.4rem;
+  padding: 0.5rem 0.7rem;
+  text-align: left;
+  font-size: 0.85rem;
   color: var(--muted);
-  font-size: 0.75rem;
-  margin: 0 0 0.35rem;
-  min-height: 1em;
+  border-style: dashed;
+  border-color: var(--line-2);
 }
 
 /* The gate's waiting room, drawn above the composer where a person's eyes
-   already are before they send the next thing. A bordered block, one line per
-   ask: the sentence on the left, its buttons on the right, wrapping rather
-   than truncating on a phone. app.js hides the whole section when nothing
-   waits, so the rule that matters visually is the [hidden] the browser
-   already enforces. */
+   already are before they send the next thing. A bordered block, one line
+   per ask: the sentence on the left, its buttons on the right, wrapping
+   rather than truncating on a phone. app.js hides the whole section when
+   nothing waits, so the rule that matters visually is the [hidden] the
+   browser already enforces. */
 #pending {
   flex: 0 0 auto;
   border: 1px solid var(--line);
-  border-radius: 0.5rem;
-  background: var(--app-bg);
+  border-radius: var(--r);
+  background: var(--panel);
   padding: 0.4rem 0.6rem;
   margin: 0 0 0.5rem;
 }
@@ -487,21 +863,42 @@ button:disabled {
   border-style: dashed;
 }
 
-/* The composer out of the scroll flow and on the bottom edge: flex 0 0 auto
-   means it is never shrunk and never grows the column — the transcript gives
-   up exactly the height the composer takes, textarea growth included, so the
-   composer's top edge moves up while the newest message stays on screen.
-   The bottom padding carries env(safe-area-inset-bottom) — the home bar and
-   notch inset viewport-fit=cover extends the layout viewport into — so the
-   controls sit above the inset rather than under it, with the usual thumb of
-   air kept on top of whatever the device reports. */
+/* The delete's ask, reserved for a control that ever stops being
+   window.confirm: a native <dialog> is drawn above every layer on the page,
+   so an open drawer can never cover it — shown only through showModal(),
+   never as a page element the drawer could sit on top of. */
+#ask-modal {
+  border: 1px solid var(--line-2);
+  border-radius: var(--r);
+  background: var(--panel);
+  color: var(--text);
+  padding: 1rem;
+  max-width: 22rem;
+}
+
+/* ---------- the composer: one line, then five, then its own scroll ----------
+
+   Out of the scroll flow and on the bottom edge: flex 0 0 auto means it is
+   never shrunk and never grows the column — the transcript gives up exactly
+   the height the composer takes, textarea growth included, so the composer's
+   top edge moves up while the newest message stays on screen. The bottom
+   padding carries env(safe-area-inset-bottom) — the home bar and notch inset
+   viewport-fit=cover extends the layout viewport into — so the controls sit
+   above the inset rather than under it, with the usual thumb of air kept on
+   top of whatever the device reports. The field grows with the text to five
+   lines and scrolls after that (app.js sets the height); the hint line under
+   the box is honest about Enter — Enter writes a newline, the button or
+   ⌘/Ctrl+Enter sends. */
 #composer {
   display: flex;
-  gap: 0.5rem;
-  align-items: stretch;
+  flex-direction: column;
+  gap: 0.35rem;
   position: relative; /* the pill's anchor: absolute percentages resolve here */
   flex: 0 0 auto;
-  padding-bottom: calc(0.75rem + env(safe-area-inset-bottom));
+  padding: 0 0.15rem;
+  padding-bottom: calc(0.55rem + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
+  background: var(--bg);
 }
 
 /* The jump-to-latest pill, pinned to the composer's top edge from inside it:
@@ -514,38 +911,356 @@ button:disabled {
   left: 50%;
   transform: translateX(-50%);
   z-index: 1;
-  font-size: 0.8rem;
-  padding: 0.3rem 0.7rem;
-  box-shadow: 0 1px 4px rgb(0 0 0 / 0.25);
+  font: 11px/1 var(--font-mono);
+  color: var(--on-accent);
+  background: var(--accent);
+  border-color: var(--accent);
+  border-radius: 999px;
+  padding: 0.4rem 0.7rem;
+  box-shadow: 0 8px 20px rgb(0 0 0 / 0.55);
+}
+
+/* The one bordered shape: field and send inside one box, sharing its right
+   edge. The border lives here rather than on the textarea so the two read as
+   a single control at one line — a bordered field with a bordered button
+   beside it is two controls, and the design says one. */
+.composer-field {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  overflow: hidden; /* the button's square corners take the box's rounding */
+  background: var(--panel);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r);
+}
+
+.composer-field:focus-within {
+  border-color: var(--accent);
 }
 
 textarea {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
-  min-height: 3.25rem;
-  resize: vertical;
-  padding: 0.5rem 0.6rem;
+  width: 100%;
+  resize: none; /* app.js grows the height to five lines, then the field scrolls */
+  padding: 0.55rem 0.7rem;
+  border: 0; /* the box around it is .composer-field's */
+  background: none;
+  color: var(--text);
+  font-size: 0.95rem;
+  line-height: 1.45;
+  caret-color: var(--accent);
+}
+
+textarea::placeholder {
+  color: var(--dim);
+}
+
+/* The hint line under the box: what Enter does here, since it is not what
+   every other field on a phone does. */
+.composer-hint {
+  flex: 0 0 auto;
+  min-width: 0;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1;
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.composer-hint kbd {
   border: 1px solid var(--line);
-  border-radius: 0.5rem;
-  background: var(--bg);
-  color: var(--fg);
-  font: inherit;
+  border-radius: 3px;
+  padding: 1px 4px;
+  color: var(--muted);
+}
+
+/* One line of text: the send is the field box's own end cap, as tall as the
+   box and flush with its edge — no rounding of its own, no gap, no second
+   control. */
+.go {
+  flex: 0 0 auto;
+  width: var(--tap);
+  align-self: stretch;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.go:active {
+  filter: brightness(0.88);
+}
+
+/* An empty field dims the button and the chevron inside it together: a
+   live-looking button beside nothing to send reads as a bug. */
+#composer.empty .go {
+  background: var(--panel-2);
+  color: var(--dim);
+}
+
+/* Wrapped: the field takes the box's row whole and the send drops beneath it
+   on a row of its own, full width, because a thumb reaches a wide button
+   better than a corner one and by two lines the person is writing, not
+   firing off a word. */
+#composer.multi .composer-field {
+  flex-wrap: wrap;
+}
+
+#composer.multi textarea {
+  flex: 1 1 100%;
+}
+
+#composer.multi .go {
+  order: 1;
+  flex: 1 1 100%;
+  width: auto;
+  height: var(--tap);
+  border-top: 1px solid var(--line);
 }
 
 button {
   padding: 0 1rem;
   border: 1px solid var(--line);
-  border-radius: 0.5rem;
-  background: var(--app-bg);
-  color: var(--fg);
+  border-radius: var(--r);
+  background: var(--panel);
+  color: var(--text);
   font: inherit;
 }
 
 textarea:focus-visible,
 button:focus-visible {
-  outline: 2px solid var(--muted);
+  outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
+
+/* ---------- the rendered markdown, by Vditor ----------
+
+   Vditor renders markdown, mermaid, KaTeX and highlighted code from one
+   vendored dependency, and adds its own class (vditor-reset) to the same
+   element that carries .md-body — so every rule here is
+   .md-body.vditor-reset, not a descendant. What follows is not "our
+   markdown styles", it is the list of places Vditor's look has to be bent
+   to this page: its fixed type scale, its grid tables, its blue inline
+   code, its code-block chrome and mermaid's own dark theme. The only
+   sideways scroll on this page is inside these blocks — a wide table or a
+   code line scrolls where scrolling is the design, and nowhere else
+   reaches past the column. */
+.md-body.vditor-reset {
+  font: 14.5px/1.45 var(--font-ui);
+  color: var(--text);
+  background: transparent;
+  padding: 0 !important;
+  overflow-x: hidden;
+}
+
+.md-body.vditor-reset > *:first-child {
+  margin-top: 0;
+}
+
+.md-body.vditor-reset > *:last-child {
+  margin-bottom: 0;
+}
+
+.md-body.vditor-reset p {
+  margin: 0 0 8px;
+  text-align: left !important;
+  overflow-wrap: anywhere;
+}
+
+.md-body.vditor-reset h1, .md-body.vditor-reset h2, .md-body.vditor-reset h3,
+.md-body.vditor-reset h4, .md-body.vditor-reset h5, .md-body.vditor-reset h6 {
+  color: var(--text);
+  margin: 15px 0 7px;
+  line-height: 1.25;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.md-body.vditor-reset h1 { font-size: 19px; }
+.md-body.vditor-reset h2 { font-size: 16.5px; padding-bottom: 5px; border-bottom: 1px solid var(--line); }
+.md-body.vditor-reset h3 { font-size: 15px; }
+
+.md-body.vditor-reset h4 {
+  font-size: 13px;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-family: var(--font-mono);
+}
+
+.md-body.vditor-reset ul, .md-body.vditor-reset ol { margin: 0 0 9px; padding-left: 20px; }
+.md-body.vditor-reset li { margin-bottom: 3px; }
+.md-body.vditor-reset li::marker { color: var(--dim); }
+.md-body.vditor-reset strong { font-weight: 650; color: var(--text-strong); }
+.md-body.vditor-reset em { color: var(--muted); }
+
+.md-body.vditor-reset a {
+  color: var(--accent);
+  text-decoration: none;
+  word-break: break-word;
+  border-bottom: 1px solid color-mix(in oklab, var(--accent) 40%, transparent);
+}
+
+.md-body.vditor-reset hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
+
+.md-body.vditor-reset blockquote {
+  margin: 10px 0;
+  padding: 2px 0 2px 11px;
+  border-left: 2px solid var(--line-2);
+  background: none;
+  color: var(--muted);
+  font-style: italic;
+}
+
+.md-body.vditor-reset blockquote p { margin: 0; }
+
+/* inline code: Vditor paints it with a blue wash that has to be beaten, not
+   merely out-specified — its colour is part of the theme, not of the design.
+   A long path inside inline code wraps anywhere; it is prose, not a line. */
+.md-body.vditor-reset code:not(.hljs) {
+  font: 12px/1.4 var(--font-mono);
+  background: var(--code-bg) !important;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 1px 5px;
+  color: var(--code-text) !important;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+/* code blocks: this page's background and radius, Vditor's token colours,
+   scroll not wrap. Vditor keeps a <textarea> inside its copy button for the
+   clipboard; our pre styling exposed it as a second copy of the code, so it
+   is hidden here. */
+.md-body.vditor-reset pre {
+  position: relative;
+  margin: 9px 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  max-width: 100%;
+  background: var(--code-bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+.md-body.vditor-reset pre code, .md-body.vditor-reset pre code.hljs {
+  font: 12px/1.5 var(--font-mono);
+  background: none;
+  border: 0;
+  padding: 0;
+  display: block;
+  white-space: pre;
+  color: var(--code-text);
+}
+
+.md-body.vditor-reset .vditor-copy textarea { display: none !important; }
+.md-body.vditor-reset .vditor-copy { position: absolute; right: 5px; top: 5px; opacity: 0.5; }
+.md-body.vditor-reset .vditor-copy span { color: var(--dim) !important; }
+.md-body.vditor-reset pre svg, .md-body.vditor-reset .vditor-copy svg, .md-body.vditor-reset button svg {
+  width: 13px !important;
+  height: 13px !important;
+  max-width: 13px !important;
+}
+
+/* tables: Vditor drops them straight into the column and squashes them;
+   wrapped in .md-table-wrap by md.js so a wide table scrolls sideways
+   inside the message instead of taking the page with it. */
+.md-body .md-table-wrap {
+  margin: 9px 0;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+.md-body.vditor-reset table {
+  margin: 0;
+  border-collapse: collapse;
+  width: 100%;
+  display: table;
+  background: transparent;
+  font-size: 13px;
+}
+
+.md-body.vditor-reset table th, .md-body.vditor-reset table td {
+  padding: 7px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  text-align: left;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.md-body.vditor-reset table th {
+  font: 10.5px/1.4 var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: var(--panel);
+}
+
+.md-body.vditor-reset table tr:last-child td { border-bottom: 0; }
+
+.md-body.vditor-reset img { max-width: 100%; height: auto; }
+
+/* the diagram: Vditor writes inline sizes onto the svg, which overflowed the
+   column. The labels are SVG text — md.js forces mermaid's htmlLabels off
+   and its security level to strict, so a label is never live markup — and
+   the type is this page's mono, not mermaid's default. */
+.md-body.vditor-reset .language-mermaid,
+.md-body.vditor-reset .md-mermaid {
+  margin: 9px 0;
+  padding: 10px;
+  overflow-x: auto;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--panel);
+}
+
+.md-body.vditor-reset .language-mermaid svg {
+  display: block;
+  width: 100% !important;
+  max-width: 100% !important;
+  height: auto !important;
+}
+
+.md-body.vditor-reset svg text, .md-body.vditor-reset svg tspan {
+  fill: var(--text) !important;
+  font-family: var(--font-mono) !important;
+  font-size: 12.5px !important;
+}
+
+/* mermaid's dark theme brings its own blue; take its structure, use this palette */
+.md-body.vditor-reset .language-mermaid svg .node rect,
+.md-body.vditor-reset .language-mermaid svg .node circle,
+.md-body.vditor-reset .language-mermaid svg .node polygon,
+.md-body.vditor-reset .language-mermaid svg .node path {
+  fill: var(--panel-2) !important;
+  stroke: var(--line-2) !important;
+}
+
+.md-body.vditor-reset .language-mermaid svg .nodeLabel,
+.md-body.vditor-reset .language-mermaid svg .label { color: var(--text) !important; }
+.md-body.vditor-reset .language-mermaid svg .edgePath path,
+.md-body.vditor-reset .language-mermaid svg path.flowchart-link { stroke: var(--accent) !important; }
+.md-body.vditor-reset .language-mermaid svg marker path,
+.md-body.vditor-reset .language-mermaid svg .arrowheadPath {
+  fill: var(--accent) !important;
+  stroke: var(--accent) !important;
+}
+.md-body.vditor-reset .language-mermaid svg .edgeLabel rect { fill: var(--panel) !important; opacity: 1 !important; }
+.md-body.vditor-reset .language-mermaid svg .edgeLabel { color: var(--muted) !important; }
+.md-body.vditor-reset .language-mermaid svg .cluster rect { fill: var(--panel) !important; stroke: var(--line) !important; }
+
+/* math: KaTeX paints with its own colours; the prose colour wins. */
+.md-body.vditor-reset .katex, .md-body.vditor-reset .katex * { color: var(--text); }
 
 /* A 390px viewport (iPhone 12 and its neighbours) is the smallest the page
    gets tried at; nothing above needs giving up there, the padding thins. */
@@ -553,15 +1268,20 @@ button:focus-visible {
   main {
     padding: 0 0.5rem;
   }
+
+  #masthead {
+    margin: 0 -0.5rem;
+    padding: 0 0.35rem;
+  }
 }
 
-/* The drawer breakpoint, named once on each side of the pair: at 60rem — a
-   desktop window, not a phone in either hand — the viewport holds the list and
-   the transcript side by side, so the list stands open permanently and the
-   hamburger that toggles it is not shown at all. app.js matches the same 60rem
-   through matchMedia to decide when the drawer stops being modal; a change
-   here is a change there. */
-@media (min-width: 60rem) {
+/* The drawer breakpoint, named once on each side of the pair: at 900px — a
+   desktop window, not a phone in either hand — the viewport holds the tree
+   and the transcript side by side, so the rail stands open permanently and
+   the hamburger that toggles it is not shown at all. app.js matches the
+   same 900px through matchMedia to decide when the drawer stops being
+   modal; a change here is a change there. */
+@media (min-width: 900px) {
   body {
     display: flex;
     align-items: stretch;
@@ -574,6 +1294,7 @@ button:focus-visible {
     width: var(--drawer-width);
     height: 100vh;
     height: 100dvh;
+    top: auto;
   }
 
   main {

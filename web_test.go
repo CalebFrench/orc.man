@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -975,15 +976,29 @@ func jsBlock(src string, from int) (string, bool) {
 // reason, the same way a new route is.
 func TestEmbeddedSiteIsPlainFiles(t *testing.T) {
 	want := map[string]bool{
-		"web/index.html":           true,
-		"web/app.css":              true,
-		"web/app.js":               true,
-		"web/login.html":           true,
-		"web/manifest.webmanifest": true,
-		"web/sw.js":                true,
-		"web/icon.svg":             true,
+		"web/index.html":               true,
+		"web/app.css":                  true,
+		"web/app.js":                   true,
+		"web/md.js":                    true,
+		"web/login.html":               true,
+		"web/manifest.webmanifest":     true,
+		"web/sw.js":                    true,
+		"web/icon.svg":                 true,
+		"web/fixtures/markdown-xss.md": true,
 	}
 
+	// The one vendored library: Vditor, at the version mockups/vendor/fetch.sh
+	// pins, vendored under web/vendor/vditor/dist because that is the tree the
+	// npm package ships and the path its loader expects (assets load from
+	// cdn + "/dist/..."). The ticket's rule still stands — no node_modules, no
+	// bundler, no npm at build time — this is a copy of one released tarball's
+	// dist/, subsetted to what the page loads (lute, mermaid, katex, the
+	// highlight styles, icons, i18n), and TestVendoredVditorIsThePinnedRelease
+	// is where the copy is checked against the pin. No other corner of web/
+	// may hold a second file the plain list has never heard of.
+	const vendorRoot = "web/vendor/vditor/dist/"
+
+	vendored := 0
 	err := fs.WalkDir(webFS, "web", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -991,9 +1006,14 @@ func TestEmbeddedSiteIsPlainFiles(t *testing.T) {
 		if d.IsDir() {
 			return nil
 		}
+		if rest, ok := strings.CutPrefix(path, vendorRoot); ok && rest != "" {
+			vendored++
+			return nil
+		}
 		if !want[path] {
 			t.Errorf("web/ carries %s, which is not one of the site's plain files "+
-				"(no node_modules, no bundler, no npm — see pwa-chat-shell-2a6fd54c)", path)
+				"(no node_modules, no bundler, no npm — see pwa-chat-shell-2a6fd54c; "+
+				"the one sanctioned vendor tree is web/vendor/vditor/dist/)", path)
 		}
 		return nil
 	})
@@ -1003,6 +1023,20 @@ func TestEmbeddedSiteIsPlainFiles(t *testing.T) {
 	for name := range want {
 		if _, err := fs.Stat(webFS, name); err != nil {
 			t.Errorf("the site should carry %s: %v", name, err)
+		}
+	}
+	if vendored == 0 {
+		t.Error("web/vendor/vditor/dist carries nothing: the page loads its markdown renderer from there")
+	}
+	for _, rel := range []string{
+		"index.min.js",
+		"index.css",
+		"js/lute/lute.min.js",
+		"js/mermaid/mermaid.min.js",
+		"js/katex/katex.min.js",
+	} {
+		if _, err := fs.Stat(webFS, vendorRoot+rel); err != nil {
+			t.Errorf("the vendored Vditor should carry %s: %v", vendorRoot+rel, err)
 		}
 	}
 }
@@ -1165,10 +1199,10 @@ func TestDrawerMarkupPinsTheHamburgerAndTheDrawer(t *testing.T) {
 func TestDrawerCSSStacksVerticallyAtOneNamedBreakpoint(t *testing.T) {
 	css := readSiteFile(t, "web/app.css")
 
-	if n := strings.Count(css, "@media (min-width: 60rem)"); n != 1 {
+	if n := strings.Count(css, "@media (min-width: 900px)"); n != 1 {
 		t.Errorf("app.css states the wide-viewport breakpoint %d times, want exactly one media query", n)
 	}
-	at := strings.Index(css, "@media (min-width: 60rem)")
+	at := strings.Index(css, "@media (min-width: 900px)")
 	if at < 0 {
 		t.Fatal("app.css has no wide-viewport media query")
 	}
@@ -1196,11 +1230,27 @@ func TestDrawerCSSStacksVerticallyAtOneNamedBreakpoint(t *testing.T) {
 		".backdrop",
 		".conversation-delete", // the delete keeps its own look inside a drawer row
 	)
-	// The old horizontal strip is gone for good: nothing in the sheet may ask
-	// for sideways scroll — with 100 conversations "no sideways scroll anywhere"
-	// is the criterion, and an overflow-x on the list is how it used to happen.
-	if strings.Contains(css, "overflow-x") {
-		t.Error("app.css still scrolls something sideways: the drawer replaced the sideways strip")
+	// The old horizontal strip is gone for good: nothing outside the rendered
+	// markdown may ask for sideways scroll — with 100 conversations "no sideways
+	// scroll anywhere" is the criterion, and an overflow-x on the list is how it
+	// used to happen. The one exception the chosen design carves out is inside a
+	// message: a wide table, code block or diagram scrolls inside itself (that
+	// is what makes it readable), and only a rule whose selector names the
+	// markdown body (.md-body …) may ask for it.
+	for at := 0; ; {
+		i := strings.Index(css[at:], "overflow-x")
+		if i < 0 {
+			break
+		}
+		i += at
+		brace := strings.LastIndex(css[:i], "{")
+		selStart := strings.LastIndex(css[:brace], "}")
+		selector := css[selStart+1 : brace]
+		if !strings.Contains(selector, "md-body") {
+			t.Errorf("app.css scrolls %q sideways: only a markdown block may scroll inside itself",
+				strings.TrimSpace(selector))
+		}
+		at = i + len("overflow-x")
 	}
 }
 
@@ -1325,11 +1375,11 @@ func TestTheOpenDrawerTrapsTabOnNarrowViewports(t *testing.T) {
 	// The breakpoint is named once per side of the pair, and the pair is the
 	// same width: CSS hides the hamburger and stands the list open at exactly
 	// the width app.js stops treating the drawer as modal.
-	if n := strings.Count(app, `"(min-width: 60rem)"`); n != 1 {
+	if n := strings.Count(app, `"(min-width: 900px)"`); n != 1 {
 		t.Errorf("app.js states the wide-viewport matchMedia query %d times, want one constant read by every path", n)
 	}
-	if !strings.Contains(readSiteFile(t, "web/app.css"), "@media (min-width: 60rem)") {
-		t.Error("app.css's breakpoint and app.js's matchMedia must name the same 60rem")
+	if !strings.Contains(readSiteFile(t, "web/app.css"), "@media (min-width: 900px)") {
+		t.Error("app.css's breakpoint and app.js's matchMedia must name the same 900px")
 	}
 	wantIn(t, "the breakpoint recompute", app,
 		`wideViewport.addEventListener("change", () => setDrawer(state.drawerOpen));`,
@@ -1422,7 +1472,9 @@ func TestAnEmptyDrawerSaysSoItIsEmpty(t *testing.T) {
 
 	render := jsFunctionBody(t, app, "renderConversations")
 	emptyAt := strings.Index(render, "drawer-empty")
-	mapAt := strings.Index(render, "state.conversations.map")
+	// The row map proper — the one that draws the conversation rows — not the
+	// signature the function folds first to decide whether to redraw at all.
+	mapAt := strings.Index(render, "state.conversations.map((row) => row)")
 	if emptyAt < 0 || mapAt < 0 || !(emptyAt < mapAt) {
 		t.Error("renderConversations has no empty-list branch ahead of the row map")
 	}
@@ -1939,6 +1991,7 @@ class El {
   }
   addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); }
   dispatch(name, event) { for (const fn of this.listeners[name] || []) fn(event || {}); }
+  querySelectorAll() { return []; } // no CSS engine in a one-dimensional world
   focus() { this.focusCount += 1; }
   get textContent() {
     return this.children.length ? this.children.map((c) => c.textContent).join("") : this._text;
@@ -1972,89 +2025,30 @@ class El {
   }
 }
 
-// ── the document stand-in ─────────────────────────────────────────────────
+// ── the page, bootable twice ──────────────────────────────────────────────
 // Built in the shape index.html ships: main's column of masthead, title,
-// transcript, announce, status, push, composer; the drawer beside it.
-
-const byId = new Map();
-function el(tag, id) {
-  const e = new El(tag, id);
-  if (id) byId.set(id, e);
-  return e;
-}
-
-const mainEl = el("main");
-const mastheadEl = el("header", "masthead");
-const menuBtn = el("button", "menu");
-const newChatBtn = el("button", "new-chat");
-mastheadEl.append(menuBtn, newChatBtn);
-const chatTitleEl = el("h2", "chat-title");
-const transcriptEl = el("section", "transcript");
-transcriptEl.clientHeight = 400; // the visible box: what a phone leaves for it
-const announceEl = el("p", "announce");
-const statusEl = el("p", "status");
-const pushBtn = el("button", "push");
-pushBtn.hidden = true;
-const pendingEl = el("section", "pending");
-pendingEl.hidden = true;
-const composerEl = el("form", "composer");
-const newMessagesEl = el("button", "new-messages");
-newMessagesEl.hidden = true;
-const inputEl = el("textarea", "input");
-const sendBtn = el("button");
-composerEl.append(newMessagesEl, inputEl, sendBtn);
-mainEl.append(mastheadEl, chatTitleEl, transcriptEl, announceEl, statusEl, pushBtn, pendingEl, composerEl);
-
-const conversationsEl = el("div", "conversations");
-const drawerEl = el("nav", "drawer");
-drawerEl.append(conversationsEl);
-el("div", "backdrop");
-
-const documentStub = {
-  visibilityState: "visible",
-  hidden: false,
-  body: el("body"),
-  documentElement: el("html"),
-  getElementById: (id) => byId.get(id) || null,
-  querySelector: (sel) => (sel === "main" ? mainEl : null),
-  createElement: (tag) => el(tag, ""),
-  listeners: {},
-  addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); },
-};
-
-// ── the rest of the window ────────────────────────────────────────────────
+// transcript, announce, status, push, composer; the drawer beside it. And the
+// whole stand-in is a function, because a page boots more than once: the
+// draft scenario ends its first page and starts a second over the storage the
+// first left behind, which is exactly what a reload is. What outlives a page
+// therefore lives outside boot: storeMap is localStorage, convos is the
+// store both pages read back, and the beat's captured interval waits there
+// for a scenario to call it.
 
 const storeMap = new Map();
 storeMap.set("orc.man.conversation", "c1"); // resume a conversation with a history
-const localStorageStub = {
-  getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
-  setItem: (k, v) => storeMap.set(k, String(v)),
-  removeItem: (k) => storeMap.delete(k),
-};
 
-const visualViewport = {
-  height: 640,
-  width: 360,
-  l: {},
-  addEventListener(name, fn) { (this.l[name] = this.l[name] || []).push(fn); },
-  fire(name) { for (const fn of this.l[name] || []) fn(); },
-};
-const windowStub = {
-  innerHeight: 640,
-  location: {search: ""},
-  matchMedia: () => ({matches: false, addEventListener() {}}),
-  visualViewport,
-  addEventListener() {},
-};
+// The field's line box and its chrome, in the numbers app.css declares for
+// it: the scenario's composer arithmetic and the field's own box have to
+// speak the same millimetres.
+const fieldLine = 22, fieldPad = 17.6, fieldChars = 40;
 
-// The beat's interval is captured, never left to run: the scenario calls it
-// when it wants a beat on the spot.
 const intervals = [];
 globalThis.setInterval = (fn) => { intervals.push(fn); return intervals.length; };
 globalThis.clearInterval = () => {};
 
-// ── the server stand-in ───────────────────────────────────────────────────
-
+// The server stand-in. What one page left in these maps is what the next
+// page reads back: a reload reloads a server, not a fresh invention.
 function filler(i) {
   return "entry " + i + " carries a little over an eighth of a page of words to render";
 }
@@ -2073,6 +2067,11 @@ convos.set("c2", {
     content: filler(i),
   })),
 });
+// A path no browser has ever had a space to break at: exactly 120 characters
+// of it, unbroken. The page must carry it whole (no ellipsis in JavaScript —
+// the wrapping guarantee is CSS's, pinned by the Go half of this test).
+const longPath = "/var/lib/orc.man/data/conversations/" + "a".repeat(84);
+convos.get("c2").entries.push({role: "assistant", content: longPath});
 
 function makeStream(conversation) {
   const queue = [];
@@ -2111,6 +2110,9 @@ function makeStream(conversation) {
 
 let lastStream = null;
 let fetchLog = [];
+// The wire the dropped-stream scenario breaks and mends: conversation reads
+// answer 503 while the flag stands, every other request rides on untouched.
+let failConversationRead = false;
 function fetchStub(path, init) {
   const method = (init && init.method) || "GET";
   fetchLog.push(method + " " + path);
@@ -2130,6 +2132,8 @@ function fetchStub(path, init) {
   }
   const get = key.match(/^GET \/v1\/conversations\/([^/]+)$/);
   if (get) {
+    if (failConversationRead)
+      return Promise.resolve({ok: false, status: 503, json: async () => ({error: "the wire is down"})});
     const c = convos.get(decodeURIComponent(get[1]));
     if (!c) return Promise.resolve({ok: false, status: 404, json: async () => ({error: "gone"})});
     return Promise.resolve(resp({meta: c.meta, entries: c.entries}));
@@ -2142,8 +2146,8 @@ function fetchStub(path, init) {
   return Promise.resolve({ok: false, status: 404, json: async () => ({error: "no route " + key})});
 }
 
-// ── install the browser and load the shipped page script ──────────────────
-
+// The transcript's growth observer is real under the stub, shared between
+// boots: a scenario fires it when content is meant to have grown.
 const observers = [];
 globalThis.ResizeObserver = class ResizeObserver {
   constructor(cb) { this.cb = cb; observers.push(this); }
@@ -2155,14 +2159,148 @@ function fireResizers() {
   for (const o of observers) o.cb([], o);
 }
 
-globalThis.self = globalThis;
-globalThis.window = windowStub;
-globalThis.document = documentStub;
-globalThis.localStorage = localStorageStub;
-globalThis.fetch = fetchStub;
-try { globalThis.navigator = {}; } catch (_) { /* Node's own navigator stands */ }
+function boot() {
+  const byId = new Map();
+  function el(tag, id) {
+    const e = new El(tag, id);
+    if (id) byId.set(id, e);
+    return e;
+  }
 
-new Function(appSrc)();
+  const mainEl = el("main");
+  const mastheadEl = el("header", "masthead");
+  const menuBtn = el("button", "menu");
+  const chatTitleEl = el("h2", "chat-title");
+  const hostNameEl = el("div", "host-name");
+  const liveEl = el("span", "live");
+  const modelPillEl = el("span", "model-pill");
+  const titlebarEl = el("div", "titlebar");
+  titlebarEl.append(chatTitleEl, hostNameEl);
+  mastheadEl.append(menuBtn, titlebarEl, liveEl, modelPillEl);
+  const transcriptEl = el("section", "transcript");
+  transcriptEl.clientHeight = 400; // the visible box: what a phone leaves for it
+  const announceEl = el("p", "announce");
+  const statusEl = el("p", "status");
+  const pushBtn = el("button", "push");
+  pushBtn.hidden = true;
+  const pendingEl = el("section", "pending");
+  pendingEl.hidden = true;
+  const composerEl = el("form", "composer");
+  const newMessagesEl = el("button", "new-messages");
+  newMessagesEl.hidden = true;
+  const composerFieldEl = el("div"); // .composer-field: the one box the field and the send share
+  composerFieldEl.classList.add("composer-field");
+  const inputEl = el("textarea", "input");
+  const sendBtn = el("button", "send");
+  composerFieldEl.append(inputEl, sendBtn);
+  const composerHintEl = el("p");
+  composerHintEl.classList.add("composer-hint");
+  composerEl.append(newMessagesEl, composerFieldEl, composerHintEl);
+
+  // The field's box, modelled the way a browser lays one out: one line box per
+  // visual line, the vertical padding INSIDE scrollHeight (a browser takes only
+  // the border off it), and the border on top of that in offsetHeight. A stub
+  // whose scrollHeight carries no padding cannot test the composer's one-line
+  // measure at all — it would hide the exact bug that measure exists to avoid,
+  // and the composer would report its wrapped shape from the first keystroke.
+  const fieldLines = () => String(inputEl.value || "").split("\n")
+    .reduce((n, line) => n + Math.max(1, Math.ceil(line.length / fieldChars)), 0);
+  Object.defineProperty(inputEl, "scrollHeight", {get: () => fieldLines() * fieldLine + fieldPad});
+  Object.defineProperty(inputEl, "clientHeight", {get: () => fieldLines() * fieldLine});
+  // The textarea's own border is zero — the box's edge is .composer-field's,
+  // and that is a different node — so offsetHeight is the line boxes and the
+  // padding, exactly as app.css declares it (border: 0 on the textarea).
+  Object.defineProperty(inputEl, "offsetHeight", {get: () => fieldLines() * fieldLine + fieldPad});
+  mainEl.append(mastheadEl, transcriptEl, announceEl, statusEl, pushBtn, pendingEl, composerEl);
+
+  const conversationsEl = el("div", "conversations");
+  const drawerEl = el("nav", "drawer");
+  const newChatBtn = el("button", "new-chat");
+  const drawerCloseBtn = el("button", "drawer-close");
+  const themeToggleBtn = el("button", "theme-toggle");
+  const themeNameEl = el("span", "theme-name");
+  drawerEl.append(newChatBtn, drawerCloseBtn, conversationsEl, themeToggleBtn);
+  drawerEl.append(themeNameEl);
+  el("div", "backdrop");
+
+  const documentStub = {
+    visibilityState: "visible",
+    hidden: false,
+    body: el("body"),
+    documentElement: el("html"),
+    getElementById: (id) => byId.get(id) || null,
+    querySelector: (sel) => (sel === "main" ? mainEl : null),
+    createElement: (tag) => el(tag, ""),
+    listeners: {},
+    addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); },
+  };
+
+  const localStorageStub = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => storeMap.set(k, String(v)),
+    removeItem: (k) => storeMap.delete(k),
+  };
+
+  const visualViewport = {
+    height: 640,
+    width: 360,
+    l: {},
+    addEventListener(name, fn) { (this.l[name] = this.l[name] || []).push(fn); },
+    fire(name) { for (const fn of this.l[name] || []) fn(); },
+  };
+  const windowStub = {
+    innerHeight: 640,
+    location: {search: ""},
+    matchMedia: () => ({matches: false, addEventListener() {}}),
+    visualViewport,
+    // Recorded, not swallowed: the draft scenario fires the page's own
+    // pagehide hook the way an unload would.
+    listeners: {},
+    addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); },
+    // The composer's one-line box: the field's own line height and the sheet's
+    // own padding and border, in the numbers app.css declares for it.
+    getComputedStyle: () => ({
+      lineHeight: "22px",
+      paddingTop: "8.8px",
+      paddingBottom: "8.8px",
+      borderTopWidth: "0px",
+      borderBottomWidth: "0px",
+    }),
+  };
+
+  globalThis.self = globalThis;
+  globalThis.window = windowStub;
+  globalThis.document = documentStub;
+  globalThis.localStorage = localStorageStub;
+  globalThis.fetch = fetchStub;
+  try { globalThis.navigator = {}; } catch (_) { /* Node's own navigator stands */ }
+
+  new Function(appSrc)();
+  return {
+    mainEl, mastheadEl, menuBtn, chatTitleEl, hostNameEl, liveEl, modelPillEl, titlebarEl,
+    transcriptEl, announceEl, statusEl, pushBtn, pendingEl, composerEl, newMessagesEl,
+    composerFieldEl, inputEl, sendBtn, composerHintEl, conversationsEl, drawerEl, newChatBtn,
+    drawerCloseBtn, themeToggleBtn, themeNameEl, backdropEl: byId.get("backdrop"),
+    documentStub, windowStub, visualViewport, localStorageStub,
+  };
+}
+
+// The first boot is the page every scenario drives, and the names below are
+// its elements; they stay its elements after the draft scenario boots a
+// second page over the same storage.
+const env = boot();
+const {
+  mainEl, mastheadEl, menuBtn, chatTitleEl, hostNameEl, liveEl, modelPillEl, titlebarEl,
+  transcriptEl, announceEl, statusEl, pushBtn, pendingEl, composerEl, newMessagesEl,
+  composerFieldEl, inputEl, sendBtn, composerHintEl, conversationsEl, drawerEl, newChatBtn,
+  drawerCloseBtn, themeToggleBtn, themeNameEl,
+  documentStub, windowStub, visualViewport,
+} = env;
+
+// An unload, fired by hand: whatever the page hung on window for, it gets.
+function fireWindow(name) {
+  for (const fn of windowStub.listeners[name] || []) fn({});
+}
 
 // ── scenario helpers ──────────────────────────────────────────────────────
 
@@ -2206,6 +2344,19 @@ function growDeepest(node) {
   fireResizers();
   out.growthKeepsBottom = atBottom() && transcriptEl.scrollHeight > grewTo - 1;
 
+  // 2b. The host node folds and unfolds the one branch beneath it, and says
+  //     which it is with aria-expanded — the tree shape is what you see.
+  const hostBtn = conversationsEl.children[0];
+  out.hostIsFirst = Boolean(hostBtn && hostBtn.classList.contains("host"));
+  // Each fold redraws the branch, so the live host button is read again
+  // before every tap, the way a finger always hits whatever is on screen.
+  conversationsEl.children[0].dispatch("click");
+  out.hostFolded = conversationsEl.children.length === 1 &&
+    conversationsEl.children[0].getAttribute("aria-expanded") === "false";
+  conversationsEl.children[0].dispatch("click");
+  out.hostExpanded = conversationsEl.children.length > 1 &&
+    conversationsEl.children[0].getAttribute("aria-expanded") === "true";
+
   // 3. A switch resets to the bottom even from a scrolled-up view, and the
   //    scrolled-up view showed the affordance on the way.
   transcriptEl.scrollTop = 0;
@@ -2218,6 +2369,10 @@ function growDeepest(node) {
   await settle();
   out.switchAtBottom = atBottom();
   out.pillHidesOnArrival = newMessagesEl.hidden === true;
+  // The 120-character path arrived whole: every character of it is in the
+  // transcript, so whatever clips it can only be a box that failed to wrap.
+  out.longPathLen120 = longPath.length === 120;
+  out.longPathWhole = transcriptEl.children.some((c) => c.textContent.includes(longPath));
 
   // 4. The first exchange of a brand-new chat: the send path puts the user's
   //    own line in view before a single byte of the model's answer has moved.
@@ -2225,14 +2380,34 @@ function growDeepest(node) {
   await settle();
   out.emptyChatAtBottom = atBottom();
   inputEl.value = "the very first message on this chat, ".repeat(60);
+  // Enter alone writes a newline; sending is the button or Cmd/Ctrl+Enter.
+  // The scenario proves both halves: a bare Enter posts nothing, and the
+  // chord does.
+  const posted = () => fetchLog.filter((l) => l.endsWith("/messages")).length;
+  const beforeEnter = posted();
   inputEl.dispatch("keydown", {key: "Enter", shiftKey: false, preventDefault() {}});
+  await settle();
+  out.enterAloneNeverSent = posted() === beforeEnter;
+  inputEl.dispatch("keydown", {key: "Enter", metaKey: true, shiftKey: false, preventDefault() {}});
   await settle();
   const pushedSoFar = lastStream ? lastStream.pushed : -1;
   const kids = transcriptEl.children;
   const userEl = kids[0];
   out.userEntryFirst = kids.length === 2 && userEl.classList.contains("user");
+  out.chordDidSend = posted() === beforeEnter + 1;
   out.noReplyStartedYet = pushedSoFar === 0;
   out.userVisibleOnSend = overlapInView(userEl) >= 40;
+  // The drawer's rows speak this turn: the streaming conversation's row is
+  // lifted to the top of the branch and says streaming while the reply is
+  // still arriving.
+  out.rowStreaming = conversationsEl.children[0].classList.contains("host") &&
+    conversationsEl.children[1].textContent.includes("streaming") &&
+    conversationsEl.children[1].children.some((c) => c.classList.contains("run"));
+  // The branch's own tally says how many of its chats are streaming, and it
+  // is the host row that carries it.
+  out.hostCountsStreamingChats = conversationsEl.children[0].textContent.includes("1 streaming") &&
+    conversationsEl.children[0].children.some((c) =>
+      c.classList.contains("node-meta") && c.classList.contains("run"));
   out.sendScrolledToBottom = transcriptEl.scrollTop === maxScroll();
   out.sendPositions = {
     scrollTop: transcriptEl.scrollTop,
@@ -2384,6 +2559,141 @@ function growDeepest(node) {
   // read — keeps the ask the stream announced rather than clearing it.
   out.askSurvivesTheTurnEnd = pendingEl.hidden === false &&
     pendingEl.textContent.includes("task_new");
+  // And the row of the conversation the ask holds says waiting on you once
+  // the turn itself is over: streaming is what was true while it streamed,
+  // waiting is what is true now, and the row keeps up with both.
+  out.rowWaitsOnAsk = conversationsEl.children.some(
+    (c) => c.textContent.includes("waiting on you"),
+  );
+
+  // 12b. What a finished turn leaves on the screen. A tool's outcome reaches
+  //      this page the way internal/server stores it — an assistant entry
+  //      whose content opens with the command's name, because no stored role
+  //      exists for anything else — and the design puts it in the log column.
+  //      Prose that merely opens with a word and a colon is prose still: the
+  //      tell is a server tool name, lower_case_with_underscores.
+  const lastRow = () => transcriptEl.children[transcriptEl.children.length - 1];
+  const turnWithStoredEntry = async (content) => {
+    inputEl.value = "whatever asks for " + content.slice(0, 8);
+    composerEl.dispatch("submit", {preventDefault() {}});
+    await settle();
+    lastStream.push(JSON.stringify({entry: {role: "assistant", content: content}}) + "\n");
+    lastStream.close();
+    await settle(16);
+    return lastRow();
+  };
+  const toolRow = await turnWithStoredEntry(
+    'task_new: Created ticket 7c4eacc0 "file the weekly report" (goal: prove the drawer)');
+  out.toolResultIsALogRow = toolRow.classList.contains("tool");
+  out.toolRowNamesTheCall = toolRow.children.some((c) =>
+    c.classList.contains("name") && c.textContent === "task_new");
+  const proseRow = await turnWithStoredEntry(
+    "Both paths: the first one holds, and that is that.");
+  out.proseKeepsItsBubble = proseRow.classList.contains("entry") &&
+    proseRow.classList.contains("assistant") &&
+    proseRow.children.some((c) => c.classList.contains("body") &&
+      c.textContent.includes("Both paths"));
+
+  // The turn's own state, said out loud. The transcript is deliberately not a
+  // live region — a streamed sentence would interrupt a screen reader every few
+  // words — so what the region gets is the state, once per change: the wait on
+  // a decision while an ask stands, then the turn arriving.
+  out.announcesTheWait = announceEl.textContent.includes("waiting on your decision");
+  newChatBtn.dispatch("click");
+  await settle();
+  inputEl.value = "a fresh chat, where nothing waits";
+  composerEl.dispatch("submit", {preventDefault() {}});
+  await settle();
+  const saidSending = announceEl.textContent;
+  out.announcesTheTurn = saidSending === "sending" || saidSending === "answering";
+  lastStream.push(JSON.stringify({delta: "the reply is on its way "}) + "\n");
+  await settle();
+  out.announcesTheAnswer = announceEl.textContent === "answering";
+  const saidOnce = announceEl.textContent;
+  lastStream.push(JSON.stringify({delta: "and keeps going"}) + "\n");
+  await settle();
+  out.announcesEachStateOnce = announceEl.textContent === saidOnce;
+  lastStream.push(JSON.stringify({
+    entry: {role: "assistant", content: "the reply, settled"},
+  }) + "\n");
+  lastStream.close();
+  await settle(16);
+
+  // 13. The composer's two shapes follow the text, not the viewport: empty
+  //     dims the button, one line keeps the single shape, and the moment the
+  //     text wraps the button drops to a row of its own (the class the sheet
+  //     paints, toggled by the field's own arithmetic).
+  inputEl.value = "";
+  inputEl.dispatch("input", {});
+  out.emptyDimsButton = composerEl.classList.contains("empty") &&
+    !composerEl.classList.contains("multi");
+  inputEl.value = "a single line, nothing more";
+  inputEl.dispatch("input", {});
+  out.singleLineShape = !composerEl.classList.contains("multi") &&
+    !composerEl.classList.contains("empty");
+  // The measure has to carry the field's padding: one line of text reports a
+  // line box *plus* that padding through scrollHeight, so a threshold of the
+  // bare line box calls the very first word wrapped and the single-line shape
+  // never appears on a real phone.
+  out.oneLineStillReportsItsPadding = inputEl.scrollHeight > 22 &&
+    !composerEl.classList.contains("multi");
+  inputEl.value = "two\nlines, and the button drops";
+  inputEl.dispatch("input", {});
+  out.wrappedShape = composerEl.classList.contains("multi") &&
+    !composerEl.classList.contains("empty");
+  // Wrapped by width alone, with no newline typed at all.
+  inputEl.value = "x".repeat(120);
+  inputEl.dispatch("input", {});
+  out.widthWrapDropsButton = composerEl.classList.contains("multi");
+  // And the growth stops at five lines: the field scrolls instead of taking
+  // the transcript's world with it.
+  inputEl.value = "y".repeat(40 * 12);
+  inputEl.dispatch("input", {});
+  out.heightCeilsAtFiveLines =
+    Math.abs(parseFloat(inputEl.style.height) - (5 * fieldLine + fieldPad)) < 0.01;
+
+  // 14. The dot does not lie, and the page comes back whole. A conversation
+  //     read that fails dims the live indicator while the beat keeps trying;
+  //     the beat that reaches the server again lights it, and the transcript
+  //     resumes from the store — entry for entry what the log holds, with the
+  //     line the log wrote while the page was blind and no second copy of
+  //     anything it had already shown. The dim is the criterion: a dot that
+  //     keeps pulsing through a dead wire is a page lying about itself.
+  const current = storeMap.get("orc.man.conversation");
+  failConversationRead = true;
+  await intervals[0]();
+  await settle(16);
+  out.liveDimsOnADroppedRead = liveEl.textContent === "paused" &&
+    liveEl.classList.contains("off");
+  // While the page could not read, the log kept writing: a line lands that
+  // this page never streamed, and only a whole re-read of the store can put
+  // it on screen.
+  convos.get(current).entries.push({role: "assistant", content: "written while the page was blind"});
+  failConversationRead = false;
+  await intervals[0]();
+  await settle(16);
+  out.liveReturnsWhenReadsRecover = liveEl.textContent === "live" &&
+    !liveEl.classList.contains("off");
+  out.transcriptResumesFromTheStore =
+    transcriptEl.children.length === convos.get(current).entries.length &&
+    transcriptEl.textContent.includes("written while the page was blind");
+
+  // 15. The half-written message outlives the page. Nothing writes the draft
+  //     shelf while a person types — switching and sending flush it — so the
+  //     unload is the one moment that can still save the sentence typed into
+  //     the conversation now open. A page without the pagehide hook loses it,
+  //     which is what the shelf assertions are for; the boot after them is
+  //     what a reload is: a new page, the same storage, the same conversation
+  //     resumed, the words back in the field.
+  const draftText = "half a sentence, left mid-thought";
+  inputEl.value = draftText;
+  inputEl.dispatch("input", {});
+  out.draftUnwrittenBeforeUnload = localStorage.getItem("orc.man.draft." + current) === null;
+  fireWindow("pagehide");
+  out.draftFlushedOnPageHide = localStorage.getItem("orc.man.draft." + current) === draftText;
+  const second = boot();
+  await settle(16);
+  out.draftSurvivesTheReload = second.inputEl.value === draftText;
 
   // A last word about what is on screen, for the failure report.
   out.transcriptTail = transcriptEl.children.slice(-3).map((c) => c.className + "|" +
@@ -2514,9 +2824,9 @@ func TestComposerAndTranscriptFitEveryPhoneViewport(t *testing.T) {
 		t.Errorf(`#masthead's height is %q, want the var, so the drawer's stop line and this arithmetic could disagree`, d)
 	}
 
-	titleRule := cssRule(t, css, ".chat-title")
-	titleH := cssPx(t, ".chat-title font-size", cssDecl(titleRule, "font-size")) // min-height: 1em of its own font
-
+	// The title lives inside the masthead — the design stacks the conversation
+	// name over the host name under one fixed 52px bar — so it adds nothing to
+	// the fixed rows: the bar's height is the whole of it.
 	statusRule := cssRule(t, css, ".status")
 	statusH := cssPx(t, ".status font-size", cssDecl(statusRule, "font-size"))
 	margin := strings.Fields(cssDecl(statusRule, "margin"))
@@ -2531,10 +2841,16 @@ func TestComposerAndTranscriptFitEveryPhoneViewport(t *testing.T) {
 	for _, part := range strings.Split(padBottom, "+") {
 		composerH += cssPx(t, "#composer padding-bottom", strings.TrimSpace(part))
 	}
-	// The composer's content row is the textarea's intrinsic box: rows × the
-	// inherited line height, plus its own padding and border, never less than
+	// The composer's content is the textarea's intrinsic box plus the hint row
+	// under it, separated by the form's own gap: rows × the field's own line
+	// box (font-size × line-height — the field sets them itself because app.js
+	// grows the height by exactly this arithmetic, one line at rest, five at
+	// most), plus the field's padding and the one box's edge, never less than
 	// its min-height. (The send button and the hidden jump-to-latest pill add
-	// no height: the pill is absolute and the button stretches to this row.)
+	// no height at one line: the pill is absolute and the button is the field
+	// box's own end cap, stretched to its height inside the same edge; only
+	// the wrapped state, which no viewport in this arithmetic is shown in,
+	// drops it to a row of its own.)
 	rowsTag := html[strings.Index(html, `<textarea`):strings.Index(html, `</textarea>`)]
 	rows := strings.Fields(strings.TrimSuffix(rowsTag, ">"))
 	var rowCount float64
@@ -2555,13 +2871,38 @@ func TestComposerAndTranscriptFitEveryPhoneViewport(t *testing.T) {
 	if len(taPad) < 2 {
 		t.Fatalf(`textarea padding is %q, want the vertical measure readable from it`, cssDecl(textareaRule, "padding"))
 	}
-	contentH := rowCount*1.5*16 + 2*cssPx(t, "textarea padding", taPad[0]) + 2 // 1px border
+	// The edge belongs to the one box the field and the send share, so it is
+	// read from there — and the field itself must declare none, or the design's
+	// single control is two boxes with a seam between them.
+	fieldRule := cssRule(t, css, ".composer-field")
+	fieldBorder := strings.Fields(cssDecl(fieldRule, "border"))
+	if len(fieldBorder) == 0 {
+		t.Fatalf(`.composer-field's border is %q, want the box's edge readable from it`, cssDecl(fieldRule, "border"))
+	}
+	borderPx := cssPx(t, ".composer-field border", fieldBorder[0])
+	if d := cssDecl(textareaRule, "border"); d != "0" {
+		t.Errorf(`textarea's border is %q, want 0: one shape has one edge, and it is .composer-field's`, d)
+	}
+	taFont := cssPx(t, "textarea font-size", cssDecl(textareaRule, "font-size"))
+	taLine, err := strconv.ParseFloat(cssDecl(textareaRule, "line-height"), 64)
+	if err != nil {
+		t.Fatalf(`textarea line-height is %q, want a plain number the composer's height maths can use`,
+			cssDecl(textareaRule, "line-height"))
+	}
+	contentH := rowCount*taFont*taLine + 2*cssPx(t, "textarea padding", taPad[0]) + 2*borderPx
 	if minH := cssDecl(textareaRule, "min-height"); minH != "" {
 		if floor := cssPx(t, "textarea min-height", minH); contentH < floor {
 			contentH = floor
 		}
 	}
-	composerH += contentH
+	gap := cssPx(t, "#composer gap", strings.TrimSuffix(cssDecl(composerRule, "gap"), "))"))
+	hintRule := cssRule(t, css, ".composer-hint")
+	hintFont := cssPx(t, ".composer-hint font-size", cssDecl(hintRule, "font-size"))
+	hintLine, err := strconv.ParseFloat(cssDecl(hintRule, "line-height"), 64)
+	if err != nil {
+		t.Fatalf(`.composer-hint line-height is %q, want a plain number`, cssDecl(hintRule, "line-height"))
+	}
+	composerH += gap + contentH + hintFont*hintLine
 
 	// The conversation the geometry is proven against: a hundred entries of
 	// ordinary height — everything the box could ever be asked to hold that
@@ -2569,7 +2910,7 @@ func TestComposerAndTranscriptFitEveryPhoneViewport(t *testing.T) {
 	const conversationH = 6000.0
 
 	for _, viewportH := range []float64{640, 844, 915, 1024} { // 360, 390, 412, 768 wide
-		fixed := mastheadH + titleH + statusH + composerH
+		fixed := mastheadH + statusH + composerH
 		transcriptH := viewportH - fixed
 		if transcriptH <= 0 {
 			t.Errorf("viewport %v: nothing is left for the transcript after the fixed rows (%v), so no layout could pin the composer", viewportH, fixed)
@@ -2724,7 +3065,15 @@ func cssPx(t *testing.T, what, value string) float64 {
 //     textarea shrinks the transcript without sliding the newest message off;
 //   - an approval ask streamed mid-turn (the gate's pending_ask line) shows
 //     the panel and its buttons while the reply is still streaming, with no
-//     reload and no tap, and the turn's closing meta re-read keeps it.
+//     reload and no tap, and the turn's closing meta re-read keeps it;
+//   - a conversation read that fails dims the live dot while the beat keeps
+//     trying, the beat that lands lights it again, and the transcript resumes
+//     from the store — the lines written while the page was blind included,
+//     no line twice;
+//   - the half-written message survives the reload: the unload flushes the
+//     draft, and a second boot over the same storage — the same server too,
+//     since the page's stand-ins are a function now — finds the words back
+//     in the field.
 //
 // Node is a development check and not a dependency, exactly as in
 // sw_push_test.go and push_smoke_test.go: without it this skips.
@@ -2761,9 +3110,11 @@ func TestViewportScrollBehaviourUnderNode(t *testing.T) {
 	}
 	for _, step := range []string{
 		"openAtBottom", "growthKeepsBottom",
-		"pillShowsWhenScrolledUp", "switchAtBottom", "pillHidesOnArrival",
-		"emptyChatAtBottom", "userEntryFirst", "noReplyStartedYet",
-		"userVisibleOnSend", "sendScrolledToBottom",
+		"pillShowsWhenScrolledUp", "hostIsFirst", "hostFolded", "hostExpanded",
+		"switchAtBottom", "longPathLen120", "longPathWhole", "pillHidesOnArrival",
+		"emptyChatAtBottom", "enterAloneNeverSent", "chordDidSend",
+		"userEntryFirst", "noReplyStartedYet",
+		"userVisibleOnSend", "rowStreaming", "sendScrolledToBottom",
 		"followsFirstDelta", "followsLaterDelta",
 		"replyIsLast", "replyAtBottom", "replyVisible",
 		"staysUpDuringStream", "pillStillShown", "staysUpAtStreamEnd",
@@ -2773,8 +3124,16 @@ func TestViewportScrollBehaviourUnderNode(t *testing.T) {
 		"keyboardResizesContentHonoured", "keyboardFallbackEngaged",
 		"composerBottomAboveKeyboard", "pinningReleasedWithKeyboard",
 		"growthShrinksTranscript", "newestStillInViewAfterGrowth",
-		"noAskBeforeTheTurn", "askShownMidStream", "askButtonsMidStream",
+		"emptyDimsButton", "singleLineShape", "oneLineStillReportsItsPadding",
+		"wrappedShape", "widthWrapDropsButton", "heightCeilsAtFiveLines",
+		"hostCountsStreamingChats",
+		"toolResultIsALogRow", "toolRowNamesTheCall", "proseKeepsItsBubble",
+		"announcesTheWait", "announcesTheTurn", "announcesTheAnswer", "announcesEachStateOnce",
+		"noAskBeforeTheTurn", "askShownMidStream", "rowWaitsOnAsk", "askButtonsMidStream",
 		"askStillShownDuringTurn", "askSurvivesTheTurnEnd",
+		"liveDimsOnADroppedRead", "liveReturnsWhenReadsRecover",
+		"transcriptResumesFromTheStore",
+		"draftUnwrittenBeforeUnload", "draftFlushedOnPageHide", "draftSurvivesTheReload",
 		"done",
 	} {
 		if got[step] != true {
@@ -2822,3 +3181,88 @@ func TestClientShowsAndDecidesPendingAsks(t *testing.T) {
 		}
 	}
 }
+
+// Two themes, and the claim the sheet makes about them: the theme blocks hold
+// colour and nothing else, so switching paints the page and never re-lays it
+// out. That claim is worth testing exactly where it can break — a measure that
+// wanders into a theme block makes the toggle move things, and a colour the
+// second theme never redefines leaves a piece of ember sitting in the middle of
+// monokai. The renderer's own code colours are checked by the bridge test,
+// which moves Vditor's stylesheet link and reads back where it landed.
+func TestTheTwoThemesCarryColourAndNothingElse(t *testing.T) {
+	css := readSiteFile(t, "web/app.css")
+	base, alt := cssRule(t, css, ":root"), cssRule(t, css, `:root[data-theme="monokai"]`)
+
+	decls := func(block string) map[string]string {
+		out := map[string]string{}
+		for _, one := range themeDeclaration.FindAllString(block, -1) {
+			name, value, _ := strings.Cut(strings.TrimSuffix(one, ";"), ":")
+			out[strings.TrimSpace(name)] = strings.TrimSpace(value)
+		}
+		return out
+	}
+	root, monokai := decls(base), decls(alt)
+	if len(monokai) < 12 {
+		t.Fatalf("the monokai block redefines %d custom properties; the design's palette is far larger, "+
+			"so the block is not the theme it looks like", len(monokai))
+	}
+
+	for name, value := range monokai {
+		if _, shared := root[name]; !shared {
+			t.Errorf("monokai defines %s, which ember never declares: whatever reads it has no value "+
+				"until the theme is switched to, and the switch is the only place it would be noticed", name)
+		}
+		if themeColour.FindString(value) == "" {
+			t.Errorf("monokai's %s is %q: a theme block holding a measure, a font or a duration is a "+
+				"theme switch that moves things", name, value)
+		}
+	}
+
+	// The surfaces a person actually looks at. A token both themes share at the
+	// same value is not a theme difference — it is ember showing through.
+	face := []string{"--bg", "--panel", "--panel-2", "--line", "--text", "--muted", "--accent", "--run", "--off", "--code-bg", "--code-text"}
+	for _, name := range face {
+		ember, inRoot := root[name]
+		monk, inMonokai := monokai[name]
+		if !inRoot {
+			t.Errorf("%s is declared by no theme at all", name)
+			continue
+		}
+		if !inMonokai {
+			t.Errorf("monokai leaves %s alone, so that surface keeps ember's colour", name)
+			continue
+		}
+		if ember == monk {
+			t.Errorf("%s is %s under both themes: the switch leaves that surface untouched", name, ember)
+		}
+	}
+
+	html := readSiteFile(t, "web/index.html")
+	if !strings.Contains(html, `<html lang="en" data-theme="ember">`) {
+		t.Error(`index.html does not open on the default theme: with no theme set the page has no palette ` +
+			`until the script says otherwise`)
+	}
+	app := readSiteFile(t, "web/app.js")
+	switcher := jsFunctionBody(t, app, "applyTheme")
+	if !strings.Contains(switcher, `setAttribute("data-theme", theme)`) {
+		t.Error("applyTheme does not switch the attribute the sheet reads")
+	}
+	for _, forbidden := range []string{".style.", "classList"} {
+		if strings.Contains(switcher, forbidden) {
+			t.Errorf("applyTheme touches %s: a theme switch that restyles nodes by hand is a second, "+
+				"unthemeable copy of the sheet", forbidden)
+		}
+	}
+	if !strings.Contains(app, `localStorage.setItem(themeStorageKey, applyTheme(`) ||
+		!strings.Contains(app, "applyTheme(localStorage.getItem(themeStorageKey))") {
+		t.Error("the theme is not both remembered at the switch and read back at boot: the choice is lost " +
+			"on reload, which is the same as the page having one theme")
+	}
+}
+
+// themeDeclaration matches one custom property inside a rule block; themeColour
+// matches the only kind of value a theme block is allowed to hold.
+var (
+	themeDeclaration = regexp.MustCompile(`--[a-z0-9-]+:[^;]+;`)
+	themeColour      = regexp.MustCompile(`^(#[0-9a-fA-F]{3,8}|rgba?\(|hsla?\(|currentcolor|transparent$)`)
+)

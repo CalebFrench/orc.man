@@ -1054,11 +1054,15 @@ Open questions:
     devenv shell run        # or go run . — listens on 127.0.0.1:8090 by default
 
 and open **http://localhost:8090/**. The app — `web/index.html`, `web/app.css`, `web/app.js` (a
-plain ES module), `web/login.html`, `web/manifest.webmanifest`, `web/sw.js`, `web/icon.svg` — is
-embedded into the
+plain ES module), `web/md.js` (the markdown bridge), `web/login.html`, `web/manifest.webmanifest`,
+`web/sw.js`, `web/icon.svg` — is embedded into the
 binary with `go:embed` and served by `internal/server`: vanilla HTML, CSS and JavaScript, no
 framework, no build step, no npm, no CDN, and no files or network the binary needs beside itself
-(a test runs the shipped binary from a directory holding nothing at all to keep that true). `GET /`
+(a test runs the shipped binary from a directory holding nothing at all to keep that true). The
+one dependency is vendored rather than fetched: `web/vendor/vditor/dist/` holds Vditor at the
+version `mockups/vendor/fetch.sh` pins — the markdown, mermaid, KaTeX and highlight.js runtime
+transcript text renders through — a copy of one released tarball's `dist/` subsetted to what the
+page loads, and a test holds the copy against the pin. `GET /`
 returns the app, `GET /manifest.webmanifest` returns the manifest as `application/manifest+json`
 — a type Go's mime table does not know, so the static handler names it by hand — and `GET /sw.js`
 the service worker at the site root, the location whose default scope is the whole site.
@@ -1071,8 +1075,9 @@ transcript is `GET /v1/conversations` and switches between conversations (each s
 whole transcript, and an open — a switch's read or *New chat*'s creation — that lands after a later
 one lands on nothing, so the screen is always the conversation asked for last; a new chat that lost
 that race is created and listed all the same). Opening a conversation that cannot be read says so in
-the transcript even when the list refresh that follows it fails too. Enter sends (Shift+Enter is a
-newline, empty sends nothing); the typed turn appears at once, a plain "answering…" line holds
+the transcript even when the list refresh that follows it fails too. the button or ⌘/Ctrl+Enter sends
+(plain Enter writes the newline every other text field writes, empty sends nothing and dims the
+button, and the field grows to five lines before it scrolls); the typed turn appears at once, a plain "answering…" line holds
 until the first token, and the reply then arrives as it is produced: the post asks
 `{"content": …, "stream": true}` and the page appends the assistant's text as each
 `{"delta": …}` line of the ndjson body lands, the terminal `entry`/`offer` line replacing the
@@ -1177,10 +1182,11 @@ the zip the Go distribution carries — with `ZONEINFO` pointing at it, because 
 `/usr/share/zoneinfo` of its own and a reminder for `Europe/Berlin` resolves through
 `time.LoadLocation` — `/etc/orc.man/config.yaml` and an empty `/data`. Nothing else: no shell, no
 package manager, no toolchain. Measured on linux/amd64 with the Go version `go.mod` pins: the
-stripped static binary is 9,072,800 bytes — a test rebuilds it with the Dockerfile's own build
-line and holds this sentence near the result — and the builder's CA bundle, the 408,467-byte
-zoneinfo zip and the shipped config add around 0.6 MiB between them; the final stage is about 9.1 MiB uncompressed
-and nearer 3.9 MiB once gzipped — a zip inside a layer does not compress again. docker is not installed
+stripped static binary is 18,215,072 bytes — a test rebuilds it with the Dockerfile's own build
+line and holds this sentence near the result; the vendored Vditor accounts for roughly 9.1 MiB of
+it, uncompressed, most of that mermaid and KaTeX — and the builder's CA bundle, the 408,467-byte
+zoneinfo zip and the shipped config add around 0.6 MiB between them; the final stage is about 18 MiB uncompressed
+and nearer 6.2 MiB once gzipped — a zip inside a layer does not compress again. docker is not installed
 where the gate runs, so those are measured files rather than a `docker image ls` line: the first
 number is the files plus their tar headers, the second an idea of what a registry reports for a
 layer. Replace both with the docker line the first time you have one.
