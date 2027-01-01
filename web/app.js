@@ -1135,6 +1135,10 @@ async function openConversation(idHint) {
       state.pending = (doc.meta && doc.meta.pending_actions) || [];
       state.grants = (doc.meta && doc.meta.grants) || [];
       state.status = statusNote(doc.meta && doc.meta.last_prompt_tokens);
+      // Resumed is opened: the questions this row was counting are now on the
+      // screen, including when the resume is the direct link a notification tap
+      // left behind — the tap that is the commonest way here.
+      clearQuestionBell(state.id);
       return;
     } catch (err) {
       if (err.status !== 404) throw err;
@@ -1209,6 +1213,8 @@ async function selectConversation(id) {
     state.failure = "";
     state.status = statusNote(doc.meta && doc.meta.last_prompt_tokens);
     localStorage.setItem(storageKey, id);
+    // The row is on screen now, which is the moment its bell stops being news.
+    clearQuestionBell(id);
     render();
     scrollToLatest(); // opening a conversation puts you at the bottom, where it left off
     closeDrawer(); // opening a row from the drawer closes it: the transcript is the screen now
@@ -1510,6 +1516,42 @@ if ("serviceWorker" in navigator) {
     if (typeof id !== "string" || id === "") return;
     selectConversation(id).then(openDrawer);
   });
+}
+
+// clearQuestionBell tells the worker a conversation is on a screen now, so the
+// row it holds for that conversation has nothing left to say: the questions it
+// was counting are the ones now in front of the person.
+//
+// The message is the whole exchange — no request to the server, so the row goes
+// as fast as the transcript is drawn, and no dependence on any notification
+// having been delivered: a row that stands closes, a row that never arrived
+// closes nothing, and both are the same call. It answers nothing either: the
+// questions stay outstanding until the person answers them, and the next
+// question to arrive in a conversation they are already looking at rings, because
+// its row is no longer standing.
+//
+// Events are not part of this. A fired reminder's row carries the timer's own
+// tag, and nothing here names it — opening a conversation is not a reason a bell
+// that rang stops being visible.
+//
+// The registration is awaited rather than assumed: on a cold boot the worker may
+// not control this page yet at the moment the stored conversation opens, and a
+// message to a worker that is not there would be the silence this is meant to
+// end. A context that refuses workers (plain http on a LAN address) has no bell
+// of this kind, and `ready` simply never resolves there.
+function clearQuestionBell(id) {
+  if (typeof id !== "string" || id === "") return;
+  if (!("serviceWorker" in navigator)) return;
+  navigator.serviceWorker.ready
+    .then((registration) => {
+      if (registration.active) registration.active.postMessage({openedConversation: id});
+    })
+    .catch((err) => {
+      // A row left standing is a row the next retraction takes down, and a
+      // message that could not be sent is no reason for the transcript to say
+      // anything about it.
+      console.warn("the question bell could not be cleared: " + err);
+    });
 }
 
 // ── Web Push ─────────────────────────────────────────────────────────────

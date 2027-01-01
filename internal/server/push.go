@@ -1,5 +1,5 @@
-// The push surface: three endpoints and the moment an offer becomes a
-// notification.
+// The push surface: three endpoints and the moment a conversation's questions
+// become a notification.
 //
 // GET  /v1/push/public_key  — the VAPID public key, the browser's
 //                             applicationServerKey.
@@ -23,18 +23,22 @@
 // and 2 KiB or 400, and a host or 400 — the same shape of thinking that
 // keeps webhook_url off file: and localhost ports.
 //
-// Offers reach these handlers from exactly two places, and both only after
-// the offer is a committed entry in the log: handleSourceEvent (a source's
-// choice event) and appendTurn (the model's ask_user, however the turn
-// arrived). Both call notifyOffer, which hands the identity of the offer to
-// the internal/push channel and returns — this request is over when the log
-// write is, not when the push services have answered.
+// Questions reach the notifier from every place that changes how many of them
+// a conversation has outstanding, and always from after the write that changed
+// it: handleSourceEvent (a source's choice offer), appendTurn (the model's
+// ask_user, whether the turn was waited for, streamed or event-triggered),
+// runTicketCommand (the gate recording a new ask), handleAnswer, the two
+// decision routes, both expiry routes, and handleDelete. They all call notifyQuestions, which names the conversation,
+// hands it to the internal/push channel and returns — this request is over when
+// the log write is, not when the push services have answered.
 //
-// Asks reach it from exactly one place, and it is the moment an ask begins:
-// runTicketCommand, after the gate records a NEW action, calls notifyAsk on
-// the same hand-off terms. One recorded ask is one bell; rejections, reuses
-// of a waiting ask, declines, expiries and decisions call nothing, because a
-// bell is for the asking and not for the rest of an ask's life.
+// Naming the conversation and not the question is the whole of the design: the
+// notification says how many questions wait in that conversation, and that
+// number is read back from the store on the way out. So a path that changes
+// the count and says nothing leaves a row saying last time (the next one
+// restates it), a path that says something when the count did not change costs
+// a payload identical to the one before it, and two tabs deciding the same ask
+// send the same message twice rather than two different ones.
 
 package server
 
@@ -45,7 +49,6 @@ import (
 	"strings"
 
 	"orc.man/internal/push"
-	"orc.man/internal/store"
 )
 
 // maxPushSubscribeBytes bounds a subscription body. The endpoint alone may
@@ -213,25 +216,19 @@ func endpointProblem(endpoint string) string {
 	return ""
 }
 
-// notifyOffer hands a committed offer to the push notifier, if this server
-// has one. Both offer-commit points call it and neither waits: the
-// notification is a courtesy to a phone three seconds from now, the log
-// write is the thing that happened.
-func (s *Server) notifyOffer(conversationID, offerID string) {
+// notifyQuestions hands the conversation whose outstanding questions may have
+// changed to the push notifier, if this server has one. Every path that moves
+// that count calls it and none of them waits: the notification is a courtesy
+// to a phone three seconds from now, the log write is the thing that happened.
+//
+// What a caller does not say matters as much as what it does. There is no
+// "new question" and no "question closed" to choose between, and no count to
+// pass: internal/push reads the conversation and decides what the row says,
+// so a caller cannot be wrong about it. A server assembled without a push
+// notifier (every approval test that does not ask for one) rings nothing.
+func (s *Server) notifyQuestions(conversationID string) {
 	if s.Push == nil {
 		return
 	}
-	s.Push.NotifyOffer(conversationID, offerID)
-}
-
-// notifyAsk hands one newly recorded ask to the push notifier, if this
-// server has one — the phone's bell for a decision that just started
-// waiting, naming the conversation and the tool. Like notifyOffer it is a
-// handoff and never a wait, and a server assembled without a push notifier
-// (every approval test that does not ask for one) rings nothing at all.
-func (s *Server) notifyAsk(conversationID string, action store.PendingAction) {
-	if s.Push == nil {
-		return
-	}
-	s.Push.NotifyAsk(conversationID, action.ID, action.Tool)
+	s.Push.NotifyQuestions(conversationID)
 }

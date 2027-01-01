@@ -813,6 +813,32 @@ func TestOfferBranchKeepsTheInnerHTMLBan(t *testing.T) {
 	}
 }
 
+// jsKeyStandalone reports whether key appears in src on its own — not as the
+// front half of a longer name. It has to be that exact, because the bug it is here
+// for is a rename on one side of the page/worker line: a plain substring test reads
+// "openedConversationTab" as containing "openedConversation", and so passes a worker
+// answering a message no page sends. The Node shelf tests catch the same rename by
+// behaviour; this gets to name it as the mismatch it is.
+func jsKeyStandalone(src, key string) bool {
+	ident := func(c byte) bool {
+		return c == '_' || c == '$' ||
+			(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+	}
+	for rest := src; ; {
+		at := strings.Index(rest, key)
+		if at < 0 {
+			return false
+		}
+		freeBefore := at == 0 || !ident(rest[at-1])
+		next := at + len(key)
+		freeAfter := next >= len(rest) || !ident(rest[next])
+		if freeBefore && freeAfter {
+			return true
+		}
+		rest = rest[at+1:]
+	}
+}
+
 // jsBranch returns the block that opens with the first occurrence of the needle, and
 // fails the test by name when the branch is gone: an assertion about a branch that does
 // not exist is worth a louder answer than a substring search returning -1 and a scanner
@@ -1733,8 +1759,8 @@ func TestTheWorkerOpensTheConversationANotificationNamed(t *testing.T) {
 	// the push payload's conversationID (internal/push's own field, what the
 	// push listener above puts on the notification) and the page's own id. A
 	// second notificationclick listener would be two windows for one tap, so
-	// there is one, and TestServiceWorkerShowsTheOfferAndOpensIt runs it under
-	// Node against the payload the Go side marshals.
+	// there is one, and TestServiceWorkerClicksStillOpenTheConversation runs it
+	// under Node against the payload the Go side marshals.
 	if n := strings.Count(sw, `addEventListener("notificationclick"`); n != 1 {
 		t.Errorf("sw.js registers notificationclick %d times, want once: two listeners answer one tap twice", n)
 	}
@@ -1758,6 +1784,84 @@ func TestTheWorkerOpensTheConversationANotificationNamed(t *testing.T) {
 	// The id is one the worker can only have received from the page, and the
 	// registration is the boot's own: the same pair both halves depend on.
 	wantIn(t, "app.js", app, "workerRegistration = registration;")
+}
+
+// TestOpeningAConversationClearsItsQuestionBell pins the other message between
+// the two halves — the one that goes the opposite way, page to worker, saying
+// "this conversation is on a screen now, so take its row down".
+//
+// Three things are pinned, and the first is the reason this test sits beside the
+// worker's own rather than in either file's: the key the page posts and the key
+// the worker reads are read here out of the shipped sources, so a rename on one
+// side is a failure here rather than a bell that outlives the conversation it
+// stood for. Second, the clear is local — no api(), no fetch — because a row is
+// the browser's to take down: it goes quiet with the transcript, on a phone whose
+// request has not come back, with no push service anywhere in it and no
+// dependence on a notification having been delivered. Third, both ways a
+// conversation arrives on screen clear their own bell: the resumed open a
+// notification's /?c=<id> link takes, and the row selection the drawer and the
+// page's own notice go through.
+func TestOpeningAConversationClearsItsQuestionBell(t *testing.T) {
+	app := readSiteFile(t, "web/app.js")
+	sw := readSiteFile(t, "web/sw.js")
+
+	clear := jsFunctionBody(t, app, "clearQuestionBell")
+	wantIn(t, "clearQuestionBell", clear,
+		"navigator.serviceWorker.ready",
+		`if (typeof id !== "string" || id === "") return;`,
+		`if (!("serviceWorker" in navigator)) return;`,
+	)
+	if code := stripJSComments(clear); strings.Contains(code, "api(") || strings.Contains(code, "fetch(") {
+		t.Error("clearQuestionBell reaches the server: opening a conversation clears its bell in the browser, " +
+			"so no part of it waits on a round trip or on a push service that may be asleep")
+	}
+
+	// The key, read out of the page rather than restated here.
+	posted := strings.Index(clear, "postMessage({")
+	if posted < 0 {
+		t.Fatal("clearQuestionBell sends no message to the worker: the row would stand until a retraction " +
+			"or a swipe, and neither is a conversation being opened")
+	}
+	key := clear[posted+len("postMessage("):]
+	if colon := strings.Index(key, ":"); colon > 0 {
+		key = strings.TrimPrefix(key[:colon], "{")
+	} else {
+		t.Fatalf("clearQuestionBell's postMessage does not name its key: %q", key)
+	}
+
+	at := strings.Index(sw, `addEventListener("message"`)
+	if at < 0 {
+		t.Fatal("sw.js listens for no message: nothing the page says about an opened conversation arrives")
+	}
+	handler, ok := jsBlock(sw, at)
+	if !ok {
+		t.Fatal("the worker's message handler is not a balanced block")
+	}
+	if !jsKeyStandalone(handler, key) {
+		t.Errorf("the page posts %q and the worker's message handler never reads it: the clear goes nowhere", key)
+	}
+	// What it closes is the conversation's question row, and only that: a fired
+	// reminder keeps its own tag, and clearing the shelf because a conversation
+	// was opened would be opening a conversation costing a person their bells.
+	wantIn(t, "the worker's message handler", handler,
+		"closeTag(questionTag(",
+	)
+	if strings.Contains(stripJSComments(handler), "getNotifications()") ||
+		strings.Contains(stripJSComments(handler), "getNotifications({})") {
+		t.Error("the opened-conversation clear reads the whole shelf: it names one conversation's tag, " +
+			"which is what leaves the events standing")
+	}
+	if n := strings.Count(sw, `addEventListener("message"`); n != 1 {
+		t.Errorf("sw.js registers message %d times, want once", n)
+	}
+
+	for _, fn := range []string{"openConversation", "selectConversation"} {
+		body := stripJSComments(jsFunctionBody(t, app, fn))
+		if n := strings.Count(body, "clearQuestionBell("); n != 1 {
+			t.Errorf("%s clears the bell %d times, want once: the conversation it puts on screen is the "+
+				"conversation whose row has nothing left to say", fn, n)
+		}
+	}
 }
 
 // scrollHarness is the Node stand-in for the browser: it loads the shipped
