@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -2056,9 +2057,30 @@ pendingEl.hidden = true;
 const composerEl = el("form", "composer");
 const newMessagesEl = el("button", "new-messages");
 newMessagesEl.hidden = true;
+const composerFieldEl = el("div"); // .composer-field: the one box the field and the send share
+composerFieldEl.classList.add("composer-field");
 const inputEl = el("textarea", "input");
 const sendBtn = el("button", "send");
-composerEl.append(newMessagesEl, inputEl, sendBtn);
+composerFieldEl.append(inputEl, sendBtn);
+const composerHintEl = el("p");
+composerHintEl.classList.add("composer-hint");
+composerEl.append(newMessagesEl, composerFieldEl, composerHintEl);
+
+// The field's box, modelled the way a browser lays one out: one line box per
+// visual line, the vertical padding INSIDE scrollHeight (a browser takes only
+// the border off it), and the border on top of that in offsetHeight. A stub
+// whose scrollHeight carries no padding cannot test the composer's one-line
+// measure at all — it would hide the exact bug that measure exists to avoid,
+// and the composer would report its wrapped shape from the first keystroke.
+const fieldLine = 22, fieldPad = 17.6, fieldChars = 40;
+const fieldLines = () => String(inputEl.value || "").split("\n")
+  .reduce((n, line) => n + Math.max(1, Math.ceil(line.length / fieldChars)), 0);
+Object.defineProperty(inputEl, "scrollHeight", {get: () => fieldLines() * fieldLine + fieldPad});
+Object.defineProperty(inputEl, "clientHeight", {get: () => fieldLines() * fieldLine});
+// The textarea's own border is zero — the box's edge is .composer-field's,
+// and that is a different node — so offsetHeight is the line boxes and the
+// padding, exactly as app.css declares it (border: 0 on the textarea).
+Object.defineProperty(inputEl, "offsetHeight", {get: () => fieldLines() * fieldLine + fieldPad});
 mainEl.append(mastheadEl, transcriptEl, announceEl, statusEl, pushBtn, pendingEl, composerEl);
 
 const conversationsEl = el("div", "conversations");
@@ -2106,7 +2128,15 @@ const windowStub = {
   matchMedia: () => ({matches: false, addEventListener() {}}),
   visualViewport,
   addEventListener() {},
-  getComputedStyle: () => ({lineHeight: "22px"}), // the composer's one-line box
+  // The composer's one-line box: the field's own line height and the sheet's
+  // own padding and border, in the numbers app.css declares for it.
+  getComputedStyle: () => ({
+    lineHeight: "22px",
+    paddingTop: "8.8px",
+    paddingBottom: "8.8px",
+    borderTopWidth: "0px",
+    borderBottomWidth: "0px",
+  }),
 };
 
 // The beat's interval is captured, never left to run: the scenario calls it
@@ -2332,6 +2362,11 @@ function growDeepest(node) {
   out.rowStreaming = conversationsEl.children[0].classList.contains("host") &&
     conversationsEl.children[1].textContent.includes("streaming") &&
     conversationsEl.children[1].children.some((c) => c.classList.contains("run"));
+  // The branch's own tally says how many of its chats are streaming, and it
+  // is the host row that carries it.
+  out.hostCountsStreamingChats = conversationsEl.children[0].textContent.includes("1 streaming") &&
+    conversationsEl.children[0].children.some((c) =>
+      c.classList.contains("node-meta") && c.classList.contains("run"));
   out.sendScrolledToBottom = transcriptEl.scrollTop === maxScroll();
   out.sendPositions = {
     scrollTop: transcriptEl.scrollTop,
@@ -2490,6 +2525,59 @@ function growDeepest(node) {
     (c) => c.textContent.includes("waiting on you"),
   );
 
+  // 12b. What a finished turn leaves on the screen. A tool's outcome reaches
+  //      this page the way internal/server stores it — an assistant entry
+  //      whose content opens with the command's name, because no stored role
+  //      exists for anything else — and the design puts it in the log column.
+  //      Prose that merely opens with a word and a colon is prose still: the
+  //      tell is a server tool name, lower_case_with_underscores.
+  const lastRow = () => transcriptEl.children[transcriptEl.children.length - 1];
+  const turnWithStoredEntry = async (content) => {
+    inputEl.value = "whatever asks for " + content.slice(0, 8);
+    composerEl.dispatch("submit", {preventDefault() {}});
+    await settle();
+    lastStream.push(JSON.stringify({entry: {role: "assistant", content: content}}) + "\n");
+    lastStream.close();
+    await settle(16);
+    return lastRow();
+  };
+  const toolRow = await turnWithStoredEntry(
+    'task_new: Created ticket 7c4eacc0 "file the weekly report" (goal: prove the drawer)');
+  out.toolResultIsALogRow = toolRow.classList.contains("tool");
+  out.toolRowNamesTheCall = toolRow.children.some((c) =>
+    c.classList.contains("name") && c.textContent === "task_new");
+  const proseRow = await turnWithStoredEntry(
+    "Both paths: the first one holds, and that is that.");
+  out.proseKeepsItsBubble = proseRow.classList.contains("entry") &&
+    proseRow.classList.contains("assistant") &&
+    proseRow.children.some((c) => c.classList.contains("body") &&
+      c.textContent.includes("Both paths"));
+
+  // The turn's own state, said out loud. The transcript is deliberately not a
+  // live region — a streamed sentence would interrupt a screen reader every few
+  // words — so what the region gets is the state, once per change: the wait on
+  // a decision while an ask stands, then the turn arriving.
+  out.announcesTheWait = announceEl.textContent.includes("waiting on your decision");
+  newChatBtn.dispatch("click");
+  await settle();
+  inputEl.value = "a fresh chat, where nothing waits";
+  composerEl.dispatch("submit", {preventDefault() {}});
+  await settle();
+  const saidSending = announceEl.textContent;
+  out.announcesTheTurn = saidSending === "sending" || saidSending === "answering";
+  lastStream.push(JSON.stringify({delta: "the reply is on its way "}) + "\n");
+  await settle();
+  out.announcesTheAnswer = announceEl.textContent === "answering";
+  const saidOnce = announceEl.textContent;
+  lastStream.push(JSON.stringify({delta: "and keeps going"}) + "\n");
+  await settle();
+  out.announcesEachStateOnce = announceEl.textContent === saidOnce;
+  lastStream.push(JSON.stringify({
+    entry: {role: "assistant", content: "the reply, settled"},
+  }) + "\n");
+  lastStream.close();
+  await settle(16);
+
   // 13. The composer's two shapes follow the text, not the viewport: empty
   //     dims the button, one line keeps the single shape, and the moment the
   //     text wraps the button drops to a row of its own (the class the sheet
@@ -2502,10 +2590,26 @@ function growDeepest(node) {
   inputEl.dispatch("input", {});
   out.singleLineShape = !composerEl.classList.contains("multi") &&
     !composerEl.classList.contains("empty");
+  // The measure has to carry the field's padding: one line of text reports a
+  // line box *plus* that padding through scrollHeight, so a threshold of the
+  // bare line box calls the very first word wrapped and the single-line shape
+  // never appears on a real phone.
+  out.oneLineStillReportsItsPadding = inputEl.scrollHeight > 22 &&
+    !composerEl.classList.contains("multi");
   inputEl.value = "two\nlines, and the button drops";
   inputEl.dispatch("input", {});
   out.wrappedShape = composerEl.classList.contains("multi") &&
     !composerEl.classList.contains("empty");
+  // Wrapped by width alone, with no newline typed at all.
+  inputEl.value = "x".repeat(120);
+  inputEl.dispatch("input", {});
+  out.widthWrapDropsButton = composerEl.classList.contains("multi");
+  // And the growth stops at five lines: the field scrolls instead of taking
+  // the transcript's world with it.
+  inputEl.value = "y".repeat(40 * 12);
+  inputEl.dispatch("input", {});
+  out.heightCeilsAtFiveLines =
+    Math.abs(parseFloat(inputEl.style.height) - (5 * fieldLine + fieldPad)) < 0.01;
 
   // A last word about what is on screen, for the failure report.
   out.transcriptTail = transcriptEl.children.slice(-3).map((c) => c.className + "|" +
@@ -2657,11 +2761,12 @@ func TestComposerAndTranscriptFitEveryPhoneViewport(t *testing.T) {
 	// under it, separated by the form's own gap: rows × the field's own line
 	// box (font-size × line-height — the field sets them itself because app.js
 	// grows the height by exactly this arithmetic, one line at rest, five at
-	// most), plus its padding and border, never less than its min-height. (The
-	// send button and the hidden jump-to-latest pill add no height at one
-	// line: the pill is absolute and the button rides the hint row beside the
-	// field; only the wrapped state, which no viewport in this arithmetic is
-	// shown in, drops it to a row of its own.)
+	// most), plus the field's padding and the one box's edge, never less than
+	// its min-height. (The send button and the hidden jump-to-latest pill add
+	// no height at one line: the pill is absolute and the button is the field
+	// box's own end cap, stretched to its height inside the same edge; only
+	// the wrapped state, which no viewport in this arithmetic is shown in,
+	// drops it to a row of its own.)
 	rowsTag := html[strings.Index(html, `<textarea`):strings.Index(html, `</textarea>`)]
 	rows := strings.Fields(strings.TrimSuffix(rowsTag, ">"))
 	var rowCount float64
@@ -2682,13 +2787,25 @@ func TestComposerAndTranscriptFitEveryPhoneViewport(t *testing.T) {
 	if len(taPad) < 2 {
 		t.Fatalf(`textarea padding is %q, want the vertical measure readable from it`, cssDecl(textareaRule, "padding"))
 	}
+	// The edge belongs to the one box the field and the send share, so it is
+	// read from there — and the field itself must declare none, or the design's
+	// single control is two boxes with a seam between them.
+	fieldRule := cssRule(t, css, ".composer-field")
+	fieldBorder := strings.Fields(cssDecl(fieldRule, "border"))
+	if len(fieldBorder) == 0 {
+		t.Fatalf(`.composer-field's border is %q, want the box's edge readable from it`, cssDecl(fieldRule, "border"))
+	}
+	borderPx := cssPx(t, ".composer-field border", fieldBorder[0])
+	if d := cssDecl(textareaRule, "border"); d != "0" {
+		t.Errorf(`textarea's border is %q, want 0: one shape has one edge, and it is .composer-field's`, d)
+	}
 	taFont := cssPx(t, "textarea font-size", cssDecl(textareaRule, "font-size"))
 	taLine, err := strconv.ParseFloat(cssDecl(textareaRule, "line-height"), 64)
 	if err != nil {
 		t.Fatalf(`textarea line-height is %q, want a plain number the composer's height maths can use`,
 			cssDecl(textareaRule, "line-height"))
 	}
-	contentH := rowCount*taFont*taLine + 2*cssPx(t, "textarea padding", taPad[0]) + 2 // 1px border
+	contentH := rowCount*taFont*taLine + 2*cssPx(t, "textarea padding", taPad[0]) + 2*borderPx
 	if minH := cssDecl(textareaRule, "min-height"); minH != "" {
 		if floor := cssPx(t, "textarea min-height", minH); contentH < floor {
 			contentH = floor
@@ -2915,7 +3032,11 @@ func TestViewportScrollBehaviourUnderNode(t *testing.T) {
 		"keyboardResizesContentHonoured", "keyboardFallbackEngaged",
 		"composerBottomAboveKeyboard", "pinningReleasedWithKeyboard",
 		"growthShrinksTranscript", "newestStillInViewAfterGrowth",
-		"emptyDimsButton", "singleLineShape", "wrappedShape",
+		"emptyDimsButton", "singleLineShape", "oneLineStillReportsItsPadding",
+		"wrappedShape", "widthWrapDropsButton", "heightCeilsAtFiveLines",
+		"hostCountsStreamingChats",
+		"toolResultIsALogRow", "toolRowNamesTheCall", "proseKeepsItsBubble",
+		"announcesTheWait", "announcesTheTurn", "announcesTheAnswer", "announcesEachStateOnce",
 		"noAskBeforeTheTurn", "askShownMidStream", "rowWaitsOnAsk", "askButtonsMidStream",
 		"askStillShownDuringTurn", "askSurvivesTheTurnEnd",
 		"done",
@@ -2965,3 +3086,88 @@ func TestClientShowsAndDecidesPendingAsks(t *testing.T) {
 		}
 	}
 }
+
+// Two themes, and the claim the sheet makes about them: the theme blocks hold
+// colour and nothing else, so switching paints the page and never re-lays it
+// out. That claim is worth testing exactly where it can break — a measure that
+// wanders into a theme block makes the toggle move things, and a colour the
+// second theme never redefines leaves a piece of ember sitting in the middle of
+// monokai. The renderer's own code colours are checked by the bridge test,
+// which moves Vditor's stylesheet link and reads back where it landed.
+func TestTheTwoThemesCarryColourAndNothingElse(t *testing.T) {
+	css := readSiteFile(t, "web/app.css")
+	base, alt := cssRule(t, css, ":root"), cssRule(t, css, `:root[data-theme="monokai"]`)
+
+	decls := func(block string) map[string]string {
+		out := map[string]string{}
+		for _, one := range themeDeclaration.FindAllString(block, -1) {
+			name, value, _ := strings.Cut(strings.TrimSuffix(one, ";"), ":")
+			out[strings.TrimSpace(name)] = strings.TrimSpace(value)
+		}
+		return out
+	}
+	root, monokai := decls(base), decls(alt)
+	if len(monokai) < 12 {
+		t.Fatalf("the monokai block redefines %d custom properties; the design's palette is far larger, "+
+			"so the block is not the theme it looks like", len(monokai))
+	}
+
+	for name, value := range monokai {
+		if _, shared := root[name]; !shared {
+			t.Errorf("monokai defines %s, which ember never declares: whatever reads it has no value "+
+				"until the theme is switched to, and the switch is the only place it would be noticed", name)
+		}
+		if themeColour.FindString(value) == "" {
+			t.Errorf("monokai's %s is %q: a theme block holding a measure, a font or a duration is a "+
+				"theme switch that moves things", name, value)
+		}
+	}
+
+	// The surfaces a person actually looks at. A token both themes share at the
+	// same value is not a theme difference — it is ember showing through.
+	face := []string{"--bg", "--panel", "--panel-2", "--line", "--text", "--muted", "--accent", "--run", "--off", "--code-bg", "--code-text"}
+	for _, name := range face {
+		ember, inRoot := root[name]
+		monk, inMonokai := monokai[name]
+		if !inRoot {
+			t.Errorf("%s is declared by no theme at all", name)
+			continue
+		}
+		if !inMonokai {
+			t.Errorf("monokai leaves %s alone, so that surface keeps ember's colour", name)
+			continue
+		}
+		if ember == monk {
+			t.Errorf("%s is %s under both themes: the switch leaves that surface untouched", name, ember)
+		}
+	}
+
+	html := readSiteFile(t, "web/index.html")
+	if !strings.Contains(html, `<html lang="en" data-theme="ember">`) {
+		t.Error(`index.html does not open on the default theme: with no theme set the page has no palette ` +
+			`until the script says otherwise`)
+	}
+	app := readSiteFile(t, "web/app.js")
+	switcher := jsFunctionBody(t, app, "applyTheme")
+	if !strings.Contains(switcher, `setAttribute("data-theme", theme)`) {
+		t.Error("applyTheme does not switch the attribute the sheet reads")
+	}
+	for _, forbidden := range []string{".style.", "classList"} {
+		if strings.Contains(switcher, forbidden) {
+			t.Errorf("applyTheme touches %s: a theme switch that restyles nodes by hand is a second, "+
+				"unthemeable copy of the sheet", forbidden)
+		}
+	}
+	if !strings.Contains(app, `localStorage.setItem(themeStorageKey, applyTheme(`) ||
+		!strings.Contains(app, "applyTheme(localStorage.getItem(themeStorageKey))") {
+		t.Error("the theme is not both remembered at the switch and read back at boot: the choice is lost " +
+			"on reload, which is the same as the page having one theme")
+	}
+}
+
+// themeDeclaration matches one custom property inside a rule block; themeColour
+// matches the only kind of value a theme block is allowed to hold.
+var (
+	themeDeclaration = regexp.MustCompile(`--[a-z0-9-]+:[^;]+;`)
+	themeColour      = regexp.MustCompile(`^(#[0-9a-fA-F]{3,8}|rgba?\(|hsla?\(|currentcolor|transparent$)`)
+)

@@ -1,7 +1,7 @@
 /* md.js — the page's one markdown door.
 
    The transcript renders model prose through Vditor, vendored under
-   /vendor/vditor/dist at the version mockups/vendor/fetch.sh pins (3.10.4).
+   web/vendor/vditor at the version mockups/vendor/fetch.sh pins (3.10.4).
    This file is first-party code and obeys the app's rules: it never assigns
    a node's markup property itself — it hands the raw text to Vditor.preview,
    which renders with Lute's sanitizer on, and every node it adds to a
@@ -16,10 +16,42 @@
 (function () {
   "use strict";
 
-  // The version vendored under /vendor/vditor/dist; the tree mirrors the
-  // npm package (assets load from cdn + "/dist/..."), so bumping Vditor
-  // means re-vendoring and changing this one string.
-  const vditorCdn = "/vendor/vditor/dist";
+  // The package root of the vendored tree, served from web/vendor/vditor.
+  // Vditor builds every runtime URL as cdn + "/dist/..." — the lute engine,
+  // the i18n bundle, the icons, the highlight theme, KaTeX, mermaid — so
+  // this string carries no "/dist" of its own; adding it asks the server for
+  // /vendor/vditor/dist/dist/... and every one of those fetches 404s. The
+  // tree mirrors the npm package, so bumping Vditor means re-vendoring and
+  // changing this one string.
+  const vditorCdn = "/vendor/vditor";
+
+  // The two highlight themes the vendored subset carries, one per colour
+  // theme: ember's code wells are dark on warm black (native), monokai's
+  // match the class names it is named for. Colour only — which theme is
+  // picked never changes a box.
+  const hljsStyles = {ember: "native", monokai: "monokai"};
+
+  // The id Vditor's own addStyle gives the highlight stylesheet, and the id
+  // it then looks the link up by: once a link of that id exists, Vditor never
+  // loads another. The page claims it first (index.html ships ember's file
+  // under this id) and moves it when the theme changes, which is the only way
+  // a theme switch repaints code that is already on screen.
+  const hljsStyleId = "vditorHljsStyle";
+
+  function applyHighlightTheme(name) {
+    const style = hljsStyles[name] || hljsStyles.ember;
+    const href = vditorCdn + "/dist/js/highlight.js/styles/" + style + ".css";
+    let link = document.getElementById(hljsStyleId);
+    if (!link) {
+      link = document.createElement("link");
+      link.id = hljsStyleId;
+      link.rel = "stylesheet";
+      link.type = "text/css";
+      (document.head || document.body).appendChild(link);
+    }
+    if (link.getAttribute("href") !== href) link.setAttribute("href", href);
+    return style;
+  }
 
   // The options handed to Vditor.preview for every transcript block. The
   // app is dark on both themes, math is KaTeX (the engine fetch.sh vendored,
@@ -30,6 +62,7 @@
   // object's sanitize flag through the very lute binary shipped in
   // web/vendor and judges the output for a fixture of hostile payloads.
   function vdOptions() {
+    const theme = document.documentElement.getAttribute("data-theme");
     return {
       cdn: vditorCdn,
       mode: "dark",
@@ -38,7 +71,7 @@
       icon: "material",
       hljs: {
         enable: true,
-        style: "github",
+        style: applyHighlightTheme(theme),
         lineNumber: false,
         defaultLang: "text",
       },
@@ -165,13 +198,38 @@
   // The one entry point: render text into el, skipping work when el already
   // holds exactly that text. The app's streaming path calls on every delta;
   // the equality check keeps a re-render of settled prose free.
+  //
+  // Vditor.preview is asynchronous: it fetches the lute engine, then parses,
+  // then writes the block's markup. So the sweep and the table wrappers hang
+  // on that promise — run before it settles and they walk an empty node, the
+  // sanitizer's work is unbent and no table gets its scroll box. Each branch
+  // checks the text is still the one el was asked to hold, because a streaming
+  // block is re-rendered while an earlier render is still in flight.
   function renderMarkdown(el, text) {
     if (el.dataset.md === text) return;
     el.dataset.md = text;
     if (window.Vditor && typeof window.Vditor.preview === "function") {
       el.classList.add("md-body");
+      const stillThisRender = function () {
+        return el.dataset.md === text;
+      };
       try {
-        window.Vditor.preview(el, text, vdOptions());
+        const rendered = window.Vditor.preview(el, text, vdOptions());
+        if (rendered && typeof rendered.then === "function") {
+          rendered.then(
+            function () {
+              if (!stillThisRender()) return;
+              defang(el);
+              wrapWideBlocks(el);
+            },
+            function () {
+              if (!stillThisRender()) return;
+              el.textContent = text;
+            },
+          );
+          return;
+        }
+        // A Vditor that rendered synchronously still gets swept.
         defang(el);
         wrapWideBlocks(el);
         return;
@@ -184,4 +242,8 @@
   }
 
   window.renderMarkdown = renderMarkdown;
+  // The other half of the contract: the app flips <html>'s data-theme and
+  // tells this file, which moves the code stylesheet Vditor will not load
+  // twice. Takes a theme name, returns the highlight style it settled on.
+  window.setMarkdownTheme = applyHighlightTheme;
 })();

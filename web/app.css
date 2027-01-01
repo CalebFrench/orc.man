@@ -886,8 +886,9 @@ button:disabled {
    viewport-fit=cover extends the layout viewport into — so the controls sit
    above the inset rather than under it, with the usual thumb of air kept on
    top of whatever the device reports. The field grows with the text to five
-   lines and scrolls after that (app.js sets the height); the hint row is the
-   composer's second line, and it is honest about Enter. */
+   lines and scrolls after that (app.js sets the height); the hint line under
+   the box is honest about Enter — Enter writes a newline, the button or
+   ⌘/Ctrl+Enter sends. */
 #composer {
   display: flex;
   flex-direction: column;
@@ -919,15 +920,32 @@ button:disabled {
   box-shadow: 0 8px 20px rgb(0 0 0 / 0.55);
 }
 
+/* The one bordered shape: field and send inside one box, sharing its right
+   edge. The border lives here rather than on the textarea so the two read as
+   a single control at one line — a bordered field with a bordered button
+   beside it is two controls, and the design says one. */
+.composer-field {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  overflow: hidden; /* the button's square corners take the box's rounding */
+  background: var(--panel);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r);
+}
+
+.composer-field:focus-within {
+  border-color: var(--accent);
+}
+
 textarea {
   flex: 1 1 auto;
   min-width: 0;
   width: 100%;
   resize: none; /* app.js grows the height to five lines, then the field scrolls */
   padding: 0.55rem 0.7rem;
-  border: 1px solid var(--line-2);
-  border-radius: var(--r);
-  background: var(--panel);
+  border: 0; /* the box around it is .composer-field's */
+  background: none;
   color: var(--text);
   font-size: 0.95rem;
   line-height: 1.45;
@@ -938,22 +956,12 @@ textarea::placeholder {
   color: var(--dim);
 }
 
-/* The composer's own row: the hint that Enter writes a newline, and the
-   send — the button, not the keyboard, is what sends. One line of text and
-   the button is a single shape at the row's end; the moment the field
-   wraps, the button drops to a full-width row of its own, because a thumb
-   reaches a wide button better than a corner one and by two lines the
-   person is writing, not firing off a word. */
-.composer-row {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  min-width: 0;
-}
-
+/* The hint line under the box: what Enter does here, since it is not what
+   every other field on a phone does. */
 .composer-hint {
-  flex: 1 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
+  margin: 0;
   font-family: var(--font-mono);
   font-size: 10.5px;
   line-height: 1;
@@ -969,15 +977,18 @@ textarea::placeholder {
   color: var(--muted);
 }
 
+/* One line of text: the send is the field box's own end cap, as tall as the
+   box and flush with its edge — no rounding of its own, no gap, no second
+   control. */
 .go {
   flex: 0 0 auto;
   width: var(--tap);
-  height: var(--tap);
+  align-self: stretch;
   display: grid;
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: var(--r);
+  border-radius: 0;
   background: var(--accent);
   color: var(--on-accent);
 }
@@ -993,23 +1004,24 @@ textarea::placeholder {
   color: var(--dim);
 }
 
-/* Wrapped: the button leaves the row's end and takes it whole. */
-#composer.multi .composer-row {
+/* Wrapped: the field takes the box's row whole and the send drops beneath it
+   on a row of its own, full width, because a thumb reaches a wide button
+   better than a corner one and by two lines the person is writing, not
+   firing off a word. */
+#composer.multi .composer-field {
   flex-wrap: wrap;
-  border-top: 1px solid var(--line);
-  padding-top: 0.4rem;
 }
 
-#composer.multi .composer-hint {
-  order: 1;
-  flex: 1 1 auto;
+#composer.multi textarea {
+  flex: 1 1 100%;
 }
 
 #composer.multi .go {
-  order: 2;
+  order: 1;
   flex: 1 1 100%;
   width: auto;
   height: var(--tap);
+  border-top: 1px solid var(--line);
 }
 
 button {

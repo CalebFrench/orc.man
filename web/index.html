@@ -8,8 +8,16 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg">
 <link rel="stylesheet" href="/vendor/vditor/dist/index.css">
+<!-- The code colours, shipped under the id Vditor uses for its highlight
+     stylesheet. Vditor loads that sheet once and afterwards only looks this
+     id up, so the page owns the link: md.js moves its href when the colour
+     theme changes and Vditor never asks for a second one. -->
+<link id="vditorHljsStyle" rel="stylesheet" href="/vendor/vditor/dist/js/highlight.js/styles/native.css">
 <link rel="stylesheet" href="/app.css">
-<script src="/vendor/vditor/dist/js/lute/lute.min.js" defer></script>
+<!-- The engine Vditor parses with, fetched as early as the page knows it is
+     needed. The id is Vditor's own: its loader will not ask twice for a
+     script the page already carries, so this preload is the one fetch. -->
+<script id="vditorLuteScript" src="/vendor/vditor/dist/js/lute/lute.min.js" defer></script>
 <script src="/vendor/vditor/dist/index.min.js" defer></script>
 <script src="/md.js" defer></script>
 <script type="module" src="/app.js"></script>
@@ -69,13 +77,17 @@
        view starts at the bottom, where there is nothing to announce. -->
   <form id="composer" autocomplete="off">
     <button type="button" id="new-messages" hidden>New messages <span aria-hidden="true">↓</span></button>
-    <textarea id="input" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
-    <div class="composer-row">
-      <span class="composer-hint"><kbd>⏎</kbd> newline · <kbd>⌘/Ctrl</kbd>+<kbd>⏎</kbd> send</span>
+    <!-- One bordered shape while the message is one line: the field and the
+         send share a box and an edge. Once the text wraps, the field takes
+         the row whole and the send drops beneath it, full width, where a
+         thumb reaches it. -->
+    <div class="composer-field">
+      <textarea id="input" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="enter"></textarea>
       <button type="submit" id="send" class="go" aria-label="Send message">
         <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2.3 13.4 14 8 2.3 2.6 2.2 6.6l8 1.4-8 1.4.1 4Z"/></svg>
       </button>
     </div>
+    <p class="composer-hint"><kbd>⏎</kbd> newline · <kbd>⌘/Ctrl</kbd>+<kbd>⏎</kbd> send</p>
   </form>
 </main>
 <!-- Reserved for a delete confirmation that ever stops being window.confirm:

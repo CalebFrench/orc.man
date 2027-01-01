@@ -6,6 +6,11 @@ package main
 //
 //   - the renderer is the pinned one: web/vendor/vditor/dist carries exactly
 //     the version mockups/vendor/fetch.sh fetches, and nothing else's debris;
+//   - the bridge works when run, not only in appearance: md.js and the
+//     vendored Vditor are executed together against a small DOM, and the URLs
+//     the renderer asks for at runtime must all resolve inside the shipped
+//     tree while the text must actually reach the element — see
+//     TestMarkdownBridgeRendersAndAsksOnlyForItsOwnFiles;
 //   - sanitizing is on and provably works: a fixture of model-authored
 //     payloads — onerror, onload, script, javascript: URLs, iframe — goes
 //     through the very Lute binary the page loads, and no live handler or
@@ -91,7 +96,7 @@ func TestVendoredVditorIsThePinnedRelease(t *testing.T) {
 func TestMarkdownBridgeTurnsSanitizingOnAndMermaidTight(t *testing.T) {
 	md := readSiteFile(t, "web/md.js")
 	for _, want := range []string{
-		`const vditorCdn = "/vendor/vditor/dist"`, // the vendored copy, not unpkg
+		`const vditorCdn = "/vendor/vditor"`, // the vendored package root, not unpkg
 		`cdn: vditorCdn`,
 		`sanitize: true`,           // Lute's sanitizer, on for every transcript block
 		`engine: "KaTeX"`,          // the math engine the vendored subset ships
@@ -101,6 +106,19 @@ func TestMarkdownBridgeTurnsSanitizingOnAndMermaidTight(t *testing.T) {
 	} {
 		if !strings.Contains(md, want) {
 			t.Errorf("web/md.js does not contain %s", want)
+		}
+	}
+	// Vditor builds every runtime URL as cdn + "/dist/...", so a cdn already
+	// ending in /dist asks the server for /vendor/vditor/dist/dist/... and
+	// every one of those answers 404. The constant is checked for the suffix
+	// rather than trusted to look right.
+	if at := strings.Index(md, `const vditorCdn = "`); at < 0 {
+		t.Error("web/md.js names no vendored cdn at all")
+	} else {
+		root := strings.TrimSuffix(strings.SplitN(md[at:], "\n", 2)[0], ";")
+		if strings.HasSuffix(root, "/dist\"") {
+			t.Errorf("%s: Vditor appends /dist to the cdn itself, so this asks the server for "+
+				"/vendor/vditor/dist/dist/... and every runtime asset 404s", root)
 		}
 	}
 	// The second sweep behind Lute's sanitizer: banned whole tags (iframe,
@@ -117,6 +135,19 @@ func TestMarkdownBridgeTurnsSanitizingOnAndMermaidTight(t *testing.T) {
 			t.Errorf("web/md.js does not sweep %s: the second sanitizing layer is gone", want)
 		}
 	}
+	// And the sweep runs when the renderer has finished. Vditor.preview writes
+	// its element asynchronously: swept synchronously, defang finds an empty
+	// box, and every banned tag and scripting URL Lute leaves behind reaches
+	// the page with nothing looking at it.
+	called := strings.Index(md, "window.Vditor.preview(")
+	swept := strings.Index(md[called:], "defang(el);")
+	if called < 0 || swept < 0 {
+		t.Fatal("web/md.js neither calls the renderer nor sweeps what it wrote")
+	}
+	if !strings.Contains(md[called:called+swept], ".then(") {
+		t.Error("the sanitizer sweep is not chained on the render: it runs against an element " +
+			"the renderer has not written yet")
+	}
 	for _, banned := range []string{"script", "iframe", "object", "embed", "form", "body", "style", "base"} {
 		if !strings.Contains(md, banned) {
 			t.Errorf("defang does not name %q among the tags a transcript may never hold", banned)
@@ -129,10 +160,32 @@ func TestMarkdownBridgeTurnsSanitizingOnAndMermaidTight(t *testing.T) {
 		`src="/vendor/vditor/dist/js/lute/lute.min.js"`,
 		`src="/vendor/vditor/dist/index.min.js"`,
 		`src="/md.js"`,
+		// The engine's own id, so the renderer's loader finds the script the
+		// page already asked for instead of fetching a second copy.
+		`id="vditorLuteScript"`,
+		// The code colours, shipped under the id Vditor looks up and never
+		// loads twice — which is why md.js moves this link on a theme switch.
+		`id="vditorHljsStyle"`,
+		`href="/vendor/vditor/dist/js/highlight.js/styles/native.css"`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("index.html does not load %s", want)
 		}
+	}
+	// Both highlight themes the bridge can name must exist in the vendored
+	// tree: a theme switch to a file that is not there paints code with nothing.
+	for _, style := range []string{"native", "monokai"} {
+		name := "web/vendor/vditor/dist/js/highlight.js/styles/" + style + ".css"
+		if _, err := webFS.ReadFile(name); err != nil {
+			t.Errorf("web/md.js can name the %q highlight theme but the tree ships no %s: %v", style, name, err)
+		}
+	}
+	if !strings.Contains(md, `window.setMarkdownTheme = applyHighlightTheme`) {
+		t.Error("md.js offers no door for the code theme, so a theme switch leaves the old colours")
+	}
+	app := readSiteFile(t, "web/app.js")
+	if !strings.Contains(app, "window.setMarkdownTheme(theme)") {
+		t.Error("app.js changes the theme without telling the markdown bridge: code keeps the previous theme's colours")
 	}
 	// app.js is a module — deferred by nature, so it runs after the deferred
 	// vendor scripts, and its first render can reach window.renderMarkdown.

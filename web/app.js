@@ -258,13 +258,27 @@ function renderMarkdownInto(el, text) {
   el.textContent = text;
 }
 
+// storedToolCall is the shape this server records a tool result in. There is
+// no "tool" role in a stored transcript — the projection would refuse a log
+// whose entry is none of the four roles it reads — so internal/server stores
+// the outcome as an assistant entry whose content opens with the command's own
+// name: ticketCallResult writes `call.Function.Name + ": " + text`, which
+// reaches this page as "task_new: Created ticket 7c4eacc0 …". The names are
+// the server's and they all spell lower_case_with_underscores — task_new,
+// set_timer, list_timers, cancel_timer — which is what makes the prefix
+// tellable from a sentence: an assistant line that merely starts with a word
+// and a colon has no underscore in its first word and keeps its bubble.
+const storedToolCall = /^([a-z][a-z0-9]*(?:_[a-z0-9]+)+): ([\s\S]+)$/;
+
 // renderToolLog draws one tool entry the way the design draws a log: a left
 // rule, the tool's name, the command it ran, the outcome. It is not a bubble
 // the assistant typed, and every piece of it — a tool name and a command line
 // written by the model's world, not by this page — reaches the DOM through
 // textContent. The store's tool shape is still growing, so the row reads
 // whichever of tool/tool_command/tool_exit the entry carries and says no
-// outcome the entry does not state; a bare content line still lands whole.
+// outcome the entry does not state: the stored sentence this server writes has
+// no exit code in it, so no row claims one, and a bare content line still
+// lands whole.
 function renderToolLog(entry) {
   const line = document.createElement("div");
   const exitForRule = entry.tool_exit !== undefined ? entry.tool_exit : entry.exit;
@@ -310,6 +324,10 @@ function renderEntry(entry, offer) {
   if (entry.role === "choice") return renderOffer(offer || {offer: entry, answer: null, superseded: false});
   if (entry.role === "timer") return renderTimerEvent(entry);
   if (entry.role === "tool") return renderToolLog(entry);
+  // And the shape this server actually stores: an assistant line that opens
+  // with a command's name is the same fact, drawn the same way.
+  const stored = entry.role === "assistant" ? storedToolCall.exec(entry.content || "") : null;
+  if (stored) return renderToolLog({tool: stored[1], content: stored[2]});
 
   const row = document.createElement("div");
   row.className = "entry " + entry.role;
@@ -610,6 +628,25 @@ function pickedName(group) {
 const announced = new Set();
 let announcedIn = "";
 
+// announceTurnState says the state of the one turn this page is in. The
+// transcript is not a live region — a streamed answer would read itself aloud,
+// delta by delta, over anything else a reader was hearing — so the three facts
+// worth interrupting for are said from #announce instead: the message is going
+// out, the reply has started, and a turn that was refused says why. A decision
+// the page is held up on outranks both, because it is the one thing a person
+// can act on. Only a change is spoken: the same words repeated on every one of
+// a streamed turn's redraws would be noise, not news.
+let announcedState = "";
+
+function announceTurnState() {
+  const words = state.failure ? state.failure
+    : state.pending.length > 0 ? "waiting on your decision"
+      : state.sending ? (state.streaming ? "answering" : "sending") : "";
+  if (!words || words === announcedState) return;
+  announcedState = words;
+  announceEl.textContent = words;
+}
+
 // announceOffer puts a live question in front of a screen reader the first time it
 // reaches the screen. An answered or superseded offer is not news: the transcript
 // already holds what became of it.
@@ -826,6 +863,9 @@ function render() {
     announced.clear();
     announcedIn = state.id;
   }
+  // What the turn is doing, said out loud, before the transcript is rebuilt:
+  // an offer rendered below has its own announcement and keeps it.
+  announceTurnState();
   // The header above the transcript carries the conversation's own name — the
   // same stored three words the list row shows, so the page and the row agree.
   chatTitleEl.textContent = state.title;
@@ -1102,15 +1142,22 @@ function renderConversations() {
   const hostName = document.createElement("span");
   hostName.className = "node-name";
   hostName.textContent = hostLabel();
+  // The branch's own tally: how many chats hang off this host, and, while a
+  // turn is running, how many of them are streaming. The client is the one
+  // page that knows what it is streaming, so the number it prints is its own
+  // — it is not a claim about the host's other clients, which the page has no
+  // way to see and would be lying about.
+  const streaming = state.conversations.filter((row) => row.id === state.id && state.sending).length;
   const count = document.createElement("span");
-  count.className = "node-meta";
-  count.textContent = String(state.conversations.length);
+  count.className = "node-meta" + (streaming > 0 ? " run" : "");
+  count.textContent = state.conversations.length + " chats" +
+    (streaming > 0 ? " · " + streaming + " streaming" : "");
   host.append(caret, hostName, count);
   host.addEventListener("click", toggleHost);
   kids.push(host);
 
   // A collapsed branch is drawn empty on purpose: the row list is folded
-  // away, and the count beside the host is the whole of what it hides.
+  // away, and the tally beside the host is the whole of what it hides.
   if (!state.hostOpen) {
     conversationsEl.replaceChildren(...kids);
     return;
@@ -1775,19 +1822,37 @@ composer.addEventListener("submit", (event) => {
 // so the arithmetic matches the sheet instead of guessing at it; past the
 // ceiling a fifth line of drafting stops stealing the transcript's world.
 // The same pass keeps the composer's two shapes honest: a single line of
-// text shows one quiet square button at the row's end, and the moment the
-// text wraps — by a newline or by width — the button drops to a full-width
-// row, while an empty field dims the button and its chevron together.
+// text keeps the send as the field's end cap, and the moment the text wraps —
+// by a newline or by width — the button drops to a full-width row, while an
+// empty field dims the button and its chevron together.
+//
+// The one-line measure has to carry the field's padding with the line box.
+// scrollHeight is content plus padding (a browser excludes only the border),
+// so a single line of text already reports a line box plus two paddings:
+// compare it against the bare line box, as `lineHeight × 1.6` did, and every
+// message of more than a dozen characters is "wrapped", the composer ships
+// in its two-row shape from the first keystroke, and the single-line design
+// never appears. So: one line is the line box plus the box's own chrome,
+// which is padding and border — read off the field where it reports them,
+// and off the sheet's own declarations where a harness has no boxes to give.
 function autosizeComposer() {
   const maxLines = 5;
   const styles = window.getComputedStyle ? window.getComputedStyle(input) : null;
   const lineHeight = (styles && parseFloat(styles.lineHeight)) || 22;
-  const chrome = input.offsetHeight - input.clientHeight; // padding + border, when the box reports them
-  const max = lineHeight * maxLines + (chrome > 0 && chrome < lineHeight * maxLines ? chrome : 0);
+  const fromBox = input.offsetHeight - input.clientHeight;
+  const fromSheet = ["paddingTop", "paddingBottom", "borderTopWidth", "borderBottomWidth"]
+    .reduce(function (sum, key) { return sum + (parseFloat(styles && styles[key]) || 0); }, 0);
+  // A box that reports a plausible chrome wins: it is what the field actually
+  // is wearing. Outside that range (a detached node, a harness with no boxes)
+  // the sheet's own numbers answer, and 0 keeps the threshold honest rather
+  // than accidentally large.
+  const chrome = fromBox > 0 && fromBox < lineHeight * maxLines ? fromBox : fromSheet;
+  const oneLine = lineHeight + chrome;
+  const max = lineHeight * maxLines + chrome;
   input.style.height = "auto";
   const natural = input.scrollHeight;
   input.style.height = Math.min(natural > 0 ? natural : lineHeight, max) + "px";
-  const wrapped = input.value.includes("\n") || natural > lineHeight * 1.6;
+  const wrapped = input.value.includes("\n") || natural > oneLine + 1;
   composer.classList.toggle("multi", wrapped);
   composer.classList.toggle("empty", input.value.trim() === "");
 }
@@ -1815,6 +1880,10 @@ function restoreDraft(id) {
 function applyTheme(name) {
   const theme = name === "monokai" ? "monokai" : "ember";
   document.documentElement.setAttribute("data-theme", theme);
+  // The code colours live in one stylesheet Vditor loads once and then never
+  // revisits, so the attribute alone would leave a monokai page painting code
+  // with ember's tokens. md.js owns that link and moves it here.
+  if (typeof window.setMarkdownTheme === "function") window.setMarkdownTheme(theme);
   if (themeNameEl) themeNameEl.textContent = theme;
   return theme;
 }
