@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>hub UI · three mockups</title>
+<style>
+  :root { --bg:#0b0c0e; --panel:#14171b; --line:#232830; --text:#e7e9ec; --muted:#8b929c; --accent:#6ea8fe; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; padding:20px 16px calc(28px + env(safe-area-inset-bottom)); }
+  h1 { font-size:18px; margin:0 0 4px; }
+  p.lede { color:var(--muted); margin:0 0 18px; font-size:14px; }
+  a.card { display:block; text-decoration:none; color:inherit; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px 15px; margin-bottom:11px; }
+  a.card:active { border-color:var(--accent); }
+  .t { font-weight:650; margin-bottom:3px; }
+  .k { font-size:13px; color:var(--muted); }
+  .tag { display:inline-block; font:11px/1.6 ui-monospace, Menlo, monospace; color:var(--muted); border:1px solid var(--line); border-radius:999px; padding:0 8px; margin-bottom:7px; }
+  .note { margin-top:20px; border-top:1px solid var(--line); padding-top:14px; font-size:13px; color:var(--muted); }
+  .note b { color:var(--text); font-weight:600; }
+  ul { margin:8px 0 0; padding-left:18px; }
+  li { margin-bottom:5px; }
+</style>
+</head>
+<body>
+  <h1>hub UI — three mockups</h1>
+  <p class="lede">Same drawer, same composer, same content. Different palette, type, density and the details nobody specified. Mobile-first — open on the phone.</p>
+
+  <a class="card" href="a-graphite-drawer.html">
+    <span class="tag">A · graphite / blue</span>
+    <div class="t">Quiet and neutral (no markdown yet)</div>
+    <div class="k">Near-black, thin borders, one accent. Drawer is a flat tree with state chips on the right. Tool calls render as a single terminal line. Kept as the plain-text baseline — it has no renderer vendored.</div>
+  </a>
+
+  <a class="card" href="b-slate-drawer.html">
+    <span class="tag">B · slate / teal</span>
+    <div class="t">Soft and carded — and rendered by Vditor</div>
+    <div class="k">Same drawer, different surfaces: search field, chat cards with previews, tool calls as cards. The transcript is markdown rendered by <b>Vditor</b> — one dependency that brings mermaid diagrams, KaTeX math and syntax highlighting with it, lazy-loaded from its vendored dist. Compare this table, diagram and code block against C's hand-built equivalents.</div>
+  </a>
+
+  <a class="card" href="c-ember-drawer.html">
+    <span class="tag">C · ember / amber</span>
+    <div class="t">Dense and technical — the one I'd pick</div>
+    <div class="k">Sharp corners, monospace metadata, breadcrumb instead of a title, timestamps in a gutter, tool calls as log lines with an exit code, a jump-to-latest pill. The transcript is markdown rendered by <b>Vditor</b>: mermaid diagrams, KaTeX math and syntax highlighting, one dependency, bent to this palette with about fifty rules of overrides.</div>
+  </a>
+
+  <div class="note">
+    <b>Identical in all three</b> (the parts you specified): hamburger drawer with machines → chats, main chat pane, sticky composer, one-line textarea growing to five, Enter inserts a newline, ⌘/Ctrl+Enter or the button submits, split send with <code>send</code> / <code>follow-up</code>, dark only.
+    <ul>
+      <li>Type and send in each — the optimistic bubble and the queued note are real.</li>
+      <li>Open the drawer with the ☰. Close it with the ✕, a tap outside, or a swipe to the right.</li>
+      <li>Above 900px the drawer becomes a permanent rail in all three.</li>
+      <li>Tell me which palette and which of the unspecified treatments (drawer content, tool rows, header, hints) to keep — they mix freely.</li>
+    </ul>
+  </div>
+</body>
+</html>

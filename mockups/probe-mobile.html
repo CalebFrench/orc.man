@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="dark">
+<title>composer probe</title>
+<style>
+  :root { --bg:#101112; --panel:#1a1c1e; --line:#2b2f33; --text:#e9ecef; --muted:#98a0a8; --accent:#f0a35e; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 15px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    display: flex; flex-direction: column; height: 100%; overflow: hidden;
+  }
+  @supports (height: 100dvh) { body { height: 100dvh; } }
+
+  header { flex: none; padding: calc(10px + env(safe-area-inset-top)) 14px 10px; border-bottom: 1px solid var(--line); font-weight: 650; }
+  main { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px 14px; }
+
+  dl { margin: 0; font: 12.5px/1.7 ui-monospace, Menlo, monospace; }
+  dt { color: var(--muted); }
+  dd { margin: 0 0 6px; color: var(--text); word-break: break-all; }
+  .ok { color: #7fd694; }
+  .no { color: #e0778a; }
+
+  /* the bar the mockups use: a flex item, never sticky, never fixed */
+  .composer {
+    flex: 0 0 auto; border-top: 1px solid var(--line); background: var(--panel);
+    padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+  }
+  .inner { display: flex; align-items: flex-end; gap: 8px; }
+  textarea {
+    flex: 1 1 auto; min-width: 0; resize: none; border: 1px solid var(--line); border-radius: 6px;
+    background: #0d0e0f; color: var(--text); font: inherit; line-height: 1.45;
+    height: calc(1.45em + 14px); max-height: calc(1.45em * 5 + 14px); overflow-y: auto; padding: 7px 9px;
+  }
+  .send {
+    flex: none; height: 40px; padding: 0 14px; border: 0; border-radius: 6px;
+    background: var(--accent); color: #291604; font: 600 13px/1 ui-monospace, Menlo, monospace;
+  }
+</style>
+</head>
+<body>
+<header>composer probe</header>
+<main>
+  <p style="margin:0 0 10px;color:#98a0a8;font-size:14px">
+    Scroll this pane. The input below should always be on screen. If you can see and type in it, the
+    layout is fine and the problem is somewhere else — screenshot this page either way.
+  </p>
+  <dl id="out"></dl>
+</main>
+<div class="composer">
+  <div class="inner">
+    <textarea id="ta" rows="1" placeholder="type here — this must be visible" aria-label="Probe input"></textarea>
+    <button class="send" id="send">SEND</button>
+  </div>
+</div>
+
+<script>
+  const out = document.getElementById('out');
+  const ta = document.getElementById('ta');
+  const row = (k, v, cls) => `<dt>${k}</dt><dd class="${cls || ''}">${v}</dd>`;
+  const yn = (b) => b ? row('', 'yes', 'ok') : row('', 'no', 'no');
+
+  function probeSafeArea() {
+    const d = document.createElement('div');
+    d.style.cssText = 'position:fixed;bottom:0;height:env(safe-area-inset-bottom);pointer-events:none';
+    document.body.appendChild(d);
+    const h = d.getBoundingClientRect().height;
+    d.remove();
+    return h;
+  }
+
+  function report() {
+    const r = document.getElementById('ta').getBoundingClientRect();
+    const btn = document.getElementById('send').getBoundingClientRect();
+    const vv = window.visualViewport;
+    out.innerHTML = [
+      row('innerWidth × innerHeight', innerWidth + ' × ' + innerHeight),
+      row('documentElement.client*', document.documentElement.clientWidth + ' × ' + document.documentElement.clientHeight),
+      row('visualViewport', vv ? Math.round(vv.width) + ' × ' + Math.round(vv.height) + ' (offsetTop ' + Math.round(vv.offsetTop) + ')' : 'absent'),
+      row('devicePixelRatio', devicePixelRatio),
+      row('screen', screen.width + ' × ' + screen.height),
+      row('textarea box', Math.round(r.x) + ',' + Math.round(r.y) + ' ' + Math.round(r.width) + '×' + Math.round(r.height)),
+      row('textarea fully visible', (r.top >= 0 && r.bottom <= innerHeight && r.height > 4) ? 'YES' : 'NO'),
+      row('send button bottom vs viewport', Math.round(btn.bottom) + ' vs ' + innerHeight),
+      row('safe-area-inset-bottom', probeSafeArea() + 'px'),
+      row('supports 100dvh', CSS.supports('height', '100dvh') ? 'yes' : 'NO'),
+      row('supports dvh unit in style', (() => { const d = document.createElement('div'); d.style.height = '1dvh'; return d.style.height !== '' ? 'yes' : 'NO'; })()),
+      row('display-mode standalone', matchMedia('(display-mode: standalone)').matches ? 'yes' : 'no'),
+      row('visualViewport resize seen', vvResizes ? 'yes — layout resized with the keyboard' : 'not yet (tap the input)'),
+      row('user agent', navigator.userAgent),
+    ].join('');
+  }
+
+  let vvResizes = false;
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', () => { vvResizes = true; report(); });
+  }
+  addEventListener('resize', report);
+  addEventListener('load', report);
+  report();
+
+  const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight + 2, 200) + 'px'; };
+  ta.addEventListener('input', () => { grow(); report(); });
+  // Enter is a newline; the button submits
+  document.getElementById('send').onclick = () => { ta.value = ''; grow(); ta.focus(); report(); };
+</script>
+</body>
+</html>

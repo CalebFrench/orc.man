@@ -1,0 +1,699 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="dark">
+<title>C · Ember — drawer, dense and technical</title>
+<style>
+  /* Themes are custom properties on :root, selected by data-theme on <html>. There is no
+     theme picker and no stored preference yet — the attribute is the contract, and setting it
+     is the app's business. No attribute means ember. */
+  :root {
+    --bg: #0f0d0b;
+    --panel: #17140f;
+    --panel-2: #1f1b15;
+    --line: #2c2620;
+    --line-2: #3a322a;
+    --text: #efe7dc;
+    --muted: #a6988a;
+    --dim: #6f6459;
+    --accent: #f0a35e;
+    --on-accent: #291604;
+    --run: #9ad6a0;
+    --queue: #f0a35e;
+    --off: #d9776b;
+    --code-bg: #0a0806;
+    --code-text: #d8cec2;
+    --text-strong: #fff5ea;
+  }
+  /* shape and type: shared by every theme, and deliberately not inside a theme block */
+  :root {
+    --r: 6px;
+    --tap: 42px;
+    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  :root[data-theme="monokai"] {
+    --bg: #1e1f1a;
+    --panel: #272822;
+    --panel-2: #31322b;
+    --line: #3d3e36;
+    --line-2: #4e4f45;
+    --text: #f8f8f2;
+    --muted: #b6b0a0;
+    --dim: #7f7a6b;
+    --accent: #fd971f;
+    --on-accent: #2a1704;
+    --run: #a6e22e;
+    --queue: #e6db74;
+    --off: #f92672;
+    --code-bg: #1b1c17;
+    --code-text: #f8f8f2;
+    --text-strong: #ffffff;
+  }
+  /* monokai's token colours, so the code follows the theme instead of staying native */
+  :root[data-theme="monokai"] .md.vditor-reset .hljs-keyword,
+  :root[data-theme="monokai"] .md.vditor-reset .hljs-selector-tag,
+  :root[data-theme="monokai"] .md.vditor-reset .hljs-literal { color: #f92672; }
+  :root[data-theme="monokai"] .md.vditor-reset .hljs-string,
+  :root[data-theme="monokai"] .md.vditor-reset .hljs-attr { color: #e6db74; }
+  :root[data-theme="monokai"] .md.vditor-reset .hljs-comment { color: #75715e; }
+  :root[data-theme="monokai"] .md.vditor-reset .hljs-number { color: #ae81ff; }
+  :root[data-theme="monokai"] .md.vditor-reset .hljs-title,
+  :root[data-theme="monokai"] .md.vditor-reset .hljs-function .hljs-title { color: #a6e22e; }
+  :root[data-theme="monokai"] .md.vditor-reset .hljs-built_in,
+  :root[data-theme="monokai"] .md.vditor-reset .hljs-type { color: #66d9ef; }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html { height: 100%; overflow: hidden; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14.5px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    overscroll-behavior: none;
+    /* the app is a column: bar, transcript, composer. the composer is a flex item,
+       never a sticky element inside fixed maths, so it cannot slide under the fold */
+    display: flex; flex-direction: column;
+    height: 100%; overflow: hidden;
+  }
+  button { font: inherit; color: inherit; background: none; border: 0; padding: 0; }
+  svg { display: block; }
+
+   (height: 100dvh) { body { height: 100dvh; } }
+
+  /* ---------- top bar ---------- */
+  .topbar {
+    position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 8px;
+    min-height: 50px; padding: calc(6px + env(safe-area-inset-top)) 8px 6px;
+    background: var(--bg); border-bottom: 1px solid var(--line);
+  }
+  .icon-btn { width: var(--tap); height: var(--tap); display: grid; place-items: center; border-radius: var(--r); color: var(--accent); }
+  .icon-btn:active { background: var(--panel); }
+  .crumb { flex: 1; min-width: 0; font: 13px/1.35 var(--mono); color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .crumb b { color: var(--text); font-weight: 600; }
+  .crumb .sep { color: var(--line-2); padding: 0 3px; }
+  .badge {
+    font: 11px/1 var(--mono); letter-spacing: .04em; padding: 5px 7px; border-radius: 4px;
+    border: 1px solid var(--line); color: var(--muted);
+  }
+  .badge.live { color: var(--run); border-color: color-mix(in oklab, var(--run) 32%, transparent); }
+
+  /* ---------- drawer ---------- */
+  .scrim { position: fixed; inset: 0; z-index: 30; background: #0009; opacity: 0; pointer-events: none; transition: opacity .16s; }
+  .drawer {
+    position: fixed; z-index: 40; top: 0; bottom: 0; left: 0; width: min(88vw, 340px); height: 100%;
+    display: flex; flex-direction: column; background: var(--panel);
+    border-right: 1px solid var(--line-2);
+    transform: translateX(-103%); transition: transform .19s cubic-bezier(.3,.9,.35,1);
+    padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom);
+  }
+  body.drawer-open .drawer { transform: none; }
+  body.drawer-open .scrim { opacity: 1; pointer-events: auto; }
+
+  .drawer-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 13px 14px 9px; border-bottom: 1px solid var(--line);
+    font: 11px/1 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--dim);
+  }
+  .drawer-close {
+    width: 34px; height: 34px; margin: -6px -6px -6px 0; display: grid; place-items: center;
+    color: var(--muted); font: 14px/1 var(--mono); border-radius: 4px;
+  }
+  .drawer-close:active { background: var(--panel-2); }
+  .tree { list-style: none; margin: 0; padding: 6px 0 10px; overflow: auto; flex: 1; }
+  .node + .node { border-top: 1px solid var(--line); }
+
+  .node-row {
+    display: flex; align-items: center; gap: 8px; width: 100%; min-height: 38px;
+    padding: 0 12px; text-align: left; font: 12px/1 var(--mono);
+  }
+  .node-row:active { background: var(--panel-2); }
+  .caret { color: var(--dim); width: 10px; transition: transform .14s; }
+  .node.closed .caret { transform: rotate(-90deg); }
+  .node.closed .chats { display: none; }
+  .node-name { color: var(--text); font-weight: 600; letter-spacing: .01em; }
+  .node-meta { margin-left: auto; color: var(--dim); }
+  .node-meta .up { color: var(--run); }
+  .node-meta .down { color: var(--off); }
+
+  .chats { list-style: none; margin: 0 0 8px; padding: 0; }
+  .chat {
+    display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px;
+    padding: 0 12px 0 30px; text-align: left; font: 13px/1 var(--mono); color: var(--muted);
+    border-left: 2px solid transparent;
+  }
+  .chat:active { background: var(--panel-2); }
+  .chat.active { color: var(--text); border-left-color: var(--accent); background: var(--panel-2); }
+  .chat .nm { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chat .g { color: var(--dim); font-size: 11px; }
+  .chat .g.run { color: var(--run); }
+  .chat .g.q { color: var(--queue); }
+
+  .drawer-foot {
+    padding: 9px 14px 12px; border-top: 1px solid var(--line);
+    font: 11px/1.6 var(--mono); color: var(--dim);
+  }
+  .drawer-foot kbd { color: var(--muted); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; }
+
+  /* ---------- transcript ---------- */
+  .scroll { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+  .transcript { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px 12px 8px; display: flex; flex-direction: column; gap: 12px; position: relative; }
+
+  /* long paths, hashes and URLs have no spaces to break at: without this they push the bubble
+     past the column and it clips off the left edge instead of wrapping */
+  .msg { max-width: 66ch; min-width: 0; overflow-wrap: anywhere; }
+  .msg.user { max-width: 100%; }
+  .meta { display: flex; align-items: center; gap: 8px; font: 10.5px/1 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--dim); margin-bottom: 5px; }
+  .meta .t { color: var(--line-2); }
+  .msg.user { align-self: flex-end; border: 1px solid var(--line-2); background: var(--panel-2); padding: 8px 11px; border-radius: var(--r); }
+  .msg.user.pending { border-style: dashed; color: var(--muted); }
+  .msg.ai { align-self: stretch; }
+  .msg.ai p { margin: 0 0 8px; }
+  .msg.ai p:last-child { margin: 0; }
+  code { font: 12px/1.4 var(--mono); background: var(--code-bg); border: 1px solid var(--line); padding: 1px 5px; border-radius: 3px; }
+
+  /* tool lines: left rule, exit code, monospace — a log, not a card */
+  .tool {
+    margin: 7px 0; padding: 6px 0 6px 10px; border-left: 2px solid var(--line-2);
+    display: grid; grid-template-columns: auto 1fr auto; gap: 8px; align-items: baseline;
+    font: 12px/1.4 var(--mono); color: var(--muted);
+  }
+  .tool.ok { border-left-color: var(--run); }
+  .tool .name { color: var(--text); }
+  .tool .cmd { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tool .code { color: var(--dim); font-size: 11px; }
+
+  .queued {
+    align-self: flex-end; font: 11.5px/1 var(--mono); color: var(--queue);
+    border: 1px dashed color-mix(in oklab, var(--queue) 40%, transparent);
+    border-radius: 999px; padding: 5px 9px;
+  }
+
+  .jump[hidden] { display: none; }
+  .jump {
+    position: sticky; bottom: 8px; align-self: flex-end; margin: 0 6px 0 auto;
+    font: 11px/1 var(--mono); color: var(--on-accent); background: var(--accent);
+    border-radius: 999px; padding: 6px 11px; box-shadow: 0 8px 20px #0009; z-index: 5;
+  }
+
+  /* ---------- rendered markdown, by Vditor ----------
+     Vditor renders markdown, mermaid, KaTeX and highlighted code from one dependency, and adds
+     its own class (vditor-reset) to the same element that carries .md — so every rule here is
+     .md.vditor-reset, not a descendant. What follows is not "our markdown styles", it is the
+     list of places Vditor's look has to be bent to this page: its fixed type scale, its grid
+     tables, its blue inline code, its code-block chrome and mermaid's own dark theme. */
+  .md.vditor-reset {
+    font: 14.5px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: var(--text); background: transparent; padding: 0 !important; overflow-x: hidden;
+  }
+  .md.vditor-reset > *:first-child { margin-top: 0; }
+  .md.vditor-reset > *:last-child { margin-bottom: 0; }
+  .md.vditor-reset p { margin: 0 0 8px; text-align: left !important; }
+
+  .md.vditor-reset h1, .md.vditor-reset h2, .md.vditor-reset h3,
+  .md.vditor-reset h4, .md.vditor-reset h5, .md.vditor-reset h6 {
+    color: var(--text); margin: 15px 0 7px; line-height: 1.25; font-weight: 650;
+  }
+  .md.vditor-reset h1 { font-size: 19px; }
+  .md.vditor-reset h2 { font-size: 16.5px; padding-bottom: 5px; border-bottom: 1px solid var(--line); }
+  .md.vditor-reset h3 { font-size: 15px; }
+  .md.vditor-reset h4 {
+    font-size: 13px; color: var(--muted); letter-spacing: .04em; text-transform: uppercase;
+    font-family: var(--mono);
+  }
+
+  .md.vditor-reset ul, .md.vditor-reset ol { margin: 0 0 9px; padding-left: 20px; }
+  .md.vditor-reset li { margin-bottom: 3px; }
+  .md.vditor-reset li::marker { color: var(--dim); }
+  .md.vditor-reset strong { font-weight: 650; color: var(--text-strong); }
+  .md.vditor-reset em { color: var(--muted); }
+  .md.vditor-reset a {
+    color: var(--accent); text-decoration: none; word-break: break-word;
+    border-bottom: 1px solid color-mix(in oklab, var(--accent) 40%, transparent);
+  }
+  .md.vditor-reset hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
+  .md.vditor-reset blockquote {
+    margin: 10px 0; padding: 2px 0 2px 11px; border-left: 2px solid var(--line-2);
+    background: none; color: var(--muted); font-style: italic;
+  }
+  .md.vditor-reset blockquote p { margin: 0; }
+
+  /* inline code: Vditor paints it with a blue wash that has to be beaten, not merely
+     out-specified — its colour is part of the theme, not of the design */
+  .md.vditor-reset code:not(.hljs) {
+    font: 12px/1.4 var(--mono); background: var(--code-bg) !important;
+    border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px;
+    color: var(--code-text) !important;
+  }
+
+  /* code blocks: this page's background and radius, Vditor's token colours, scroll not wrap.
+     Vditor keeps a <textarea> inside its copy button for the clipboard; our pre styling
+     exposed it as a second copy of the code, so it is hidden here. */
+  .md.vditor-reset pre {
+    position: relative; margin: 9px 0; padding: 10px 12px; overflow-x: auto; max-width: 100%;
+    background: var(--code-bg); border: 1px solid var(--line); border-radius: 4px;
+  }
+  .md.vditor-reset pre code, .md.vditor-reset pre code.hljs {
+    font: 12px/1.5 var(--mono); background: none; border: 0; padding: 0; display: block;
+    white-space: pre; color: var(--code-text);
+  }
+  .md.vditor-reset .vditor-copy textarea { display: none !important; }
+  .md.vditor-reset .vditor-copy { position: absolute; right: 5px; top: 5px; opacity: .5; }
+  .md.vditor-reset .vditor-copy span { color: var(--dim) !important; }
+  .md.vditor-reset pre svg, .md.vditor-reset .vditor-copy svg, .md.vditor-reset button svg {
+    width: 13px !important; height: 13px !important; max-width: 13px !important;
+  }
+
+  /* tables: Vditor drops them straight into the column and squashes them; wrapped in
+     .table-wrap by the tidy pass below so a wide table scrolls sideways instead */
+  .md .table-wrap { margin: 9px 0; overflow-x: auto; border: 1px solid var(--line); border-radius: 4px; }
+  .md.vditor-reset table {
+    margin: 0; border-collapse: collapse; width: 100%; display: table;
+    background: transparent; font-size: 13px;
+  }
+  .md.vditor-reset table th, .md.vditor-reset table td {
+    padding: 7px 10px; border: 0; border-bottom: 1px solid var(--line); background: transparent;
+    text-align: left; white-space: nowrap; color: var(--text);
+  }
+  .md.vditor-reset table th {
+    font: 10.5px/1.4 var(--mono); letter-spacing: .06em; text-transform: uppercase;
+    color: var(--muted); background: var(--panel);
+  }
+  .md.vditor-reset table tr:last-child td { border-bottom: 0; }
+  .md.vditor-reset table td.num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  .md.vditor-reset img { max-width: 100%; height: auto; }
+
+  /* the diagram: Vditor writes inline sizes onto the svg, which overflowed the column */
+  .md.vditor-reset .language-mermaid {
+    margin: 9px 0; padding: 10px; overflow-x: auto; max-width: 100%;
+    border: 1px solid var(--line); border-radius: 4px; background: var(--panel);
+  }
+  .md.vditor-reset .language-mermaid svg {
+    display: block; width: 100% !important; max-width: 100% !important; height: auto !important;
+  }
+  .md.vditor-reset svg text, .md.vditor-reset svg tspan {
+    fill: var(--text) !important; font-family: var(--mono) !important; font-size: 12.5px !important;
+  }
+  /* mermaid's dark theme brings its own blue; take its structure, use this palette */
+  .md.vditor-reset .language-mermaid svg .node rect,
+  .md.vditor-reset .language-mermaid svg .node circle,
+  .md.vditor-reset .language-mermaid svg .node polygon,
+  .md.vditor-reset .language-mermaid svg .node path {
+    fill: var(--panel-2) !important; stroke: var(--line-2) !important;
+  }
+  .md.vditor-reset .language-mermaid svg .nodeLabel,
+  .md.vditor-reset .language-mermaid svg .label { color: var(--text) !important; }
+  .md.vditor-reset .language-mermaid svg .edgePath path,
+  .md.vditor-reset .language-mermaid svg path.flowchart-link { stroke: var(--accent) !important; }
+  .md.vditor-reset .language-mermaid svg marker path,
+  .md.vditor-reset .language-mermaid svg .arrowheadPath {
+    fill: var(--accent) !important; stroke: var(--accent) !important;
+  }
+  .md.vditor-reset .language-mermaid svg .edgeLabel rect { fill: var(--panel) !important; opacity: 1 !important; }
+  .md.vditor-reset .language-mermaid svg .edgeLabel { color: var(--muted) !important; }
+  .md.vditor-reset .language-mermaid svg .cluster rect { fill: var(--panel) !important; stroke: var(--line) !important; }
+
+  .md.vditor-reset .katex, .md.vditor-reset .katex * { color: var(--text); }
+
+  /* ---------- composer ---------- */
+  .composer {
+    flex: 0 0 auto; z-index: 15;
+    padding: 6px 8px calc(8px + env(safe-area-inset-bottom));
+    background: var(--bg); border-top: 1px solid var(--line);
+  }
+  /* one bordered shape: the field and the button share an edge while the message is a
+     single line; the button drops to its own row once the text wraps */
+  .inner {
+    display: grid; grid-template-columns: 1fr auto; overflow: hidden;
+    background: var(--panel); border: 1px solid var(--line-2); border-radius: var(--r);
+  }
+  .inner:focus-within { border-color: color-mix(in oklab, var(--accent) 55%, var(--line-2)); }
+  textarea {
+    flex: 1 1 auto; min-width: 0; resize: none; border: 0; outline: 0; background: none; color: var(--text);
+    font: 14.5px/1.45 ui-sans-serif, system-ui, sans-serif;
+    /* border-box: the height has to include the 11px of padding or the glyphs get cut */
+    height: calc(1.45em + 22px); max-height: calc(1.45em * 5 + 22px);
+    overflow-y: auto; padding: 11px 12px;
+  }
+  .actions { display: flex; align-items: stretch; flex: none; }
+  .primary {
+    min-width: 58px; padding: 0 14px; display: grid; place-items: center;
+    background: var(--accent); color: var(--on-accent);
+    font: 600 13px/1 var(--mono); letter-spacing: .02em; border-radius: 0;
+  }
+  .primary:disabled { background: var(--panel-2); color: var(--dim); }
+  .split {
+    width: 26px; display: grid; place-items: center; border-radius: 0;
+    background: var(--accent); color: var(--on-accent);
+    border-left: 1px solid color-mix(in oklab, var(--on-accent) 26%, transparent);
+  }
+  .actions.solo .split { display: none; }
+  /* an empty box disables the whole shape, chevron included: a live-looking button
+     beside a dead one reads as a bug */
+  .actions.empty .split, .actions.empty .primary { background: var(--panel-2); color: var(--dim); }
+
+  /* wrapped: the button leaves the edge and takes its own row under the field */
+  .inner.multi { grid-template-columns: 1fr; }
+  .inner.multi textarea { width: 100%; }
+  .inner.multi .actions { justify-content: flex-end; border-top: 1px solid var(--line); padding: 6px 8px; display: flex; }
+  .inner.multi .actions .primary { flex: 1 1 auto; border-radius: 3px 0 0 3px; height: var(--tap); }
+  .inner.multi .split { border-radius: 0 3px 3px 0; height: var(--tap); }
+  .inner.multi .actions.solo .primary { border-radius: 3px; }
+  .hints { margin: 5px 2px 0; font: 10.5px/1 var(--mono); color: var(--dim); display: flex; gap: 10px; }
+
+  .send-options {
+    position: absolute; right: 8px; bottom: calc(100% - 4px); min-width: 260px; display: none;
+    background: var(--panel); border: 1px solid var(--line-2); border-radius: var(--r); padding: 4px;
+    box-shadow: 0 20px 46px #000c;
+  }
+  .send-options[data-open] { display: block; }
+  .send-options button { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px; border-radius: 3px; text-align: left; }
+  .send-options button:active { background: var(--panel-2); }
+  .send-options .lbl { font: 600 13px/1.4 var(--mono); color: var(--text); }
+  .send-options .sub { font: 11.5px/1.4 var(--mono); color: var(--dim); }
+  .send-options .kbd { margin-left: auto; font: 10.5px var(--mono); color: var(--dim); border: 1px solid var(--line); border-radius: 3px; padding: 1px 4px; }
+
+  @media (min-width: 900px) {
+    body { padding-left: 320px; }
+    .drawer { transform: none; width: 320px; }
+    .scrim, .topbar .icon-btn { display: none; }
+  }
+
+   (height: 100dvh) { body { height: 100dvh; } }
+  @supports (height: 100dvh) { body { height: 100dvh; } }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <button class="icon-btn" id="hamburger" aria-label="Open chats" aria-expanded="false">
+    <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3.5 6h13M3.5 10h13M3.5 14h13"/></svg>
+  </button>
+  <div class="crumb"><b>fwd1</b><span class="sep">›</span>ticket triage</div>
+  <div class="badge">sonnet:high</div>
+  <div class="badge live">live</div>
+</header>
+
+<div class="scrim" id="scrim"></div>
+
+<nav class="drawer" id="drawer" aria-label="Chats">
+  <div class="drawer-head"><span>sessions · 3 nodes · 6 chats</span><button class="drawer-close" id="closeDrawer" aria-label="Close">✕</button></div>
+  <ul class="tree">
+    <li class="node">
+      <button class="node-row" aria-expanded="true">
+        <span class="caret">▾</span>
+        <span class="node-name">/fwd1</span>
+        <span class="node-meta"><span class="up">● up</span> · 2 running</span>
+      </button>
+      <ul class="chats">
+        <li><button class="chat active"><span class="g run">●</span><span class="nm">ticket triage</span><span class="g">34m</span></button></li>
+        <li><button class="chat"><span class="g q">◷</span><span class="nm">notification bell</span><span class="g">1q</span></button></li>
+        <li><button class="chat"><span class="g">·</span><span class="nm">orc.outpost setup</span><span class="g">2h</span></button></li>
+      </ul>
+    </li>
+    <li class="node">
+      <button class="node-row" aria-expanded="true">
+        <span class="caret">▾</span>
+        <span class="node-name">/laptop</span>
+        <span class="node-meta"><span class="up">● up</span> · idle</span>
+      </button>
+      <ul class="chats">
+        <li><button class="chat"><span class="g">·</span><span class="nm">hub sketch</span><span class="g">y</span></button></li>
+        <li><button class="chat"><span class="g">·</span><span class="nm">ffmpeg, again</span><span class="g">3d</span></button></li>
+      </ul>
+    </li>
+    <li class="node closed">
+      <button class="node-row" aria-expanded="false">
+        <span class="caret">▾</span>
+        <span class="node-name">/studio</span>
+        <span class="node-meta"><span class="down">● down</span> · 06:11</span>
+      </button>
+      <ul class="chats">
+        <li><button class="chat"><span class="g">·</span><span class="nm">render pipeline</span><span class="g">mirror</span></button></li>
+      </ul>
+    </li>
+  </ul>
+  <div class="drawer-foot"><kbd>⏎</kbd> newline · <kbd>⌘⏎</kbd> send · swipe right to close</div>
+</nav>
+
+<div class="scroll">
+  <main class="transcript" id="transcript">    <div class="msg user">
+      <div class="meta"><span class="t">14:02</span>you</div>
+      did the bell ticket land?
+    </div>
+    <div class="msg ai">
+      <div class="meta"><span class="t">14:02</span>pi · fwd1</div>
+      <p>Not yet — 34 minutes in. Last tool was clean:</p>
+      <div class="tool ok"><span class="name">bash</span><span class="cmd">gofmt -l . --diff</span><span class="code">exit 0</span></div>
+      <p>Nothing needs you unless the review bounces it back.</p>
+    </div>
+    <div class="msg user">
+      <div class="meta"><span class="t">14:05</span>you</div>
+      also draft the follow-up on the ask ladder
+    </div>
+    <div class="msg ai">
+      <div class="meta"><span class="t">14:05</span>pi · fwd1</div>
+      <div class="tool ok"><span class="name">write</span><span class="cmd">tickets/orc.man/blocked/ladder.draft.md</span><span class="code">exit 0</span></div>
+      <p>Drafted as blocked, not sent — your approve starts it.</p>
+    </div>
+    <div class="msg ai">
+      <div class="meta"><span class="t">14:06</span>pi · fwd1</div>
+      <div class="md" id="vditor-preview"></div>
+    </div>
+    <div class="queued">◷ queued · after this turn</div>
+    <button class="jump">↓ latest</button>
+  </main>
+
+  <div class="composer">
+    <div class="send-options" id="sendmenu">
+      <button data-mode="send"><span><span class="lbl">send</span><br><span class="sub">injects between model turns</span></span><span class="kbd">⌘↵</span></button>
+      <button data-mode="follow-up"><span><span class="lbl">follow-up</span><br><span class="sub">delivers when the turn is finished</span></span></button>
+    </div>
+    <div class="inner">
+      <textarea id="input" rows="1" placeholder="Message pi…" aria-label="Message"></textarea>
+      <div class="actions" id="actions">
+        <button class="primary" id="primary">SEND</button>
+        <button class="split" id="split" aria-label="Send options" aria-expanded="false">
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="hints"><span>⏎ newline</span><span>⌘⏎ send</span></div>
+  </div>
+</div>
+
+<script type="text/markdown" id="md-sample">
+The gate is one `pending_actions` list per conversation, and a bell is one row per conversation — so seven asks read as **one** number, not seven buzzes.
+
+#### what each decision does
+
+| decision | bell | asks |
+|---|---|---:|
+| `approve` | replaced | -1 |
+| `decline` | cleared | -1 |
+| `expire` | replaced | -1 |
+| opened the chat | cleared | 0 |
+
+Here is the same thing as a diagram, because a model will write these and a phone has no room
+for a picture of a plan:
+
+```mermaid
+flowchart LR
+  Ask[ask created] --> Bell[one bell per chat]
+  Bell -->|approved| Done([closed])
+  Bell -->|opened chat| Clear[cleared]
+  Bell -->|expired| Done
+```
+
+*one bell per conversation, retired by whichever decision lands first*
+
+Worth reading the retraction as _best effort_:
+
+```go
+// the tray is never the truth
+func retire(ask ID) {
+	n := outstanding(ask.conv)
+	if n == 0 { closeBell(ask.conv) } else { recount(ask.conv, n) }
+}
+```
+
+> Push delivery is best-effort; `pending_actions` is the record.
+
+- a lost retraction costs a stale row
+- a lost _decision_ costs nothing, because it never went through the tray
+- inline math: $e^{i\pi}+1=0$
+
+Details in [the ticket](#).
+
+---
+
+And this is the test that the renderer is not a liability: an image with an `onerror` handler and an
+SVG with an `onload` handler both arrive stripped, so nothing executes.
+</script>
+
+<link rel="stylesheet" href="vendor/vditor/dist/index.min.css">
+<script src="vendor/vditor/dist/index.min.js"></script>
+
+<script>
+  // ---- markdown, by Vditor -------------------------------------------------
+  // One dependency renders markdown, pulls mermaid/KaTeX/highlight.js out of the vendored
+  // dist on demand, and sanitises the result itself. What it cannot know is this page's
+  // layout, so a small tidy pass follows it: wide tables get a scroll wrapper (Vditor drops
+  // them straight into the column), the mermaid svg loses the inline sizes Vditor writes onto
+  // it, and any svg left empty by the sanitiser is removed — an empty svg still reserves
+  // 300x150 of page.
+  Vditor.preview(document.getElementById('vditor-preview'), document.getElementById('md-sample').textContent, {
+    cdn: 'vendor/vditor',
+    mode: 'dark',
+    theme: { current: 'dark' },
+    hljs: { style: 'native', lineNumber: false },
+    markdown: { sanitize: true, toc: false },
+    math: { engine: 'KaTeX' },
+  });
+
+  const tidyPreview = () => {
+    const host = document.getElementById('vditor-preview');
+    host.querySelectorAll('table').forEach((t) => {
+      if (t.parentElement.classList.contains('table-wrap')) return;
+      const wrap = document.createElement('div');
+      wrap.className = 'table-wrap';
+      t.replaceWith(wrap);
+      wrap.appendChild(t);
+    });
+    host.querySelectorAll('.language-mermaid svg').forEach((svg) => {
+      svg.removeAttribute('width');
+      svg.removeAttribute('height');
+      svg.removeAttribute('style');
+      svg.setAttribute('style', 'display:block;width:100%;height:auto;max-width:100%');
+    });
+    host.querySelectorAll('svg').forEach((svg) => {
+      if (svg.closest('.language-mermaid') || svg.closest('pre') || svg.closest('.katex')) return;
+      svg.remove();
+    });
+  };
+  let tidyTries = 0;
+  const tidier = setInterval(() => {
+    tidyPreview();
+    if (++tidyTries > 40 || document.querySelector('#vditor-preview .language-mermaid svg')) clearInterval(tidier);
+  }, 150);
+
+  // preview only: ?theme=monokai. The app sets data-theme itself; this exists so a theme can be
+  // seen before there is any interface for choosing one.
+  (() => {
+    const theme = new URLSearchParams(location.search).get('theme');
+    if (theme) document.documentElement.dataset.theme = theme;
+  })();
+
+  const body = document.body;
+  const toggle = (on) => {
+    body.classList.toggle('drawer-open', on ?? !body.classList.contains('drawer-open'));
+    document.getElementById('hamburger').setAttribute('aria-expanded', body.classList.contains('drawer-open'));
+  };
+  document.getElementById('hamburger').onclick = () => toggle();
+  document.getElementById('closeDrawer').onclick = () => toggle(false);
+  document.getElementById('scrim').onclick = () => toggle(false);
+
+  // swipe right anywhere on the drawer to close it: the hint says so, so it does
+  (() => {
+    const d = document.getElementById('drawer');
+    let x0 = 0, y0 = 0;
+    d.addEventListener('touchstart', (e) => { x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; }, { passive: true });
+    d.addEventListener('touchend', (e) => {
+      const dx = e.changedTouches[0].clientX - x0;
+      const dy = Math.abs(e.changedTouches[0].clientY - y0);
+      if (dx > 60 && dy < 45) toggle(false);
+    }, { passive: true });
+  })();
+
+  document.querySelectorAll('.node-row').forEach((row) => {
+    row.onclick = () => {
+      const n = row.closest('.node');
+      n.classList.toggle('closed');
+      row.setAttribute('aria-expanded', String(!n.classList.contains('closed')));
+    };
+  });
+  document.querySelectorAll('.chat').forEach((chat) => {
+    chat.onclick = () => {
+      document.querySelectorAll('.chat').forEach((c) => c.classList.remove('active'));
+      chat.classList.add('active');
+      const node = chat.closest('.node').querySelector('.node-name').textContent;
+      document.querySelector('.crumb').innerHTML =
+        '<b>' + node + '</b><span class="sep">›</span>' + chat.querySelector('.nm').textContent;
+      toggle(false);
+    };
+  });
+
+  // the jump pill exists only when there is somewhere to jump to
+  const tr = document.getElementById('transcript');
+  const jump = document.querySelector('.jump');
+  const syncJump = () => {
+    if (!jump) return;
+    jump.hidden = tr.scrollHeight - tr.scrollTop - tr.clientHeight < 80;
+  };
+  tr.addEventListener('scroll', syncJump);
+  if (jump) jump.onclick = () => { tr.scrollTop = tr.scrollHeight; };
+
+  const input = document.getElementById('input');
+  const primary = document.getElementById('primary');
+  const inner = document.querySelector('.inner');
+  const menu = document.getElementById('sendmenu');
+  const split = document.getElementById('split');
+  const lh = parseFloat(getComputedStyle(input).lineHeight) || 21;
+  const ONE_LINE = lh + 22; // line box + the textarea's vertical padding
+  const grow = () => {
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight, lh * 5 + 22) + 'px';
+    inner.classList.toggle('multi', input.scrollHeight > ONE_LINE + 1);
+  };
+  const sync = () => {
+    const empty = input.value.trim() === '';
+    primary.disabled = empty;
+    document.getElementById('actions').classList.toggle('empty', empty);
+  };
+  input.addEventListener('input', () => { grow(); sync(); });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit('send'); }
+  });
+  sync();
+
+  split.onclick = (e) => {
+    e.stopPropagation();
+    menu.hasAttribute('data-open') ? menu.removeAttribute('data-open') : menu.setAttribute('data-open', '');
+    split.setAttribute('aria-expanded', String(menu.hasAttribute('data-open')));
+  };
+  document.addEventListener('click', () => menu.removeAttribute('data-open'));
+  menu.querySelectorAll('button').forEach((b) => { b.onclick = () => submit(b.dataset.mode); });
+  primary.onclick = () => submit('send');
+
+  function stamp() {
+    const d = new Date();
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  }
+  function submit(mode) {
+    const text = input.value.trim();
+    if (!text) return;
+    const t = document.getElementById('transcript');
+    const el = document.createElement('div');
+    el.className = 'msg user' + (mode === 'follow-up' ? ' pending' : '');
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.innerHTML = '<span class="t">' + stamp() + '</span>you';
+    el.appendChild(meta);
+    el.appendChild(document.createTextNode(text));
+    t.appendChild(el);
+    if (mode === 'follow-up') {
+      const n = document.createElement('div');
+      n.className = 'queued';
+      n.textContent = '◷ queued · after this turn';
+      t.appendChild(n);
+    }
+    input.value = ''; grow(); sync();
+    t.scrollTop = t.scrollHeight;
+    syncJump();
+    menu.removeAttribute('data-open');
+    input.focus();
+  }
+</script>
+</body>
+</html>
