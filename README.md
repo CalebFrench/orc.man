@@ -1182,7 +1182,7 @@ the zip the Go distribution carries — with `ZONEINFO` pointing at it, because 
 `/usr/share/zoneinfo` of its own and a reminder for `Europe/Berlin` resolves through
 `time.LoadLocation` — `/etc/orc.man/config.yaml` and an empty `/data`. Nothing else: no shell, no
 package manager, no toolchain. Measured on linux/amd64 with the Go version `go.mod` pins: the
-stripped static binary is 18,198,688 bytes — a test rebuilds it with the Dockerfile's own build
+stripped static binary is 18,215,072 bytes — a test rebuilds it with the Dockerfile's own build
 line and holds this sentence near the result; the vendored Vditor accounts for roughly 9.1 MiB of
 it, uncompressed, most of that mermaid and KaTeX — and the builder's CA bundle, the 408,467-byte
 zoneinfo zip and the shipped config add around 0.6 MiB between them; the final stage is about 18 MiB uncompressed

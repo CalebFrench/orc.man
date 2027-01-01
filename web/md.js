@@ -195,9 +195,51 @@
     }
   }
 
+  // The transcript is rebuilt whole on every streaming delta, and every
+  // settled message in it comes back through this door with the very same
+  // text. Re-rendering those through Vditor would re-run Lute, highlight.js
+  // and mermaid per delta just to produce the same markup again — real CPU
+  // on a phone, for a picture the page already drew. So the first render of
+  // a text pays for Vditor and its swept children are remembered, and every
+  // later render of the identical text clones them.
+  //
+  // A clone carries attributes but not listeners, which is exactly right
+  // here: the sweep has just stripped every handler the renderer left behind,
+  // so cached markup and freshly rendered markup behave the same — which is
+  // to say, not at all. Colour is not baked in either: hljs emits class
+  // names and the theme's stylesheet paints them, so a theme switch repaints
+  // cloned blocks with the rest of the page. The cache holds a couple of
+  // hundred blocks and forgets the oldest; long transcripts stay fast without
+  // the page holding every word it ever drew.
+  const renderCacheLimit = 200;
+  const renderCache = new Map(); // source text -> the swept children of its first render
+
+  function remember(text, el) {
+    if (renderCache.has(text)) return;
+    if (renderCache.size >= renderCacheLimit) {
+      // A Map iterates in insertion order, so the first key is the block
+      // this page has been longest without asking for.
+      const oldest = renderCache.keys().next();
+      if (!oldest.done) renderCache.delete(oldest.value);
+    }
+    renderCache.set(text, Array.from(el.children));
+  }
+
+  function paintFromCache(el, children) {
+    el.classList.add("md-body");
+    // Vditor adds its own reset class to every element it paints, and the
+    // sheet hangs its typography on .md-body.vditor-reset together. A clone
+    // arrives at an element that has never met Vditor, so the class goes on
+    // here — for the cache to skip the renderer and not the renderer's look.
+    el.classList.add("vditor-reset");
+    el.textContent = "";
+    for (const node of children) el.appendChild(node.cloneNode(true));
+  }
+
   // The one entry point: render text into el, skipping work when el already
-  // holds exactly that text. The app's streaming path calls on every delta;
-  // the equality check keeps a re-render of settled prose free.
+  // holds exactly that text, and serving text this door has already rendered
+  // from the cache. The app's streaming path calls on every delta, and both
+  // checks are what keep a re-render of settled prose free.
   //
   // Vditor.preview is asynchronous: it fetches the lute engine, then parses,
   // then writes the block's markup. So the sweep and the table wrappers hang
@@ -208,6 +250,11 @@
   function renderMarkdown(el, text) {
     if (el.dataset.md === text) return;
     el.dataset.md = text;
+    const cached = renderCache.get(text);
+    if (cached) {
+      paintFromCache(el, cached);
+      return;
+    }
     if (window.Vditor && typeof window.Vditor.preview === "function") {
       el.classList.add("md-body");
       const stillThisRender = function () {
@@ -221,6 +268,7 @@
               if (!stillThisRender()) return;
               defang(el);
               wrapWideBlocks(el);
+              remember(text, el);
             },
             function () {
               if (!stillThisRender()) return;
@@ -232,6 +280,7 @@
         // A Vditor that rendered synchronously still gets swept.
         defang(el);
         wrapWideBlocks(el);
+        remember(text, el);
         return;
       } catch (err) {
         // A renderer that throws must not eat the message: the text itself

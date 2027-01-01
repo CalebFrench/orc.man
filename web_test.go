@@ -2025,128 +2025,30 @@ class El {
   }
 }
 
-// ── the document stand-in ─────────────────────────────────────────────────
+// ── the page, bootable twice ──────────────────────────────────────────────
 // Built in the shape index.html ships: main's column of masthead, title,
-// transcript, announce, status, push, composer; the drawer beside it.
-
-const byId = new Map();
-function el(tag, id) {
-  const e = new El(tag, id);
-  if (id) byId.set(id, e);
-  return e;
-}
-
-const mainEl = el("main");
-const mastheadEl = el("header", "masthead");
-const menuBtn = el("button", "menu");
-const chatTitleEl = el("h2", "chat-title");
-const hostNameEl = el("div", "host-name");
-const liveEl = el("span", "live");
-const modelPillEl = el("span", "model-pill");
-const titlebarEl = el("div", "titlebar");
-titlebarEl.append(chatTitleEl, hostNameEl);
-mastheadEl.append(menuBtn, titlebarEl, liveEl, modelPillEl);
-const transcriptEl = el("section", "transcript");
-transcriptEl.clientHeight = 400; // the visible box: what a phone leaves for it
-const announceEl = el("p", "announce");
-const statusEl = el("p", "status");
-const pushBtn = el("button", "push");
-pushBtn.hidden = true;
-const pendingEl = el("section", "pending");
-pendingEl.hidden = true;
-const composerEl = el("form", "composer");
-const newMessagesEl = el("button", "new-messages");
-newMessagesEl.hidden = true;
-const composerFieldEl = el("div"); // .composer-field: the one box the field and the send share
-composerFieldEl.classList.add("composer-field");
-const inputEl = el("textarea", "input");
-const sendBtn = el("button", "send");
-composerFieldEl.append(inputEl, sendBtn);
-const composerHintEl = el("p");
-composerHintEl.classList.add("composer-hint");
-composerEl.append(newMessagesEl, composerFieldEl, composerHintEl);
-
-// The field's box, modelled the way a browser lays one out: one line box per
-// visual line, the vertical padding INSIDE scrollHeight (a browser takes only
-// the border off it), and the border on top of that in offsetHeight. A stub
-// whose scrollHeight carries no padding cannot test the composer's one-line
-// measure at all — it would hide the exact bug that measure exists to avoid,
-// and the composer would report its wrapped shape from the first keystroke.
-const fieldLine = 22, fieldPad = 17.6, fieldChars = 40;
-const fieldLines = () => String(inputEl.value || "").split("\n")
-  .reduce((n, line) => n + Math.max(1, Math.ceil(line.length / fieldChars)), 0);
-Object.defineProperty(inputEl, "scrollHeight", {get: () => fieldLines() * fieldLine + fieldPad});
-Object.defineProperty(inputEl, "clientHeight", {get: () => fieldLines() * fieldLine});
-// The textarea's own border is zero — the box's edge is .composer-field's,
-// and that is a different node — so offsetHeight is the line boxes and the
-// padding, exactly as app.css declares it (border: 0 on the textarea).
-Object.defineProperty(inputEl, "offsetHeight", {get: () => fieldLines() * fieldLine + fieldPad});
-mainEl.append(mastheadEl, transcriptEl, announceEl, statusEl, pushBtn, pendingEl, composerEl);
-
-const conversationsEl = el("div", "conversations");
-const drawerEl = el("nav", "drawer");
-const newChatBtn = el("button", "new-chat");
-const drawerCloseBtn = el("button", "drawer-close");
-const themeToggleBtn = el("button", "theme-toggle");
-const themeNameEl = el("span", "theme-name");
-drawerEl.append(newChatBtn, drawerCloseBtn, conversationsEl, themeToggleBtn);
-drawerEl.append(themeNameEl);
-el("div", "backdrop");
-
-const documentStub = {
-  visibilityState: "visible",
-  hidden: false,
-  body: el("body"),
-  documentElement: el("html"),
-  getElementById: (id) => byId.get(id) || null,
-  querySelector: (sel) => (sel === "main" ? mainEl : null),
-  createElement: (tag) => el(tag, ""),
-  listeners: {},
-  addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); },
-};
-
-// ── the rest of the window ────────────────────────────────────────────────
+// transcript, announce, status, push, composer; the drawer beside it. And the
+// whole stand-in is a function, because a page boots more than once: the
+// draft scenario ends its first page and starts a second over the storage the
+// first left behind, which is exactly what a reload is. What outlives a page
+// therefore lives outside boot: storeMap is localStorage, convos is the
+// store both pages read back, and the beat's captured interval waits there
+// for a scenario to call it.
 
 const storeMap = new Map();
 storeMap.set("orc.man.conversation", "c1"); // resume a conversation with a history
-const localStorageStub = {
-  getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
-  setItem: (k, v) => storeMap.set(k, String(v)),
-  removeItem: (k) => storeMap.delete(k),
-};
 
-const visualViewport = {
-  height: 640,
-  width: 360,
-  l: {},
-  addEventListener(name, fn) { (this.l[name] = this.l[name] || []).push(fn); },
-  fire(name) { for (const fn of this.l[name] || []) fn(); },
-};
-const windowStub = {
-  innerHeight: 640,
-  location: {search: ""},
-  matchMedia: () => ({matches: false, addEventListener() {}}),
-  visualViewport,
-  addEventListener() {},
-  // The composer's one-line box: the field's own line height and the sheet's
-  // own padding and border, in the numbers app.css declares for it.
-  getComputedStyle: () => ({
-    lineHeight: "22px",
-    paddingTop: "8.8px",
-    paddingBottom: "8.8px",
-    borderTopWidth: "0px",
-    borderBottomWidth: "0px",
-  }),
-};
+// The field's line box and its chrome, in the numbers app.css declares for
+// it: the scenario's composer arithmetic and the field's own box have to
+// speak the same millimetres.
+const fieldLine = 22, fieldPad = 17.6, fieldChars = 40;
 
-// The beat's interval is captured, never left to run: the scenario calls it
-// when it wants a beat on the spot.
 const intervals = [];
 globalThis.setInterval = (fn) => { intervals.push(fn); return intervals.length; };
 globalThis.clearInterval = () => {};
 
-// ── the server stand-in ───────────────────────────────────────────────────
-
+// The server stand-in. What one page left in these maps is what the next
+// page reads back: a reload reloads a server, not a fresh invention.
 function filler(i) {
   return "entry " + i + " carries a little over an eighth of a page of words to render";
 }
@@ -2208,6 +2110,9 @@ function makeStream(conversation) {
 
 let lastStream = null;
 let fetchLog = [];
+// The wire the dropped-stream scenario breaks and mends: conversation reads
+// answer 503 while the flag stands, every other request rides on untouched.
+let failConversationRead = false;
 function fetchStub(path, init) {
   const method = (init && init.method) || "GET";
   fetchLog.push(method + " " + path);
@@ -2227,6 +2132,8 @@ function fetchStub(path, init) {
   }
   const get = key.match(/^GET \/v1\/conversations\/([^/]+)$/);
   if (get) {
+    if (failConversationRead)
+      return Promise.resolve({ok: false, status: 503, json: async () => ({error: "the wire is down"})});
     const c = convos.get(decodeURIComponent(get[1]));
     if (!c) return Promise.resolve({ok: false, status: 404, json: async () => ({error: "gone"})});
     return Promise.resolve(resp({meta: c.meta, entries: c.entries}));
@@ -2239,8 +2146,8 @@ function fetchStub(path, init) {
   return Promise.resolve({ok: false, status: 404, json: async () => ({error: "no route " + key})});
 }
 
-// ── install the browser and load the shipped page script ──────────────────
-
+// The transcript's growth observer is real under the stub, shared between
+// boots: a scenario fires it when content is meant to have grown.
 const observers = [];
 globalThis.ResizeObserver = class ResizeObserver {
   constructor(cb) { this.cb = cb; observers.push(this); }
@@ -2252,14 +2159,148 @@ function fireResizers() {
   for (const o of observers) o.cb([], o);
 }
 
-globalThis.self = globalThis;
-globalThis.window = windowStub;
-globalThis.document = documentStub;
-globalThis.localStorage = localStorageStub;
-globalThis.fetch = fetchStub;
-try { globalThis.navigator = {}; } catch (_) { /* Node's own navigator stands */ }
+function boot() {
+  const byId = new Map();
+  function el(tag, id) {
+    const e = new El(tag, id);
+    if (id) byId.set(id, e);
+    return e;
+  }
 
-new Function(appSrc)();
+  const mainEl = el("main");
+  const mastheadEl = el("header", "masthead");
+  const menuBtn = el("button", "menu");
+  const chatTitleEl = el("h2", "chat-title");
+  const hostNameEl = el("div", "host-name");
+  const liveEl = el("span", "live");
+  const modelPillEl = el("span", "model-pill");
+  const titlebarEl = el("div", "titlebar");
+  titlebarEl.append(chatTitleEl, hostNameEl);
+  mastheadEl.append(menuBtn, titlebarEl, liveEl, modelPillEl);
+  const transcriptEl = el("section", "transcript");
+  transcriptEl.clientHeight = 400; // the visible box: what a phone leaves for it
+  const announceEl = el("p", "announce");
+  const statusEl = el("p", "status");
+  const pushBtn = el("button", "push");
+  pushBtn.hidden = true;
+  const pendingEl = el("section", "pending");
+  pendingEl.hidden = true;
+  const composerEl = el("form", "composer");
+  const newMessagesEl = el("button", "new-messages");
+  newMessagesEl.hidden = true;
+  const composerFieldEl = el("div"); // .composer-field: the one box the field and the send share
+  composerFieldEl.classList.add("composer-field");
+  const inputEl = el("textarea", "input");
+  const sendBtn = el("button", "send");
+  composerFieldEl.append(inputEl, sendBtn);
+  const composerHintEl = el("p");
+  composerHintEl.classList.add("composer-hint");
+  composerEl.append(newMessagesEl, composerFieldEl, composerHintEl);
+
+  // The field's box, modelled the way a browser lays one out: one line box per
+  // visual line, the vertical padding INSIDE scrollHeight (a browser takes only
+  // the border off it), and the border on top of that in offsetHeight. A stub
+  // whose scrollHeight carries no padding cannot test the composer's one-line
+  // measure at all — it would hide the exact bug that measure exists to avoid,
+  // and the composer would report its wrapped shape from the first keystroke.
+  const fieldLines = () => String(inputEl.value || "").split("\n")
+    .reduce((n, line) => n + Math.max(1, Math.ceil(line.length / fieldChars)), 0);
+  Object.defineProperty(inputEl, "scrollHeight", {get: () => fieldLines() * fieldLine + fieldPad});
+  Object.defineProperty(inputEl, "clientHeight", {get: () => fieldLines() * fieldLine});
+  // The textarea's own border is zero — the box's edge is .composer-field's,
+  // and that is a different node — so offsetHeight is the line boxes and the
+  // padding, exactly as app.css declares it (border: 0 on the textarea).
+  Object.defineProperty(inputEl, "offsetHeight", {get: () => fieldLines() * fieldLine + fieldPad});
+  mainEl.append(mastheadEl, transcriptEl, announceEl, statusEl, pushBtn, pendingEl, composerEl);
+
+  const conversationsEl = el("div", "conversations");
+  const drawerEl = el("nav", "drawer");
+  const newChatBtn = el("button", "new-chat");
+  const drawerCloseBtn = el("button", "drawer-close");
+  const themeToggleBtn = el("button", "theme-toggle");
+  const themeNameEl = el("span", "theme-name");
+  drawerEl.append(newChatBtn, drawerCloseBtn, conversationsEl, themeToggleBtn);
+  drawerEl.append(themeNameEl);
+  el("div", "backdrop");
+
+  const documentStub = {
+    visibilityState: "visible",
+    hidden: false,
+    body: el("body"),
+    documentElement: el("html"),
+    getElementById: (id) => byId.get(id) || null,
+    querySelector: (sel) => (sel === "main" ? mainEl : null),
+    createElement: (tag) => el(tag, ""),
+    listeners: {},
+    addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); },
+  };
+
+  const localStorageStub = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => storeMap.set(k, String(v)),
+    removeItem: (k) => storeMap.delete(k),
+  };
+
+  const visualViewport = {
+    height: 640,
+    width: 360,
+    l: {},
+    addEventListener(name, fn) { (this.l[name] = this.l[name] || []).push(fn); },
+    fire(name) { for (const fn of this.l[name] || []) fn(); },
+  };
+  const windowStub = {
+    innerHeight: 640,
+    location: {search: ""},
+    matchMedia: () => ({matches: false, addEventListener() {}}),
+    visualViewport,
+    // Recorded, not swallowed: the draft scenario fires the page's own
+    // pagehide hook the way an unload would.
+    listeners: {},
+    addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); },
+    // The composer's one-line box: the field's own line height and the sheet's
+    // own padding and border, in the numbers app.css declares for it.
+    getComputedStyle: () => ({
+      lineHeight: "22px",
+      paddingTop: "8.8px",
+      paddingBottom: "8.8px",
+      borderTopWidth: "0px",
+      borderBottomWidth: "0px",
+    }),
+  };
+
+  globalThis.self = globalThis;
+  globalThis.window = windowStub;
+  globalThis.document = documentStub;
+  globalThis.localStorage = localStorageStub;
+  globalThis.fetch = fetchStub;
+  try { globalThis.navigator = {}; } catch (_) { /* Node's own navigator stands */ }
+
+  new Function(appSrc)();
+  return {
+    mainEl, mastheadEl, menuBtn, chatTitleEl, hostNameEl, liveEl, modelPillEl, titlebarEl,
+    transcriptEl, announceEl, statusEl, pushBtn, pendingEl, composerEl, newMessagesEl,
+    composerFieldEl, inputEl, sendBtn, composerHintEl, conversationsEl, drawerEl, newChatBtn,
+    drawerCloseBtn, themeToggleBtn, themeNameEl, backdropEl: byId.get("backdrop"),
+    documentStub, windowStub, visualViewport, localStorageStub,
+  };
+}
+
+// The first boot is the page every scenario drives, and the names below are
+// its elements; they stay its elements after the draft scenario boots a
+// second page over the same storage.
+const env = boot();
+const {
+  mainEl, mastheadEl, menuBtn, chatTitleEl, hostNameEl, liveEl, modelPillEl, titlebarEl,
+  transcriptEl, announceEl, statusEl, pushBtn, pendingEl, composerEl, newMessagesEl,
+  composerFieldEl, inputEl, sendBtn, composerHintEl, conversationsEl, drawerEl, newChatBtn,
+  drawerCloseBtn, themeToggleBtn, themeNameEl,
+  documentStub, windowStub, visualViewport,
+} = env;
+
+// An unload, fired by hand: whatever the page hung on window for, it gets.
+function fireWindow(name) {
+  for (const fn of windowStub.listeners[name] || []) fn({});
+}
 
 // ── scenario helpers ──────────────────────────────────────────────────────
 
@@ -2610,6 +2651,49 @@ function growDeepest(node) {
   inputEl.dispatch("input", {});
   out.heightCeilsAtFiveLines =
     Math.abs(parseFloat(inputEl.style.height) - (5 * fieldLine + fieldPad)) < 0.01;
+
+  // 14. The dot does not lie, and the page comes back whole. A conversation
+  //     read that fails dims the live indicator while the beat keeps trying;
+  //     the beat that reaches the server again lights it, and the transcript
+  //     resumes from the store — entry for entry what the log holds, with the
+  //     line the log wrote while the page was blind and no second copy of
+  //     anything it had already shown. The dim is the criterion: a dot that
+  //     keeps pulsing through a dead wire is a page lying about itself.
+  const current = storeMap.get("orc.man.conversation");
+  failConversationRead = true;
+  await intervals[0]();
+  await settle(16);
+  out.liveDimsOnADroppedRead = liveEl.textContent === "paused" &&
+    liveEl.classList.contains("off");
+  // While the page could not read, the log kept writing: a line lands that
+  // this page never streamed, and only a whole re-read of the store can put
+  // it on screen.
+  convos.get(current).entries.push({role: "assistant", content: "written while the page was blind"});
+  failConversationRead = false;
+  await intervals[0]();
+  await settle(16);
+  out.liveReturnsWhenReadsRecover = liveEl.textContent === "live" &&
+    !liveEl.classList.contains("off");
+  out.transcriptResumesFromTheStore =
+    transcriptEl.children.length === convos.get(current).entries.length &&
+    transcriptEl.textContent.includes("written while the page was blind");
+
+  // 15. The half-written message outlives the page. Nothing writes the draft
+  //     shelf while a person types — switching and sending flush it — so the
+  //     unload is the one moment that can still save the sentence typed into
+  //     the conversation now open. A page without the pagehide hook loses it,
+  //     which is what the shelf assertions are for; the boot after them is
+  //     what a reload is: a new page, the same storage, the same conversation
+  //     resumed, the words back in the field.
+  const draftText = "half a sentence, left mid-thought";
+  inputEl.value = draftText;
+  inputEl.dispatch("input", {});
+  out.draftUnwrittenBeforeUnload = localStorage.getItem("orc.man.draft." + current) === null;
+  fireWindow("pagehide");
+  out.draftFlushedOnPageHide = localStorage.getItem("orc.man.draft." + current) === draftText;
+  const second = boot();
+  await settle(16);
+  out.draftSurvivesTheReload = second.inputEl.value === draftText;
 
   // A last word about what is on screen, for the failure report.
   out.transcriptTail = transcriptEl.children.slice(-3).map((c) => c.className + "|" +
@@ -2981,7 +3065,15 @@ func cssPx(t *testing.T, what, value string) float64 {
 //     textarea shrinks the transcript without sliding the newest message off;
 //   - an approval ask streamed mid-turn (the gate's pending_ask line) shows
 //     the panel and its buttons while the reply is still streaming, with no
-//     reload and no tap, and the turn's closing meta re-read keeps it.
+//     reload and no tap, and the turn's closing meta re-read keeps it;
+//   - a conversation read that fails dims the live dot while the beat keeps
+//     trying, the beat that lands lights it again, and the transcript resumes
+//     from the store — the lines written while the page was blind included,
+//     no line twice;
+//   - the half-written message survives the reload: the unload flushes the
+//     draft, and a second boot over the same storage — the same server too,
+//     since the page's stand-ins are a function now — finds the words back
+//     in the field.
 //
 // Node is a development check and not a dependency, exactly as in
 // sw_push_test.go and push_smoke_test.go: without it this skips.
@@ -3039,6 +3131,9 @@ func TestViewportScrollBehaviourUnderNode(t *testing.T) {
 		"announcesTheWait", "announcesTheTurn", "announcesTheAnswer", "announcesEachStateOnce",
 		"noAskBeforeTheTurn", "askShownMidStream", "rowWaitsOnAsk", "askButtonsMidStream",
 		"askStillShownDuringTurn", "askSurvivesTheTurnEnd",
+		"liveDimsOnADroppedRead", "liveReturnsWhenReadsRecover",
+		"transcriptResumesFromTheStore",
+		"draftUnwrittenBeforeUnload", "draftFlushedOnPageHide", "draftSurvivesTheReload",
 		"done",
 	} {
 		if got[step] != true {

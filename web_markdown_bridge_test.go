@@ -2,15 +2,20 @@ package main
 
 // One test, one question: does the markdown bridge actually work? Everything
 // else in web_markdown_test.go reads source text, and source text is what a
-// wrong bridge can be written in. Both of this bridge's failure modes are
-// invisible to a string search:
+// wrong bridge can be written in. This bridge's failure modes are invisible
+// to a string search:
 //
 //   - the cdn string. Vditor builds every runtime URL as cdn + "/dist/...", so
 //     a cdn that already ends in /dist asks the server for
 //     /vendor/vditor/dist/dist/js/lute/lute.min.js and every asset 404s;
 //   - the render is asynchronous. Vditor.preview returns a promise and writes
 //     its element some turns later, so a sanitizer sweep and a table wrapper
-//     run on the line after the call find an empty box and prove nothing.
+//     run on the line after the call find an empty box and prove nothing;
+//   - the render cache. Streaming re-renders the transcript per delta, and if
+//     a settled message waits on the renderer every time, the cost is per
+//     delta for text that cannot have changed — so the harness renders the
+//     same text twice and asks whether the second paint was synchronous,
+//     silent and byte-identical to the first, wrapper and all.
 //
 // So this runs the two files together — the page's md.js, the vendored Vditor,
 // the vendored engine — against a DOM stub small enough to read, and judges
@@ -120,15 +125,38 @@ class El {
     return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null;
   }
   removeAttribute(k) { delete this.attrs[k]; }
-  appendChild(n) {
+  // A browser moves a node when it is put somewhere new: one parent at a
+  // time. The table wrapper depends on exactly this — insert the scroll box,
+  // then append the table into it — and a stub that only ever adds leaves
+  // the table in two places, so a wrapper test asserts nothing.
+  insertBefore(n, ref) {
+    if (n.parentNode) n.parentNode.children = n.parentNode.children.filter((c) => c !== n);
+    const at = ref ? this.children.indexOf(ref) : -1;
     n.parentNode = this;
-    this.children.push(n);
+    if (at < 0) this.children.push(n);
+    else this.children.splice(at, 0, n);
     // A script or a stylesheet the page asks for is a request its server has
     // to answer: record it, and hand over the file or report it missing.
     if (n.tagName === "SCRIPT" && n.src) requested.push(n.src);
     if (n.tagName === "LINK" && n.href) requested.push(n.href);
     if ((n.tagName === "SCRIPT" && n.src) || (n.tagName === "LINK" && n.href)) serve(n);
     return n;
+  }
+  appendChild(n) { return this.insertBefore(n, null); }
+  get parentElement() { return this.parentNode || null; }
+  cloneNode(deep) {
+    // What the render cache paints with: attributes and text travel, event
+    // listeners never do — here exactly as in a browser.
+    const copy = new El(this.tagName.toLowerCase());
+    for (const [k, v] of Object.entries(this.attrs)) copy.setAttribute(k, v);
+    // className is a plain field here, and first-party code (the table
+    // wrapper) wears it through that property, not through the attribute —
+    // so the property travels with the clone.
+    copy.className = this.className;
+    copy._text = this._text;
+    copy._html = this._html;
+    if (deep) for (const child of this.children) copy.appendChild(child.cloneNode(true));
+    return copy;
   }
   remove() {
     sweep.removals++;
@@ -139,7 +167,6 @@ class El {
     holder.innerHTML = html;
     for (const node of holder.children.slice()) this.appendChild(node);
   }
-  insertBefore(n) { return this.appendChild(n); }
   get textContent() {
     if (this.children.length) return this.children.map((c) => c.textContent).join("");
     return this._text;
@@ -317,7 +344,25 @@ async function main() {
   const atCall = plainEl.innerHTML;
   await settle();
   const rendered = plainEl.innerHTML;
-  const tableWrapped = !!plainEl.querySelector("table");
+  // Not "a table is somewhere in the box": a table is in the box whether or
+  // not the wrapping pass ever ran. The design's promise — a wide table
+  // scrolls inside its own box and never drags the page sideways — is a fact
+  // about the table's parent, so that is what is asked about.
+  const tableNode = plainEl.querySelector("table");
+  const tableWrapped = !!tableNode && !!tableNode.parentNode &&
+    tableNode.parentNode.classList.contains("md-table-wrap");
+
+  // The same text rendered again — which is what every streaming delta asks
+  // for, because the transcript rebuilds every settled message through this
+  // door with unchanged words. The render cache owes a synchronous paint
+  // with no second trip through the engine, wrappers and all.
+  const repeatEl = new El("div");
+  const askedBeforeRepeat = requested.length;
+  globalThis.renderMarkdown(repeatEl, plain);
+  const repeatAtCall = repeatEl.innerHTML;
+  await settle();
+  const repeatRendered = repeatEl.innerHTML;
+  const repeatTable = repeatEl.querySelector("table");
 
   // The hostile fixture, through the same door the transcript uses.
   const hostileEl = new El("div");
@@ -358,6 +403,11 @@ async function main() {
     renderedHeading: /<h2/.test(rendered),
     renderedStrong: /<strong/.test(rendered),
     renderedTable: tableWrapped,
+    repeatPaintedAtCall: /<h2/.test(repeatAtCall) && /<table/.test(repeatAtCall),
+    repeatMatchesFirst: repeatRendered === rendered,
+    repeatAskedNothingNew: requested.length === askedBeforeRepeat,
+    repeatTableWrapped: !!repeatTable && !!repeatTable.parentNode &&
+      repeatTable.parentNode.classList.contains("md-table-wrap"),
     sweptRenderedContent: sweep.sawRenderedContent,
     sweptAway,
     safeRendered: safe.length > 0,
@@ -418,6 +468,10 @@ type markdownBridgeVerdict struct {
 	Heading       bool     `json:"renderedHeading"`
 	Strong        bool     `json:"renderedStrong"`
 	Table         bool     `json:"renderedTable"`
+	RepeatPainted bool     `json:"repeatPaintedAtCall"`
+	RepeatMatches bool     `json:"repeatMatchesFirst"`
+	RepeatAsked   bool     `json:"repeatAskedNothingNew"`
+	RepeatTable   bool     `json:"repeatTableWrapped"`
 	SweptContent  bool     `json:"sweptRenderedContent"`
 	SweptAway     int      `json:"sweptAway"`
 	SafeRendered  bool     `json:"safeRendered"`
@@ -498,10 +552,33 @@ func TestMarkdownBridgeRendersAndAsksOnlyForItsOwnFiles(t *testing.T) {
 	for _, part := range []struct {
 		name string
 		ok   bool
-	}{{"heading", got.Heading}, {"emphasis", got.Strong}, {"table", got.Table}} {
+	}{{"heading", got.Heading}, {"emphasis", got.Strong}} {
 		if !part.ok {
 			t.Errorf("the renderer never wrote its %s: the block stayed the text it was handed", part.name)
 		}
+	}
+	if !got.Table {
+		t.Error("the rendered table has no .md-table-wrap parent: the scroll box that keeps a wide " +
+			"table inside its message is never applied, so the page scrolls sideways for it")
+	}
+
+	// A streaming delta rebuilds the transcript, and every settled message
+	// comes back through this door with unchanged words. The render cache is
+	// what keeps that from re-running the whole engine on every settled block
+	// for every arriving character — a hit paints synchronously, identically,
+	// wrappers and all, and asks the server for nothing.
+	if !got.RepeatPainted {
+		t.Error("the second render of the same text waited on the renderer: every streaming delta " +
+			"re-parses, re-highlights and re-diagrams every settled message")
+	}
+	if !got.RepeatMatches {
+		t.Error("the render cache did not reproduce the markup the first render wrote")
+	}
+	if !got.RepeatAsked {
+		t.Error("rendering cached text asked the server for files: a cache hit fetches nothing")
+	}
+	if !got.RepeatTable {
+		t.Error("the cached repaint lost the table's .md-table-wrap scroll box")
 	}
 	if !got.SweptContent {
 		t.Error("the second sanitizer sweep saw no rendered content: it is running against an empty " +

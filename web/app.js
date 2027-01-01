@@ -214,10 +214,10 @@ if (window.visualViewport) {
 }
 pinComposerToViewport();
 
-// The drawer breakpoint, named on the JS side of the pair: 60rem is the same
-// width the one media query at the bottom of app.css names — the viewport wide
-// enough to hold the list beside the transcript permanently, where the drawer
-// is a standing column rather than a modal toggle. Change one, change the other.
+// The drawer breakpoint, named on the JS side of the pair: the same 900px the
+// one media query at the bottom of app.css names — the viewport wide enough to
+// hold the list beside the transcript permanently, where the drawer is a
+// standing column rather than a modal toggle. Change one, change the other.
 const wideViewport = window.matchMedia("(min-width: 900px)");
 
 // roleLabels names the roles that reach the ordinary line. A choice is not among them:
@@ -850,8 +850,11 @@ function showModelPill() {
 
 // render rebuilds the transcript and the conversation list from state alone —
 // no incremental DOM surgery in a first pass. During a streamed turn that
-// means one rebuild per delta, which at one conversation's size is cheaper
-// than a second code path for keeping pieces of the screen in step.
+// means one rebuild per delta, which stays cheaper than a second code path for
+// keeping pieces of the screen in step: the streaming line itself is plain
+// text, and settled prose that comes back through the markdown door with the
+// same words is repainted from md.js's render cache rather than re-parsed,
+// re-highlighted and re-diagrammed once per arriving character.
 function render() {
   const lines = state.entries.slice();
   if (state.sending) {
@@ -1872,6 +1875,15 @@ function restoreDraft(id) {
   input.value = id ? localStorage.getItem(draftPrefix + id) || "" : "";
   autosizeComposer();
 }
+
+// The flush that makes "through a reload" in the comment above actually true.
+// Nothing writes the shelf while a person types — the shelf is per-conversation
+// bookkeeping, not a keystroke log, and switching or sending already flush it —
+// so the words typed into the open conversation exist only in the textarea
+// until an unload takes them. pagehide is the hook that fires on every way a
+// page ends: reload, closing the tab, navigating away, and the mobile
+// backgrounding that may never hand the process back at all.
+window.addEventListener("pagehide", storeDraft);
 
 // Two themes, the pair the chosen design ships: ember by default, monokai
 // for whoever asks, and the ask is remembered. The theme is an attribute on
