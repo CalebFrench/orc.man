@@ -975,15 +975,29 @@ func jsBlock(src string, from int) (string, bool) {
 // reason, the same way a new route is.
 func TestEmbeddedSiteIsPlainFiles(t *testing.T) {
 	want := map[string]bool{
-		"web/index.html":           true,
-		"web/app.css":              true,
-		"web/app.js":               true,
-		"web/login.html":           true,
-		"web/manifest.webmanifest": true,
-		"web/sw.js":                true,
-		"web/icon.svg":             true,
+		"web/index.html":               true,
+		"web/app.css":                  true,
+		"web/app.js":                   true,
+		"web/md.js":                    true,
+		"web/login.html":               true,
+		"web/manifest.webmanifest":     true,
+		"web/sw.js":                    true,
+		"web/icon.svg":                 true,
+		"web/fixtures/markdown-xss.md": true,
 	}
 
+	// The one vendored library: Vditor, at the version mockups/vendor/fetch.sh
+	// pins, vendored under web/vendor/vditor/dist because that is the tree the
+	// npm package ships and the path its loader expects (assets load from
+	// cdn + "/dist/..."). The ticket's rule still stands — no node_modules, no
+	// bundler, no npm at build time — this is a copy of one released tarball's
+	// dist/, subsetted to what the page loads (lute, mermaid, katex, the
+	// highlight styles, icons, i18n), and TestVendoredVditorIsThePinnedRelease
+	// is where the copy is checked against the pin. No other corner of web/
+	// may hold a second file the plain list has never heard of.
+	const vendorRoot = "web/vendor/vditor/dist/"
+
+	vendored := 0
 	err := fs.WalkDir(webFS, "web", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -991,9 +1005,14 @@ func TestEmbeddedSiteIsPlainFiles(t *testing.T) {
 		if d.IsDir() {
 			return nil
 		}
+		if rest, ok := strings.CutPrefix(path, vendorRoot); ok && rest != "" {
+			vendored++
+			return nil
+		}
 		if !want[path] {
 			t.Errorf("web/ carries %s, which is not one of the site's plain files "+
-				"(no node_modules, no bundler, no npm — see pwa-chat-shell-2a6fd54c)", path)
+				"(no node_modules, no bundler, no npm — see pwa-chat-shell-2a6fd54c; "+
+				"the one sanctioned vendor tree is web/vendor/vditor/dist/)", path)
 		}
 		return nil
 	})
@@ -1003,6 +1022,20 @@ func TestEmbeddedSiteIsPlainFiles(t *testing.T) {
 	for name := range want {
 		if _, err := fs.Stat(webFS, name); err != nil {
 			t.Errorf("the site should carry %s: %v", name, err)
+		}
+	}
+	if vendored == 0 {
+		t.Error("web/vendor/vditor/dist carries nothing: the page loads its markdown renderer from there")
+	}
+	for _, rel := range []string{
+		"index.min.js",
+		"index.css",
+		"js/lute/lute.min.js",
+		"js/mermaid/mermaid.min.js",
+		"js/katex/katex.min.js",
+	} {
+		if _, err := fs.Stat(webFS, vendorRoot+rel); err != nil {
+			t.Errorf("the vendored Vditor should carry %s: %v", vendorRoot+rel, err)
 		}
 	}
 }
@@ -1165,10 +1198,10 @@ func TestDrawerMarkupPinsTheHamburgerAndTheDrawer(t *testing.T) {
 func TestDrawerCSSStacksVerticallyAtOneNamedBreakpoint(t *testing.T) {
 	css := readSiteFile(t, "web/app.css")
 
-	if n := strings.Count(css, "@media (min-width: 60rem)"); n != 1 {
+	if n := strings.Count(css, "@media (min-width: 900px)"); n != 1 {
 		t.Errorf("app.css states the wide-viewport breakpoint %d times, want exactly one media query", n)
 	}
-	at := strings.Index(css, "@media (min-width: 60rem)")
+	at := strings.Index(css, "@media (min-width: 900px)")
 	if at < 0 {
 		t.Fatal("app.css has no wide-viewport media query")
 	}
@@ -1196,11 +1229,27 @@ func TestDrawerCSSStacksVerticallyAtOneNamedBreakpoint(t *testing.T) {
 		".backdrop",
 		".conversation-delete", // the delete keeps its own look inside a drawer row
 	)
-	// The old horizontal strip is gone for good: nothing in the sheet may ask
-	// for sideways scroll — with 100 conversations "no sideways scroll anywhere"
-	// is the criterion, and an overflow-x on the list is how it used to happen.
-	if strings.Contains(css, "overflow-x") {
-		t.Error("app.css still scrolls something sideways: the drawer replaced the sideways strip")
+	// The old horizontal strip is gone for good: nothing outside the rendered
+	// markdown may ask for sideways scroll — with 100 conversations "no sideways
+	// scroll anywhere" is the criterion, and an overflow-x on the list is how it
+	// used to happen. The one exception the chosen design carves out is inside a
+	// message: a wide table, code block or diagram scrolls inside itself (that
+	// is what makes it readable), and only a rule whose selector names the
+	// markdown body (.md-body …) may ask for it.
+	for at := 0; ; {
+		i := strings.Index(css[at:], "overflow-x")
+		if i < 0 {
+			break
+		}
+		i += at
+		brace := strings.LastIndex(css[:i], "{")
+		selStart := strings.LastIndex(css[:brace], "}")
+		selector := css[selStart+1 : brace]
+		if !strings.Contains(selector, "md-body") {
+			t.Errorf("app.css scrolls %q sideways: only a markdown block may scroll inside itself",
+				strings.TrimSpace(selector))
+		}
+		at = i + len("overflow-x")
 	}
 }
 
@@ -1325,11 +1374,11 @@ func TestTheOpenDrawerTrapsTabOnNarrowViewports(t *testing.T) {
 	// The breakpoint is named once per side of the pair, and the pair is the
 	// same width: CSS hides the hamburger and stands the list open at exactly
 	// the width app.js stops treating the drawer as modal.
-	if n := strings.Count(app, `"(min-width: 60rem)"`); n != 1 {
+	if n := strings.Count(app, `"(min-width: 900px)"`); n != 1 {
 		t.Errorf("app.js states the wide-viewport matchMedia query %d times, want one constant read by every path", n)
 	}
-	if !strings.Contains(readSiteFile(t, "web/app.css"), "@media (min-width: 60rem)") {
-		t.Error("app.css's breakpoint and app.js's matchMedia must name the same 60rem")
+	if !strings.Contains(readSiteFile(t, "web/app.css"), "@media (min-width: 900px)") {
+		t.Error("app.css's breakpoint and app.js's matchMedia must name the same 900px")
 	}
 	wantIn(t, "the breakpoint recompute", app,
 		`wideViewport.addEventListener("change", () => setDrawer(state.drawerOpen));`,
@@ -1422,7 +1471,9 @@ func TestAnEmptyDrawerSaysSoItIsEmpty(t *testing.T) {
 
 	render := jsFunctionBody(t, app, "renderConversations")
 	emptyAt := strings.Index(render, "drawer-empty")
-	mapAt := strings.Index(render, "state.conversations.map")
+	// The row map proper — the one that draws the conversation rows — not the
+	// signature the function folds first to decide whether to redraw at all.
+	mapAt := strings.Index(render, "state.conversations.map((row) => row)")
 	if emptyAt < 0 || mapAt < 0 || !(emptyAt < mapAt) {
 		t.Error("renderConversations has no empty-list branch ahead of the row map")
 	}
@@ -1939,6 +1990,7 @@ class El {
   }
   addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); }
   dispatch(name, event) { for (const fn of this.listeners[name] || []) fn(event || {}); }
+  querySelectorAll() { return []; } // no CSS engine in a one-dimensional world
   focus() { this.focusCount += 1; }
   get textContent() {
     return this.children.length ? this.children.map((c) => c.textContent).join("") : this._text;
@@ -1986,9 +2038,13 @@ function el(tag, id) {
 const mainEl = el("main");
 const mastheadEl = el("header", "masthead");
 const menuBtn = el("button", "menu");
-const newChatBtn = el("button", "new-chat");
-mastheadEl.append(menuBtn, newChatBtn);
 const chatTitleEl = el("h2", "chat-title");
+const hostNameEl = el("div", "host-name");
+const liveEl = el("span", "live");
+const modelPillEl = el("span", "model-pill");
+const titlebarEl = el("div", "titlebar");
+titlebarEl.append(chatTitleEl, hostNameEl);
+mastheadEl.append(menuBtn, titlebarEl, liveEl, modelPillEl);
 const transcriptEl = el("section", "transcript");
 transcriptEl.clientHeight = 400; // the visible box: what a phone leaves for it
 const announceEl = el("p", "announce");
@@ -2001,13 +2057,18 @@ const composerEl = el("form", "composer");
 const newMessagesEl = el("button", "new-messages");
 newMessagesEl.hidden = true;
 const inputEl = el("textarea", "input");
-const sendBtn = el("button");
+const sendBtn = el("button", "send");
 composerEl.append(newMessagesEl, inputEl, sendBtn);
-mainEl.append(mastheadEl, chatTitleEl, transcriptEl, announceEl, statusEl, pushBtn, pendingEl, composerEl);
+mainEl.append(mastheadEl, transcriptEl, announceEl, statusEl, pushBtn, pendingEl, composerEl);
 
 const conversationsEl = el("div", "conversations");
 const drawerEl = el("nav", "drawer");
-drawerEl.append(conversationsEl);
+const newChatBtn = el("button", "new-chat");
+const drawerCloseBtn = el("button", "drawer-close");
+const themeToggleBtn = el("button", "theme-toggle");
+const themeNameEl = el("span", "theme-name");
+drawerEl.append(newChatBtn, drawerCloseBtn, conversationsEl, themeToggleBtn);
+drawerEl.append(themeNameEl);
 el("div", "backdrop");
 
 const documentStub = {
@@ -2045,6 +2106,7 @@ const windowStub = {
   matchMedia: () => ({matches: false, addEventListener() {}}),
   visualViewport,
   addEventListener() {},
+  getComputedStyle: () => ({lineHeight: "22px"}), // the composer's one-line box
 };
 
 // The beat's interval is captured, never left to run: the scenario calls it
@@ -2073,6 +2135,11 @@ convos.set("c2", {
     content: filler(i),
   })),
 });
+// A path no browser has ever had a space to break at: exactly 120 characters
+// of it, unbroken. The page must carry it whole (no ellipsis in JavaScript —
+// the wrapping guarantee is CSS's, pinned by the Go half of this test).
+const longPath = "/var/lib/orc.man/data/conversations/" + "a".repeat(84);
+convos.get("c2").entries.push({role: "assistant", content: longPath});
 
 function makeStream(conversation) {
   const queue = [];
@@ -2206,6 +2273,19 @@ function growDeepest(node) {
   fireResizers();
   out.growthKeepsBottom = atBottom() && transcriptEl.scrollHeight > grewTo - 1;
 
+  // 2b. The host node folds and unfolds the one branch beneath it, and says
+  //     which it is with aria-expanded — the tree shape is what you see.
+  const hostBtn = conversationsEl.children[0];
+  out.hostIsFirst = Boolean(hostBtn && hostBtn.classList.contains("host"));
+  // Each fold redraws the branch, so the live host button is read again
+  // before every tap, the way a finger always hits whatever is on screen.
+  conversationsEl.children[0].dispatch("click");
+  out.hostFolded = conversationsEl.children.length === 1 &&
+    conversationsEl.children[0].getAttribute("aria-expanded") === "false";
+  conversationsEl.children[0].dispatch("click");
+  out.hostExpanded = conversationsEl.children.length > 1 &&
+    conversationsEl.children[0].getAttribute("aria-expanded") === "true";
+
   // 3. A switch resets to the bottom even from a scrolled-up view, and the
   //    scrolled-up view showed the affordance on the way.
   transcriptEl.scrollTop = 0;
@@ -2218,6 +2298,10 @@ function growDeepest(node) {
   await settle();
   out.switchAtBottom = atBottom();
   out.pillHidesOnArrival = newMessagesEl.hidden === true;
+  // The 120-character path arrived whole: every character of it is in the
+  // transcript, so whatever clips it can only be a box that failed to wrap.
+  out.longPathLen120 = longPath.length === 120;
+  out.longPathWhole = transcriptEl.children.some((c) => c.textContent.includes(longPath));
 
   // 4. The first exchange of a brand-new chat: the send path puts the user's
   //    own line in view before a single byte of the model's answer has moved.
@@ -2225,14 +2309,29 @@ function growDeepest(node) {
   await settle();
   out.emptyChatAtBottom = atBottom();
   inputEl.value = "the very first message on this chat, ".repeat(60);
+  // Enter alone writes a newline; sending is the button or Cmd/Ctrl+Enter.
+  // The scenario proves both halves: a bare Enter posts nothing, and the
+  // chord does.
+  const posted = () => fetchLog.filter((l) => l.endsWith("/messages")).length;
+  const beforeEnter = posted();
   inputEl.dispatch("keydown", {key: "Enter", shiftKey: false, preventDefault() {}});
+  await settle();
+  out.enterAloneNeverSent = posted() === beforeEnter;
+  inputEl.dispatch("keydown", {key: "Enter", metaKey: true, shiftKey: false, preventDefault() {}});
   await settle();
   const pushedSoFar = lastStream ? lastStream.pushed : -1;
   const kids = transcriptEl.children;
   const userEl = kids[0];
   out.userEntryFirst = kids.length === 2 && userEl.classList.contains("user");
+  out.chordDidSend = posted() === beforeEnter + 1;
   out.noReplyStartedYet = pushedSoFar === 0;
   out.userVisibleOnSend = overlapInView(userEl) >= 40;
+  // The drawer's rows speak this turn: the streaming conversation's row is
+  // lifted to the top of the branch and says streaming while the reply is
+  // still arriving.
+  out.rowStreaming = conversationsEl.children[0].classList.contains("host") &&
+    conversationsEl.children[1].textContent.includes("streaming") &&
+    conversationsEl.children[1].children.some((c) => c.classList.contains("run"));
   out.sendScrolledToBottom = transcriptEl.scrollTop === maxScroll();
   out.sendPositions = {
     scrollTop: transcriptEl.scrollTop,
@@ -2384,6 +2483,29 @@ function growDeepest(node) {
   // read — keeps the ask the stream announced rather than clearing it.
   out.askSurvivesTheTurnEnd = pendingEl.hidden === false &&
     pendingEl.textContent.includes("task_new");
+  // And the row of the conversation the ask holds says waiting on you once
+  // the turn itself is over: streaming is what was true while it streamed,
+  // waiting is what is true now, and the row keeps up with both.
+  out.rowWaitsOnAsk = conversationsEl.children.some(
+    (c) => c.textContent.includes("waiting on you"),
+  );
+
+  // 13. The composer's two shapes follow the text, not the viewport: empty
+  //     dims the button, one line keeps the single shape, and the moment the
+  //     text wraps the button drops to a row of its own (the class the sheet
+  //     paints, toggled by the field's own arithmetic).
+  inputEl.value = "";
+  inputEl.dispatch("input", {});
+  out.emptyDimsButton = composerEl.classList.contains("empty") &&
+    !composerEl.classList.contains("multi");
+  inputEl.value = "a single line, nothing more";
+  inputEl.dispatch("input", {});
+  out.singleLineShape = !composerEl.classList.contains("multi") &&
+    !composerEl.classList.contains("empty");
+  inputEl.value = "two\nlines, and the button drops";
+  inputEl.dispatch("input", {});
+  out.wrappedShape = composerEl.classList.contains("multi") &&
+    !composerEl.classList.contains("empty");
 
   // A last word about what is on screen, for the failure report.
   out.transcriptTail = transcriptEl.children.slice(-3).map((c) => c.className + "|" +
@@ -2514,9 +2636,9 @@ func TestComposerAndTranscriptFitEveryPhoneViewport(t *testing.T) {
 		t.Errorf(`#masthead's height is %q, want the var, so the drawer's stop line and this arithmetic could disagree`, d)
 	}
 
-	titleRule := cssRule(t, css, ".chat-title")
-	titleH := cssPx(t, ".chat-title font-size", cssDecl(titleRule, "font-size")) // min-height: 1em of its own font
-
+	// The title lives inside the masthead — the design stacks the conversation
+	// name over the host name under one fixed 52px bar — so it adds nothing to
+	// the fixed rows: the bar's height is the whole of it.
 	statusRule := cssRule(t, css, ".status")
 	statusH := cssPx(t, ".status font-size", cssDecl(statusRule, "font-size"))
 	margin := strings.Fields(cssDecl(statusRule, "margin"))
@@ -2531,10 +2653,15 @@ func TestComposerAndTranscriptFitEveryPhoneViewport(t *testing.T) {
 	for _, part := range strings.Split(padBottom, "+") {
 		composerH += cssPx(t, "#composer padding-bottom", strings.TrimSpace(part))
 	}
-	// The composer's content row is the textarea's intrinsic box: rows × the
-	// inherited line height, plus its own padding and border, never less than
-	// its min-height. (The send button and the hidden jump-to-latest pill add
-	// no height: the pill is absolute and the button stretches to this row.)
+	// The composer's content is the textarea's intrinsic box plus the hint row
+	// under it, separated by the form's own gap: rows × the field's own line
+	// box (font-size × line-height — the field sets them itself because app.js
+	// grows the height by exactly this arithmetic, one line at rest, five at
+	// most), plus its padding and border, never less than its min-height. (The
+	// send button and the hidden jump-to-latest pill add no height at one
+	// line: the pill is absolute and the button rides the hint row beside the
+	// field; only the wrapped state, which no viewport in this arithmetic is
+	// shown in, drops it to a row of its own.)
 	rowsTag := html[strings.Index(html, `<textarea`):strings.Index(html, `</textarea>`)]
 	rows := strings.Fields(strings.TrimSuffix(rowsTag, ">"))
 	var rowCount float64
@@ -2555,13 +2682,26 @@ func TestComposerAndTranscriptFitEveryPhoneViewport(t *testing.T) {
 	if len(taPad) < 2 {
 		t.Fatalf(`textarea padding is %q, want the vertical measure readable from it`, cssDecl(textareaRule, "padding"))
 	}
-	contentH := rowCount*1.5*16 + 2*cssPx(t, "textarea padding", taPad[0]) + 2 // 1px border
+	taFont := cssPx(t, "textarea font-size", cssDecl(textareaRule, "font-size"))
+	taLine, err := strconv.ParseFloat(cssDecl(textareaRule, "line-height"), 64)
+	if err != nil {
+		t.Fatalf(`textarea line-height is %q, want a plain number the composer's height maths can use`,
+			cssDecl(textareaRule, "line-height"))
+	}
+	contentH := rowCount*taFont*taLine + 2*cssPx(t, "textarea padding", taPad[0]) + 2 // 1px border
 	if minH := cssDecl(textareaRule, "min-height"); minH != "" {
 		if floor := cssPx(t, "textarea min-height", minH); contentH < floor {
 			contentH = floor
 		}
 	}
-	composerH += contentH
+	gap := cssPx(t, "#composer gap", strings.TrimSuffix(cssDecl(composerRule, "gap"), "))"))
+	hintRule := cssRule(t, css, ".composer-hint")
+	hintFont := cssPx(t, ".composer-hint font-size", cssDecl(hintRule, "font-size"))
+	hintLine, err := strconv.ParseFloat(cssDecl(hintRule, "line-height"), 64)
+	if err != nil {
+		t.Fatalf(`.composer-hint line-height is %q, want a plain number`, cssDecl(hintRule, "line-height"))
+	}
+	composerH += gap + contentH + hintFont*hintLine
 
 	// The conversation the geometry is proven against: a hundred entries of
 	// ordinary height — everything the box could ever be asked to hold that
@@ -2569,7 +2709,7 @@ func TestComposerAndTranscriptFitEveryPhoneViewport(t *testing.T) {
 	const conversationH = 6000.0
 
 	for _, viewportH := range []float64{640, 844, 915, 1024} { // 360, 390, 412, 768 wide
-		fixed := mastheadH + titleH + statusH + composerH
+		fixed := mastheadH + statusH + composerH
 		transcriptH := viewportH - fixed
 		if transcriptH <= 0 {
 			t.Errorf("viewport %v: nothing is left for the transcript after the fixed rows (%v), so no layout could pin the composer", viewportH, fixed)
@@ -2761,9 +2901,11 @@ func TestViewportScrollBehaviourUnderNode(t *testing.T) {
 	}
 	for _, step := range []string{
 		"openAtBottom", "growthKeepsBottom",
-		"pillShowsWhenScrolledUp", "switchAtBottom", "pillHidesOnArrival",
-		"emptyChatAtBottom", "userEntryFirst", "noReplyStartedYet",
-		"userVisibleOnSend", "sendScrolledToBottom",
+		"pillShowsWhenScrolledUp", "hostIsFirst", "hostFolded", "hostExpanded",
+		"switchAtBottom", "longPathLen120", "longPathWhole", "pillHidesOnArrival",
+		"emptyChatAtBottom", "enterAloneNeverSent", "chordDidSend",
+		"userEntryFirst", "noReplyStartedYet",
+		"userVisibleOnSend", "rowStreaming", "sendScrolledToBottom",
 		"followsFirstDelta", "followsLaterDelta",
 		"replyIsLast", "replyAtBottom", "replyVisible",
 		"staysUpDuringStream", "pillStillShown", "staysUpAtStreamEnd",
@@ -2773,7 +2915,8 @@ func TestViewportScrollBehaviourUnderNode(t *testing.T) {
 		"keyboardResizesContentHonoured", "keyboardFallbackEngaged",
 		"composerBottomAboveKeyboard", "pinningReleasedWithKeyboard",
 		"growthShrinksTranscript", "newestStillInViewAfterGrowth",
-		"noAskBeforeTheTurn", "askShownMidStream", "askButtonsMidStream",
+		"emptyDimsButton", "singleLineShape", "wrappedShape",
+		"noAskBeforeTheTurn", "askShownMidStream", "rowWaitsOnAsk", "askButtonsMidStream",
 		"askStillShownDuringTurn", "askSurvivesTheTurnEnd",
 		"done",
 	} {

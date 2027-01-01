@@ -41,6 +41,22 @@ const storageKey = "orc.man.conversation";
 // exception is a direct link to a conversation, which opens closed (see boot).
 const drawerStorageKey = "orc.man.drawer";
 
+// The drawer's tree has one host node — this app is one server — and whether
+// its branch stands open is the person's, remembered between loads the same
+// way the drawer's own state is. Absent means open: a first visit should see
+// its conversations, not a triangle to click.
+const hostStorageKey = "orc.man.host";
+
+// The colour theme is an attribute on <html> (ember is the default, monokai
+// the alternative; app.css keeps its shapes outside both theme blocks) and
+// the choice rides in localStorage beside the others.
+const themeStorageKey = "orc.man.theme";
+
+// A half-written message belongs to the conversation it was written in, and
+// survives both a switch and a reload: the draft is stored per conversation,
+// under this prefix beside the id it belongs to.
+const draftPrefix = "orc.man.draft.";
+
 // beatMillis is the poll's period: while the document is visible the page
 // re-reads the conversation list and the open conversation's meta this often,
 // and while it is hidden it re-reads nothing at all. Thirty seconds is the
@@ -62,10 +78,14 @@ const state = {
   grants: [], // meta.grants: tools this chat may run without asking again
   conversations: [], // the list's rows: {id, title, updated, last}, touched newest first
   drawerOpen: false, // the left drawer; setDrawer is the only writer of this and of the DOM it means
+  hostOpen: true, // the drawer tree's one branch: expanded or collapsed, remembered
   sending: false, // one turn at a time, because there is one log
   streaming: null, // the in-flight turn's deltas so far, or null before the first one
   status: "", // the small line: the title, and what the last call measured
   failure: "", // the last failed turn's line, cleared by the next send
+  model: "", // meta.model: the model answering this conversation, for the header pill
+  lastPromptTokens: 0, // what the last call measured, for the header pill's context share
+  staleStream: false, // a stream dropped without its terminal line: the live dot dims, it does not lie
 };
 
 const transcriptEl = document.getElementById("transcript");
@@ -84,6 +104,13 @@ const mainEl = document.querySelector("main");
 const mastheadEl = document.getElementById("masthead");
 const newMessagesEl = document.getElementById("new-messages");
 const pendingEl = document.getElementById("pending");
+const sendBtn = document.getElementById("send");
+const hostNameEl = document.getElementById("host-name");
+const liveEl = document.getElementById("live");
+const modelPillEl = document.getElementById("model-pill");
+const drawerCloseEl = document.getElementById("drawer-close");
+const themeToggleEl = document.getElementById("theme-toggle");
+const themeNameEl = document.getElementById("theme-name");
 
 // ── The transcript's one scroll owner ──────────────────────────────────────
 //
@@ -191,7 +218,7 @@ pinComposerToViewport();
 // width the one media query at the bottom of app.css names — the viewport wide
 // enough to hold the list beside the transcript permanently, where the drawer
 // is a standing column rather than a modal toggle. Change one, change the other.
-const wideViewport = window.matchMedia("(min-width: 60rem)");
+const wideViewport = window.matchMedia("(min-width: 900px)");
 
 // roleLabels names the roles that reach the ordinary line. A choice is not among them:
 // it is a block of its own (see renderOffer), and the word it answers to on the screen
@@ -202,6 +229,69 @@ const roleLabels = {
   waiting: "orc.man",
   error: "error",
 };
+
+// contextWindowTokens is the working window the server ships as its default:
+// what usage.prompt_tokens is measured against when the header pill says how
+// full this conversation's context is. The effort half a "model:effort" pill
+// would name has no source the server exposes — every conversation answers on
+// the model named in its meta, at the settings that model is served with — so
+// the pill names the model and the context share, and invents nothing.
+const contextWindowTokens = 135168;
+
+// renderMarkdownInto is the page's one markdown door. md.js defines
+// window.renderMarkdown (Vditor, sanitized, mermaid with htmlLabels off);
+// where that script is not loaded — the Node harnesses that run this file
+// alone — the text still reaches the screen, as the plain text it is. The
+// first-party rule holds either way: this file never assigns a node's markup
+// property; the only prose that becomes HTML does it inside Vditor's own
+// sanitized renderer, and everything else rides textContent.
+function renderMarkdownInto(el, text) {
+  if (typeof window.renderMarkdown === "function") {
+    try {
+      window.renderMarkdown(el, text);
+      return;
+    } catch (_) {
+      // A renderer that throws must not eat the message; the words are the
+      // part a person came for.
+    }
+  }
+  el.textContent = text;
+}
+
+// renderToolLog draws one tool entry the way the design draws a log: a left
+// rule, the tool's name, the command it ran, the outcome. It is not a bubble
+// the assistant typed, and every piece of it — a tool name and a command line
+// written by the model's world, not by this page — reaches the DOM through
+// textContent. The store's tool shape is still growing, so the row reads
+// whichever of tool/tool_command/tool_exit the entry carries and says no
+// outcome the entry does not state; a bare content line still lands whole.
+function renderToolLog(entry) {
+  const line = document.createElement("div");
+  const exitForRule = entry.tool_exit !== undefined ? entry.tool_exit : entry.exit;
+  line.className = "tool" + (exitForRule === 0 || entry.tool_ok === true ? " ok" : "");
+
+  const name = document.createElement("span");
+  name.className = "name";
+  name.textContent = entry.tool || entry.name || "tool";
+
+  const cmd = document.createElement("span");
+  cmd.className = "cmd";
+  cmd.textContent = entry.tool_command || entry.cmd || entry.content || "";
+
+  const outcome = document.createElement("span");
+  outcome.className = "code";
+  const exit = entry.tool_exit !== undefined ? entry.tool_exit : entry.exit;
+  if (exit !== undefined && exit !== null) {
+    outcome.textContent = "exit " + exit;
+  } else if (entry.tool_ok === true) {
+    outcome.textContent = "ok";
+  } else if (entry.tool_ok === false) {
+    outcome.textContent = "failed";
+  }
+
+  line.append(name, cmd, outcome);
+  return line;
+}
 
 // renderEntry turns one entry into one line of the transcript — the only place
 // this page puts text into the document. Real entries (the store's roles) and
@@ -219,6 +309,7 @@ const roleLabels = {
 function renderEntry(entry, offer) {
   if (entry.role === "choice") return renderOffer(offer || {offer: entry, answer: null, superseded: false});
   if (entry.role === "timer") return renderTimerEvent(entry);
+  if (entry.role === "tool") return renderToolLog(entry);
 
   const row = document.createElement("div");
   row.className = "entry " + entry.role;
@@ -230,7 +321,12 @@ function renderEntry(entry, offer) {
 
   const body = document.createElement("div");
   body.className = "body";
-  body.textContent = entry.content || "";
+  // A streaming line stays plain text until it settles: deltas arrive faster
+  // than a markdown pass can usefully follow, the partial text is not yet
+  // markup anybody can read, and the stored entry — the one worth typesetting
+  // — is re-rendered from the store the moment the turn ends.
+  if (entry.streaming) body.textContent = entry.content || "";
+  else renderMarkdownInto(body, entry.content || "");
 
   row.append(who, body);
   return row;
@@ -659,7 +755,17 @@ async function postAnswer(offerID, optionID) {
 async function refreshConversation() {
   const conversation = state.id;
   const opened = selectToken;
-  const doc = await api("GET", "/v1/conversations/" + encodeURIComponent(conversation));
+  let doc;
+  try {
+    doc = await api("GET", "/v1/conversations/" + encodeURIComponent(conversation));
+  } catch (err) {
+    // A re-read that fails twice in a row is a wire worth admitting to: the
+    // live dot dims while the beat keeps trying, because a dot that keeps
+    // pulsing through a dead connection is a page lying about itself.
+    state.staleStream = true;
+    updateLive();
+    return;
+  }
   if (state.id !== conversation || opened !== selectToken) return;
   state.title = (doc.meta && doc.meta.title) || state.title;
   state.entries = doc.entries || [];
@@ -667,8 +773,42 @@ async function refreshConversation() {
   state.deliveries = (doc.meta && doc.meta.deliveries) || {};
   state.pending = (doc.meta && doc.meta.pending_actions) || [];
   state.grants = (doc.meta && doc.meta.grants) || [];
+  state.model = (doc.meta && doc.meta.model) || "";
+  state.lastPromptTokens = (doc.meta && doc.meta.last_prompt_tokens) || 0;
   state.status = statusNote(doc.meta && doc.meta.last_prompt_tokens);
+  // The store answered: whatever dropped the stream before this read is no
+  // longer the state of the wire, and the live dot says so again.
+  state.staleStream = false;
   render();
+}
+
+// updateLive is the quiet dot in the top bar. It says "live" while the page
+// can reach the server and brightens only while a turn of this screen's own
+// is streaming — and it dims the moment a stream is dropped or a re-read
+// starts failing, because a dot that keeps pulsing through a dead wire is a
+// page lying about itself.
+function updateLive() {
+  if (!liveEl) return;
+  const stale = state.staleStream === true;
+  liveEl.textContent = stale ? "paused" : "live";
+  liveEl.classList.toggle("off", stale);
+  liveEl.classList.toggle("on", state.sending && !stale);
+}
+
+// showModelPill names the model answering and how full its working window is,
+// both read from the conversation's own meta — and nothing else. Effort is
+// not shown because the server does not expose one per conversation: an
+// "effort" here would be an invention.
+function showModelPill() {
+  if (!modelPillEl) return;
+  const bits = [];
+  if (state.model) bits.push(state.model);
+  if (state.lastPromptTokens > 0) {
+    const pct = Math.min(999, Math.round((state.lastPromptTokens / contextWindowTokens) * 100));
+    bits.push(pct + "% ctx");
+  }
+  modelPillEl.textContent = bits.join(" · ");
+  modelPillEl.hidden = bits.length === 0;
 }
 
 // render rebuilds the transcript and the conversation list from state alone —
@@ -689,6 +829,8 @@ function render() {
   // The header above the transcript carries the conversation's own name — the
   // same stored three words the list row shows, so the page and the row agree.
   chatTitleEl.textContent = state.title;
+  updateLive();
+  showModelPill();
   if (contentWatcher) {
     // The outgoing children leave the watcher as the incoming ones join it:
     // one rebuild, one set of watched boxes, no pile-up of dead observations
@@ -721,10 +863,15 @@ function renderPending() {
   if (state.pending.length === 0) {
     pendingEl.hidden = true;
     pendingEl.replaceChildren();
-    return;
+  } else {
+    pendingEl.hidden = false;
+    pendingEl.replaceChildren(...state.pending.map(pendingRow));
   }
-  pendingEl.hidden = false;
-  pendingEl.replaceChildren(...state.pending.map(pendingRow));
+  // The drawer's rows speak the same fact the panel shows: a conversation
+  // held by a question or a gate's ask reads waiting on you, and stops the
+  // moment it is answered. The rows are cheap to redraw and the fact is
+  // this page's own, so it is redrawn here rather than waited for.
+  renderConversations();
 }
 
 // addPendingAsk merges one ask streamed mid-turn (the pending_ask line the
@@ -882,31 +1029,123 @@ async function refreshPending() {
   }
 }
 
-// renderConversations draws the list. A row shows the conversation's name and
-// nothing else from the transcript: the name is fixed at creation (generated
-// three words, or the title its caller asked for), so it distinguishes the
-// rows, and the last message does not belong in the list — the row is a
-// locator, not a preview pane, and "title — last words" made every untitled
-// chat read as an ellipsis over somebody's sentence. `last` still rides in
-// GET /v1/conversations for anything else that wants it; the row stops
-// printing it.
+// hostLabel names the tree's one node. This app is one server — there is no
+// federation to discover and no second host to hang a branch under — so the
+// tree has exactly one branch, and its name is the machine this page was
+// served from, which is the one honest name there is for it.
+function hostLabel() {
+  return (window.location && window.location.hostname) || "this host";
+}
+
+// toggleHost expands or collapses the one branch, and remembers. A person who
+// folds the tree away before putting the phone in a pocket finds it folded on
+// the next load; the drawer's own open/closed state is a separate fact and
+// stays setDrawer's alone.
+function toggleHost() {
+  state.hostOpen = !state.hostOpen;
+  localStorage.setItem(hostStorageKey, state.hostOpen ? "1" : "0");
+  renderConversations();
+}
+
+// rowState is what a row honestly knows about its conversation: this page
+// streams one conversation at a time and reads one conversation's meta, so
+// only the conversation on screen can truthfully say streaming or waiting on
+// you — every other row is idle as far as this client can see, and says that
+// rather than a guess. The list endpoint carries no per-row state to say
+// otherwise with, and inventing one would be the dot that pulses on chats
+// where nothing is happening.
+function rowState(id) {
+  if (id !== state.id) return {word: "idle", cls: "g"};
+  if (state.sending) return {word: "streaming", cls: "g run"};
+  if (state.pending.length > 0 || state.liveOffer) return {word: "waiting on you", cls: "g q"};
+  return {word: "idle", cls: "g"};
+}
+
+// renderConversations draws the drawer's tree: one host node, and beneath it
+// one row per conversation. A row shows the conversation's name and nothing
+// else from the transcript — the name is fixed at creation, so it is what
+// distinguishes rows, and the row is a locator, not a preview pane — beside
+// the name sits the row's real state, the one fact that changes faster than
+// the list refreshes: streaming while its turn answers, waiting on you while
+// a question or a gate's ask holds it, idle otherwise. The streaming row
+// sorts itself to the top of the branch (a hundred chats and the one moving
+// is the one worth seeing first); the rest keep the store's newest-first
+// order. `last` still rides in GET /v1/conversations for anything else that
+// wants it; the row stops printing it.
+// The rows are redrawn when what they say has changed — the list's members,
+// the open host, which conversation is streaming, which one waits — and not
+// merely when some other part of the page re-rendered: the beat re-reads the
+// conversation every few seconds, and rebuilding the drawer on each read
+// would yank focus off whatever row a thumb was reaching for.
+let rowsSignature = "";
+
 function renderConversations() {
+  const signature = [
+    state.hostOpen ? "1" : "0",
+    state.sending ? "streaming" : "",
+    state.pending.length > 0 || state.liveOffer ? "waiting" : "",
+    state.id,
+    state.conversations.map((row) => row.id + ",").join(""),
+  ].join("|");
+  if (signature === rowsSignature) return;
+  rowsSignature = signature;
+
+  const kids = [];
+
+  const host = document.createElement("button");
+  host.type = "button";
+  host.className = "host" + (state.hostOpen ? "" : " closed");
+  host.setAttribute("aria-expanded", String(state.hostOpen));
+  const caret = document.createElement("span");
+  caret.className = "caret";
+  caret.textContent = "▾";
+  const hostName = document.createElement("span");
+  hostName.className = "node-name";
+  hostName.textContent = hostLabel();
+  const count = document.createElement("span");
+  count.className = "node-meta";
+  count.textContent = String(state.conversations.length);
+  host.append(caret, hostName, count);
+  host.addEventListener("click", toggleHost);
+  kids.push(host);
+
+  // A collapsed branch is drawn empty on purpose: the row list is folded
+  // away, and the count beside the host is the whole of what it hides.
+  if (!state.hostOpen) {
+    conversationsEl.replaceChildren(...kids);
+    return;
+  }
+
   // An empty list says so; a blank drawer would read as a broken one.
   if (state.conversations.length === 0) {
     const empty = document.createElement("p");
     empty.className = "drawer-empty";
     empty.textContent = "No conversations yet. Start one with New chat.";
-    conversationsEl.replaceChildren(empty);
+    kids.push(empty);
+    conversationsEl.replaceChildren(...kids);
     return;
   }
 
-  const rows = state.conversations.map((row) => {
+  // Newest first is the order the list already arrives in; the one row whose
+  // turn is streaming right now is lifted above it, and nothing else moves.
+  const ordered = state.conversations.map((row) => row);
+  const liveAt = ordered.findIndex((row) => row.id === state.id && state.sending);
+  if (liveAt > 0) ordered.unshift(ordered.splice(liveAt, 1)[0]);
+
+  const rows = ordered.map((row) => {
     const tab = document.createElement("button");
     tab.type = "button";
     tab.className = "conversation" + (row.id === state.id ? " active" : "");
     if (row.id === state.id) tab.setAttribute("aria-current", "true");
     tab.textContent = row.title;
     tab.addEventListener("click", () => selectConversation(row.id));
+
+    // The state word rides beside the chip, never inside it: the chip's text
+    // is the conversation's name and nothing else.
+    const st = document.createElement("span");
+    const seen = rowState(row.id);
+    st.className = seen.cls;
+    st.textContent = seen.word;
 
     // The delete control is its own button beside the chip, never the chip itself:
     // clicking a conversation opens it, and only this × destroys — and it destroys
@@ -921,10 +1160,10 @@ function renderConversations() {
 
     const cell = document.createElement("span");
     cell.className = "conversation-row";
-    cell.append(tab, del);
+    cell.append(tab, st, del);
     return cell;
   });
-  conversationsEl.replaceChildren(...rows);
+  conversationsEl.replaceChildren(...kids, ...rows);
 }
 
 // deleteConversation throws one conversation away for good. The ask comes first —
@@ -966,6 +1205,7 @@ async function deleteConversation(id) {
   state.status = "";
   state.failure = "";
   localStorage.removeItem(storageKey);
+  localStorage.removeItem(draftPrefix + id); // a draft whose conversation is gone is nothing to keep
   render();
   await newConversation();
 }
@@ -1056,6 +1296,23 @@ drawerEl.addEventListener("keydown", (event) => {
 // the whole state is recomputed when the media query flips.
 wideViewport.addEventListener("change", () => setDrawer(state.drawerOpen));
 
+// The design says a swipe right anywhere on the open drawer puts it away, so
+// the page does exactly that: the hand travelling more than sixty pixels
+// sideways, and more sideways than up, means "away" — a reader scrolling the
+// list goes up and down and never loses the drawer by accident. Passive
+// listeners throughout: this gesture observes and closes, it never cancels
+// the drawer's own scrolling.
+drawerEl.addEventListener("touchstart", (event) => {
+  swipeFrom.x = event.touches[0].clientX;
+  swipeFrom.y = event.touches[0].clientY;
+}, {passive: true});
+drawerEl.addEventListener("touchend", (event) => {
+  const dx = event.changedTouches[0].clientX - swipeFrom.x;
+  const dy = Math.abs(event.changedTouches[0].clientY - swipeFrom.y);
+  if (dx > 60 && dy < 45 && state.drawerOpen) closeDrawer();
+}, {passive: true});
+const swipeFrom = {x: 0, y: 0};
+
 // api sends one request and returns the parsed body. A refusal keeps the
 // server's own words — error, and for a failed model call detail — because
 // those are what a person has to read; the status rides along for the one
@@ -1134,7 +1391,10 @@ async function openConversation(idHint) {
       state.deliveries = (doc.meta && doc.meta.deliveries) || {};
       state.pending = (doc.meta && doc.meta.pending_actions) || [];
       state.grants = (doc.meta && doc.meta.grants) || [];
+      state.model = (doc.meta && doc.meta.model) || "";
+      state.lastPromptTokens = (doc.meta && doc.meta.last_prompt_tokens) || 0;
       state.status = statusNote(doc.meta && doc.meta.last_prompt_tokens);
+      restoreDraft(stored);
       // Resumed is opened: the questions this row was counting are now on the
       // screen, including when the resume is the direct link a notification tap
       // left behind — the tap that is the commonest way here.
@@ -1184,6 +1444,9 @@ let selectToken = 0;
 // hanging up mid-stream stores a partial reply, and an install demo has no
 // business doing that to somebody's answer on their behalf.
 async function selectConversation(id) {
+  // The half-written message stays with the conversation it was written in:
+  // the draft is put away under the old id before the new one is read.
+  storeDraft();
   if (id === state.id) {
     closeDrawer(); // the row already open: dismissing the drawer was the whole tap
     return;
@@ -1205,16 +1468,22 @@ async function selectConversation(id) {
     if (token !== selectToken) return;
     state.id = id;
     state.title = (doc.meta && doc.meta.title) || "";
+    // A re-read that lands is a wire that answers: the dimmed live dot comes
+    // back up with the transcript it just proved.
+    state.staleStream = false;
     state.entries = doc.entries || [];
     state.liveOffer = (doc.meta && doc.meta.live_offer) || "";
     state.deliveries = (doc.meta && doc.meta.deliveries) || {};
     state.pending = (doc.meta && doc.meta.pending_actions) || [];
     state.grants = (doc.meta && doc.meta.grants) || [];
+    state.model = (doc.meta && doc.meta.model) || "";
+    state.lastPromptTokens = (doc.meta && doc.meta.last_prompt_tokens) || 0;
     state.failure = "";
     state.status = statusNote(doc.meta && doc.meta.last_prompt_tokens);
     localStorage.setItem(storageKey, id);
     // The row is on screen now, which is the moment its bell stops being news.
     clearQuestionBell(id);
+    restoreDraft(id);
     render();
     scrollToLatest(); // opening a conversation puts you at the bottom, where it left off
     closeDrawer(); // opening a row from the drawer closes it: the transcript is the screen now
@@ -1241,6 +1510,7 @@ async function selectConversation(id) {
 // does not take the screen or the stored id out from under the switch.
 async function newConversation() {
   if (state.sending) return;
+  storeDraft(); // the old conversation keeps its own half-written words
   const token = ++selectToken; // this open, and no older one, owns the screen
   try {
     const created = await api("POST", "/v1/conversations", {});
@@ -1258,6 +1528,7 @@ async function newConversation() {
     state.failure = "";
     state.status = statusNote();
     localStorage.setItem(storageKey, created.id);
+    restoreDraft(created.id);
     render();
     scrollToLatest(); // a fresh chat opens at its bottom — which is its nothing, and its top
     // The drawer steps aside before the composer takes focus: the composer is
@@ -1366,12 +1637,19 @@ async function send() {
   if (!text) return; // empty sends nothing; the server would refuse it anyway
 
   input.value = "";
+  storeDraft(); // the sent text leaves the draft shelf with the textarea
   input.focus();
+  autosizeComposer();
   state.failure = "";
   state.sending = true;
   state.streaming = null;
   state.entries.push({role: "user", author: "app", content: text});
   render();
+  // The drawer's rows say what this turn says: the row for the conversation
+  // now streaming lifts to the top of the branch and reads streaming while
+  // the reply arrives. No fetch is needed to say it — the rows are already
+  // here, and the streaming flag is this page's own fact.
+  renderConversations();
   // Unconditionally, not just while following: pressing send is the gesture of
   // a person who wants to see their own words, and they see them before the
   // model has started — the first exchange is on screen even though the reply
@@ -1412,6 +1690,7 @@ async function send() {
         // why the assignment is inside the offer test and not beside it.
         if (line.offer) state.liveOffer = stored.offer_id || "";
         state.streaming = null;
+        if (line.last_prompt_tokens) state.lastPromptTokens = line.last_prompt_tokens;
         state.status = statusNote(line.last_prompt_tokens);
         return;
       }
@@ -1438,6 +1717,13 @@ async function send() {
     });
     if (!terminalSeen) throw new Error("the reply ended before it finished");
   } catch (err) {
+    // The wire gave up before the terminal line. The live dot dims — the
+    // page does not keep claiming a live stream it lost — and the closing
+    // re-read (the beat, and refreshPending below) resumes from the store:
+    // the transcript is replaced whole from what the log holds, so what
+    // comes back has neither the duplicated tail this browser guessed at
+    // nor a hole where the dropped chunks were.
+    state.staleStream = true;
     if (res && res.ok) {
       // Committed: keep the turn as far as it got, exactly as the stream
       // handler stored it.
@@ -1461,9 +1747,13 @@ async function send() {
   }
 }
 
-// Enter sends; Shift+Enter is left to the textarea as a newline.
+// The composer is a text field first: Enter writes the newline every other
+// text field on the phone writes — typing paragraphs is the ordinary thing a
+// person does here, and a field that fires on every Enter makes the ordinary
+// thing an accident. The send is the button's, and ⌘/Ctrl+Enter is the
+// keyboard hand's shortcut for the same one action.
 input.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey) {
+  if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
     event.preventDefault();
     send();
   }
@@ -1473,6 +1763,87 @@ input.addEventListener("keydown", (event) => {
 composer.addEventListener("submit", (event) => {
   event.preventDefault();
   send();
+});
+// The send button needs no click listener of its own: it is the form's
+// submit button, so its click arrives through the listener above — one path,
+// one send, whether the tap, the chord or (later, when the server can tell a
+// first message from a follow-up and the button splits in two) both of them
+// drive it.
+
+// The composer is one line tall and grows to five, then scrolls inside its
+// own box. The growth is measured off the field's own computed line height,
+// so the arithmetic matches the sheet instead of guessing at it; past the
+// ceiling a fifth line of drafting stops stealing the transcript's world.
+// The same pass keeps the composer's two shapes honest: a single line of
+// text shows one quiet square button at the row's end, and the moment the
+// text wraps — by a newline or by width — the button drops to a full-width
+// row, while an empty field dims the button and its chevron together.
+function autosizeComposer() {
+  const maxLines = 5;
+  const styles = window.getComputedStyle ? window.getComputedStyle(input) : null;
+  const lineHeight = (styles && parseFloat(styles.lineHeight)) || 22;
+  const chrome = input.offsetHeight - input.clientHeight; // padding + border, when the box reports them
+  const max = lineHeight * maxLines + (chrome > 0 && chrome < lineHeight * maxLines ? chrome : 0);
+  input.style.height = "auto";
+  const natural = input.scrollHeight;
+  input.style.height = Math.min(natural > 0 ? natural : lineHeight, max) + "px";
+  const wrapped = input.value.includes("\n") || natural > lineHeight * 1.6;
+  composer.classList.toggle("multi", wrapped);
+  composer.classList.toggle("empty", input.value.trim() === "");
+}
+input.addEventListener("input", autosizeComposer);
+
+// A half-written message belongs to the conversation it was written in: it
+// waits there, per conversation, through a switch and through a reload, and
+// nothing but that conversation picks it up again.
+function storeDraft() {
+  if (!state.id) return;
+  const key = draftPrefix + state.id;
+  if (input.value) localStorage.setItem(key, input.value);
+  else localStorage.removeItem(key);
+}
+
+function restoreDraft(id) {
+  input.value = id ? localStorage.getItem(draftPrefix + id) || "" : "";
+  autosizeComposer();
+}
+
+// Two themes, the pair the chosen design ships: ember by default, monokai
+// for whoever asks, and the ask is remembered. The theme is an attribute on
+// <html>, because the theme blocks in the sheet hold colour only — flipping
+// it repaints the page and never re-lays it out.
+function applyTheme(name) {
+  const theme = name === "monokai" ? "monokai" : "ember";
+  document.documentElement.setAttribute("data-theme", theme);
+  if (themeNameEl) themeNameEl.textContent = theme;
+  return theme;
+}
+
+function toggleTheme() {
+  const next = document.documentElement.getAttribute("data-theme") === "monokai" ? "ember" : "monokai";
+  localStorage.setItem(themeStorageKey, applyTheme(next));
+}
+
+if (themeToggleEl) themeToggleEl.addEventListener("click", toggleTheme);
+applyTheme(localStorage.getItem(themeStorageKey));
+
+// The drawer's own ✕, for a thumb that would rather dismiss than reach for
+// the hamburger under it. The scrim and the swipe close it too; this is the
+// one that is visible while the drawer is.
+if (drawerCloseEl) drawerCloseEl.addEventListener("click", closeDrawer);
+
+// The wire, as the page can actually know it: the browser says offline, and
+// the live dot stops claiming a stream it cannot have; it says online, and
+// the conversation is re-read whole from the store — never a guessed tail
+// stitched on, so the resume carries neither a duplicate nor a hole.
+window.addEventListener("offline", () => {
+  state.staleStream = true;
+  updateLive();
+});
+window.addEventListener("online", () => {
+  state.staleStream = false;
+  updateLive();
+  if (state.id) refreshConversation();
 });
 
 newChatBtn.addEventListener("click", newConversation);
@@ -1820,6 +2191,12 @@ if (document.visibilityState !== "hidden") startBeat();
 // The link a notification tap produces (sw.js's notificationclick) is exactly
 // this shape, so an offer that woke somebody up lands on its own transcript
 // instead of the one the browser happened to remember.
+// The tree's one host node is named for the machine this page was served
+// from, and its branch opens or folds as the person left it: absent means
+// open, because a first visit should see its conversations, not a triangle.
+state.hostOpen = localStorage.getItem(hostStorageKey) !== "0";
+if (hostNameEl) hostNameEl.textContent = hostLabel();
+
 const directLink = new URLSearchParams(window.location.search).get("c") || "";
 if (directLink) localStorage.setItem(storageKey, directLink);
 

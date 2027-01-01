@@ -1,56 +1,90 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="ember">
 <head>
 <meta charset="utf-8">
-<!-- The layout viewport is the screen the composer must live inside:
-     viewport-fit=cover extends it into the notch/home-bar insets so CSS can pad
-     around them (the composer carries env(safe-area-inset-bottom)), and
-     interactive-widget=resizes-content tells a Chrome on Android to shrink the
-     layout viewport to the space above the on-screen keyboard rather than let
-     the keyboard cover it. Browsers that ignore the latter get app.js's
-     visualViewport fallback, which pins main's height to the visible height. -->
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#12100e">
 <title>orc.man</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/vendor/vditor/dist/index.css">
 <link rel="stylesheet" href="/app.css">
+<script src="/vendor/vditor/dist/js/lute/lute.min.js" defer></script>
+<script src="/vendor/vditor/dist/index.min.js" defer></script>
+<script src="/md.js" defer></script>
+<script type="module" src="/app.js"></script>
 </head>
 <body>
-<!-- The conversation list's home: a drawer that slides in from the left, closed until
-     the hamburger opens it (on a wide viewport CSS stands it open beside the
-     transcript and hides the button). It starts inert and aria-hidden, and app.js's
-     setDrawer is the only thing that says otherwise. -->
-<nav id="drawer" class="drawer" aria-label="Conversations" aria-hidden="true" inert tabindex="-1">
+<!-- The conversation tree: one host, its chats beneath it. It is the whole
+     page at phone widths and a rail above 900px. It starts closed in the
+     markup — closed is the default state, for everyone, including a reader
+     following a direct link — and app.js opens it only when localStorage or
+     the viewport says so. The hamburger in the top bar is the opener, the ✕
+     here the closer, a tap on the scrim or a right swipe also close it. -->
+<nav id="drawer" aria-label="Conversations" aria-hidden="true" inert tabindex="-1">
+  <div class="drawer-head">
+    <span class="dh-title">Conversations</span>
+    <button type="button" id="new-chat" class="new-chat" aria-label="New chat">New</button>
+    <button type="button" id="drawer-close" class="drawer-close" aria-label="Close conversations">&#x2715;</button>
+  </div>
   <div id="conversations"></div>
+  <div class="drawer-foot">
+    <button type="button" id="theme-toggle" class="theme-toggle" aria-label="Switch colour theme">
+      <span id="theme-name">ember</span>
+    </button>
+  </div>
 </nav>
-<!-- The click-outside target while the drawer is open on a narrow viewport. -->
+<!-- The scrim: open means it is shown, and a tap on it closes the drawer.
+     It sits between the drawer and the page because it must cover the page
+     while still letting the drawer stand above it. -->
 <div id="backdrop" class="backdrop" hidden></div>
-<main>
+<main id="main">
   <header id="masthead">
-    <button id="menu" class="hamburger" type="button" aria-label="Conversation list" aria-expanded="false" aria-controls="drawer">☰</button>
-    <h1>orc.man</h1>
-    <button id="new-chat" type="button">New chat</button>
+    <button type="button" id="menu" class="hamburger" aria-label="Conversations" aria-expanded="false" aria-controls="drawer">
+      <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h8"/></svg>
+    </button>
+    <div class="titlebar">
+      <h2 id="chat-title">orc.man</h2>
+      <div class="row-sub" id="host-name">this host</div>
+    </div>
+    <span id="live" class="live">live</span>
+    <span id="model-pill" class="model-pill" hidden></span>
   </header>
-  <h2 id="chat-title" class="chat-title"></h2>
-  <section id="transcript" aria-live="polite"></section>
+  <section id="transcript" aria-label="Conversation"></section>
+  <!-- One line, announced politely and never interrupting: the compaction
+       notice lands here, and nothing else does. It sits above the status so
+       an announcement replaces the transient "sending…" rather than fighting
+       it for the same element. -->
   <p id="announce" class="visually-hidden" role="status" aria-live="polite"></p>
-  <p id="status" class="status"></p>
-  <button id="push" type="button" hidden>Turn on notifications for new offers</button>
-  <!-- The gate's waiting room: one line per call stopped before it changed
-       anything, with the buttons that answer it. It draws from the
-       conversation's own meta, so a page that reconnects and re-reads the
-       conversation finds the same asks standing where they were. -->
-  <section id="pending" aria-label="Waiting for your decision" hidden></section>
-  <form id="composer">
-    <!-- The jump-to-latest control: app.js shows it whenever the view has left
-         the bottom, hides it on arrival, and its tap is the page's own
-         scrollToLatest. It sits above the composer's top edge in CSS so a
-         growing textarea carries it up rather than burying it. -->
-    <button id="new-messages" type="button" hidden>New messages ↓</button>
-    <textarea id="input" rows="3" placeholder="Write a message" aria-label="Message"></textarea>
-    <button type="submit">Send</button>
+  <p id="status" class="status" role="status"></p>
+  <!-- The push invitation is a quiet card above the composer, not a dialog:
+     it waits there until a tap turns it into a permission prompt. -->
+  <button type="button" id="push" class="push-card" hidden></button>
+  <!-- Outstanding approval asks live between the transcript and the composer:
+       a waiting decision belongs where it interrupts, and its buttons need a
+       thumb's reach. -->
+  <section id="pending" aria-label="Approvals waiting for you" hidden></section>
+  <!-- The affordance lives inside the composer so it floats above the
+       composer's own top edge; it is hidden here in the markup because the
+       view starts at the bottom, where there is nothing to announce. -->
+  <form id="composer" autocomplete="off">
+    <button type="button" id="new-messages" hidden>New messages <span aria-hidden="true">↓</span></button>
+    <textarea id="input" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
+    <div class="composer-row">
+      <span class="composer-hint"><kbd>⏎</kbd> newline · <kbd>⌘/Ctrl</kbd>+<kbd>⏎</kbd> send</span>
+      <button type="submit" id="send" class="go" aria-label="Send message">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2.3 13.4 14 8 2.3 2.6 2.2 6.6l8 1.4-8 1.4.1 4Z"/></svg>
+      </button>
+    </div>
   </form>
 </main>
-<script type="module" src="/app.js"></script>
+<!-- Reserved for a delete confirmation that ever stops being window.confirm:
+     a native <dialog> is drawn above every layer on the page, so an open
+     drawer can never cover the ask — which is why this element, unlike the
+     drawer's own controls, sits outside main. app.js still asks with
+     window.confirm; nothing here is shown until something calls showModal. -->
+<dialog id="ask-modal" class="modal">
+  <p>Leave the conversation?</p>
+</dialog>
 </body>
 </html>

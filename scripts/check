@@ -47,14 +47,26 @@ go vet -tags routercheck ./...
 # that only prints is not a gate either - which is what the root package's
 # TestInnerHTMLGateFailsTheBuild runs this clause against.
 found=0
-matches=$(grep -rn "innerHTML" web/) || found=$?
+raw=$(grep -rn "innerHTML" web/) || found=$?
 if [ "$found" -gt 1 ]; then
   echo "scripts/check: the grep of web/ for innerHTML failed (exit $found), so the gate did not run" >&2
   exit 1
 fi
+# The one carve-out, read off grep's own lines after grep has been proven to
+# have run: web/vendor/ is third-party code - Vditor, pinned by
+# mockups/vendor/fetch.sh and vendored whole so the page needs no CDN and no
+# build step - and a markdown renderer is made of innerHTML; that is what it
+# is. What stands between a stored payload and a script there is Lute's
+# sanitizer, turned on in web/md.js and judged for real by the root package's
+# markdown sanitizer test, which feeds a hostile fixture through the very
+# vendor binary shipped in web/vendor and fails if any live handler survives.
+# First-party code - app.js, md.js, sw.js, every future file - is held to
+# textContent absolutely: this filter drops only lines whose path starts
+# web/vendor/, and a failure to look is still never read as a clean look.
+matches=$(printf '%s\n' "$raw" | grep -v "^web/vendor/") || true
 if [ -n "$matches" ]; then
   echo "$matches"
-  echo "innerHTML in web/: message text must reach the DOM through textContent, in renderEntry and nowhere else" >&2
+  echo "innerHTML in web/: first-party message text must reach the DOM through textContent, in renderEntry and nowhere else (web/vendor/ is third-party markdown rendering, exempt here and judged instead by the sanitizer test)" >&2
   exit 1
 fi
 
